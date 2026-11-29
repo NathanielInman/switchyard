@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::rc::Rc;
 use yard_core::manifest::Confirm;
-use yard_core::model::{ago, clock, duration, Phase, TaskView};
+use yard_core::model::{ago, clock, duration, Phase, TargetView, TaskView};
 use yard_core::size::human;
 
 pub const PHASE_CLASSES: &[&str] = &["idle", "queued", "waiting", "building", "running", "ok", "failed", "seen"];
@@ -25,6 +25,8 @@ pub struct Tile {
     progress: gtk::DrawingArea,
     spark: gtk::DrawingArea,
     badges: gtk::Box,
+    /// The repo's targets as chips ("web ●", "deck 23▼").
+    places: gtk::Box,
     pub view: RefCell<TaskView>,
     /// 0..1 while a hold-to-confirm press is in progress.
     pub hold: Cell<f64>,
@@ -95,12 +97,17 @@ impl Tile {
         badges.set_margin_top(3);
         badges.set_visible(false);
 
+        let places = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        places.set_margin_top(3);
+        places.set_visible(false);
+
         root.append(&top);
         root.append(&sub);
         root.append(&status);
         root.append(&progress);
         root.append(&spark);
         root.append(&badges);
+        root.append(&places);
 
         let spring = Spring::new(&root, Motion::TILE);
         let tile = Rc::new(Tile {
@@ -115,6 +122,7 @@ impl Tile {
             progress,
             spark,
             badges,
+            places,
             view: RefCell::new(view.clone()),
             hold: Cell::new(0.0),
             pulse: Cell::new(0.0),
@@ -313,6 +321,32 @@ impl Tile {
         self.progress.queue_draw();
         self.lamp.queue_draw();
         self.update_badges(v);
+        self.update_places(v, now);
+    }
+
+    /// One chip per target in the repo; the tile's edge takes the worst one
+    /// while the task itself has nothing louder to say.
+    fn update_places(&self, v: &TaskView, now: f64) {
+        while let Some(c) = self.places.first_child() {
+            self.places.remove(&c);
+        }
+        for t in &v.repo_targets {
+            let l = gtk::Label::new(Some(&t.chip()));
+            l.add_css_class("badge");
+            l.add_css_class("place");
+            l.add_css_class(t.state());
+            l.set_tooltip_text(Some(&t.detail(now)));
+            self.places.append(&l);
+        }
+        self.places.set_visible(!v.repo_targets.is_empty());
+        let worst = TargetView::worst(&v.repo_targets);
+        let quiet = matches!(v.phase, Phase::Idle | Phase::Ok);
+        for c in ["target-behind", "target-failed"] {
+            self.root.remove_css_class(c);
+        }
+        if quiet && !worst.is_empty() {
+            self.root.add_css_class(&format!("target-{worst}"));
+        }
     }
 
     fn subtitle(&self, v: &TaskView) -> String {
