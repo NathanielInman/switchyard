@@ -307,7 +307,9 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         if view.is_none_or(|v| !v.phase.active()) {
             // Finished: its History record has the outcome and the code.
             let h = send(Request::History { id: Some(id.clone()), limit: Some(20) })?;
-            let rec = h.history.and_then(|h| h.records.into_iter().filter(|r| r.task == id && r.ended >= t0 - 1.0).max_by(|a, b| a.ended.total_cmp(&b.ended)));
+            let rec = h.history.and_then(|h| {
+                h.records.into_iter().filter(|r| r.task == id && r.ended >= t0 - 1.0).max_by(|a, b| a.ended.total_cmp(&b.ended))
+            });
             if let Some(rec) = rec {
                 match log.as_mut() {
                     Some((path, pos)) => {

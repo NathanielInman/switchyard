@@ -1272,7 +1272,12 @@ impl Daemon {
         if self.rt.get(&id).is_some_and(|r| r.phase.active()) {
             // The same command in the same repo is already on its way: wait for that one.
             let label = def.label.clone();
-            return Reply { ok: true, task: Some(id), message: Some(format!("{label} is already queued; following it")), ..Default::default() };
+            return Reply {
+                ok: true,
+                task: Some(id),
+                message: Some(format!("{label} is already queued; following it")),
+                ..Default::default()
+            };
         }
         match self.tasks.iter().position(|t| t.id == id) {
             Some(i) => self.tasks[i] = def,

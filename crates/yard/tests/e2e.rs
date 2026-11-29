@@ -599,7 +599,14 @@ fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
     assert!(runs.iter().any(|r| r["outcome"] == "failed" && r["code"] == 3 && r["label"] == "work · echo broken"), "{h}");
 
     // Killing the waiting command (a tool's timeout) stops the run too.
-    let mut child = sb.cmd().current_dir(&work).args(["exec", "--", "sh", "-c", &cmds::sleep(60)]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = sb
+        .cmd()
+        .current_dir(&work)
+        .args(["exec", "--", "sh", "-c", &cmds::sleep(60)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     sb.wait_for("exec.work.sleep-60", &["building"], 30);
     assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
     assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
