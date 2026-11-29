@@ -2092,9 +2092,8 @@ impl Daemon {
         let hist = self.history.tasks.get(id);
         let delivered = hist.and_then(|h| h.delivered.clone());
         // A failure after the last good run means the place didn't get what was asked for.
-        let failed = hist
-            .and_then(|h| h.last.as_ref())
-            .filter(|l| l.outcome == Outcome::Failed && delivered.as_ref().is_none_or(|d| l.at > d.at));
+        let failed =
+            hist.and_then(|h| h.last.as_ref()).filter(|l| l.outcome == Outcome::Failed && delivered.as_ref().is_none_or(|d| l.at > d.at));
         TargetView {
             name: name.to_string(),
             sha: delivered.as_ref().map(|d| d.sha.clone()),
