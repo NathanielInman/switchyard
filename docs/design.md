@@ -407,9 +407,10 @@ tool) as a History record with `trigger: mark`: ok at the repo's head or at
 `--commit`, or failed with `--failed <reason>` (a handheld that was asleep).
 A running task refuses a mark; it records itself.
 
-On each git refresh (once a minute, and after a target's run or mark) the
-daemon counts the commits on the repo's head since each delivered one
-(`git rev-list --count <sha>..HEAD`). A target is then one of:
+The daemon counts the commits on the repo's head since each delivered one
+(`git rev-list --count <sha>..HEAD`) with its other git reads, every 30
+seconds while the board is open and after a target's run or mark; `yard
+where` counts fresh each time it runs. A target is then one of:
 
 | State | Meaning |
 |---|---|
@@ -417,6 +418,7 @@ daemon counts the commits on the repo's head since each delivered one
 | `behind` | the head has moved on by `behind` commits |
 | `failed` | the latest try failed after the last good one |
 | `never` | nothing delivered yet |
+| `unknown` | not counted yet, or the delivered commit is no longer in the repo |
 
 Each `TaskView` carries its own `target` and `repo_targets`, the targets of
 every task in the same directory. Both boards draw `repo_targets` as chips

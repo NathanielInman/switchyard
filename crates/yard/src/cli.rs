@@ -447,7 +447,20 @@ fn where_rows(tasks: &[TaskView]) -> Vec<WhereRepo> {
 
 pub fn where_(rest: &[String]) -> Result<i32> {
     let snap = snapshot()?;
-    let rows = where_rows(&snap.tasks);
+    let mut rows = where_rows(&snap.tasks);
+    // Counted fresh here: the daemon reads git only while the board is open.
+    for r in &mut rows {
+        let dir = Path::new(&r.dir);
+        if let Some(h) = sys::short_sha(dir, "HEAD") {
+            r.head = h;
+        }
+        for t in &mut r.targets {
+            if let Some(sha) = &t.view.sha {
+                t.view.behind = sys::commits_since(dir, sha);
+                t.state = t.view.state();
+            }
+        }
+    }
     if rest.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(0);
@@ -467,6 +480,7 @@ pub fn where_(rest: &[String]) -> Result<i32> {
         match t.state {
             "failed" => (format!("failed: {} ({})", v.failed.clone().unwrap_or_default(), when(v.failed_at)), "31"),
             "never" => ("never".into(), "90"),
+            "unknown" => (format!("{} (not in this repo)", v.sha.clone().unwrap_or_default()), "90"),
             "behind" => (format!("{} behind ({}, {})", v.behind.unwrap_or(0), v.sha.clone().unwrap_or_default(), when(v.at)), "33"),
             _ => (format!("at head ({})", when(v.at)), "32"),
         }

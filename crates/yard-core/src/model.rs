@@ -119,16 +119,19 @@ pub struct TargetView {
 }
 
 impl TargetView {
-    /// "head", "behind", "failed" or "never": how a chip is drawn.
+    /// "head", "behind", "failed", "never" or "unknown" (not counted yet, or
+    /// its commit is no longer in the repo): how a chip is drawn.
     pub fn state(&self) -> &'static str {
         if self.failed.is_some() {
             "failed"
         } else if self.sha.is_none() {
             "never"
-        } else if self.behind.unwrap_or(0) > 0 {
-            "behind"
         } else {
-            "head"
+            match self.behind {
+                Some(0) => "head",
+                Some(_) => "behind",
+                None => "unknown",
+            }
         }
     }
 
@@ -138,6 +141,7 @@ impl TargetView {
             "failed" => format!("{} ✕", self.name),
             "never" => format!("{} –", self.name),
             "behind" => format!("{} {}▼", self.name, self.behind.unwrap_or(0)),
+            "unknown" => format!("{} ?", self.name),
             _ => format!("{} ●", self.name),
         }
     }
@@ -148,6 +152,7 @@ impl TargetView {
         let has = match (&self.sha, self.state()) {
             (None, _) => format!("{}: nothing delivered yet", self.name),
             (Some(sha), "behind") => format!("{}: {sha}, {} commits behind head ({})", self.name, self.behind.unwrap_or(0), when(self.at)),
+            (Some(sha), "unknown") => format!("{}: {sha} ({}), not yet counted against head", self.name, when(self.at)),
             (Some(sha), _) => format!("{}: {sha} ({})", self.name, when(self.at)),
         };
         match &self.failed {
@@ -431,6 +436,8 @@ mod tests {
         let behind = t(Some("abc1234"), Some(23), None);
         let failed = t(Some("abc1234"), Some(0), Some("deck offline"));
         let never = t(None, None, None);
+        let uncounted = t(Some("abc1234"), None, None);
+        assert_eq!((uncounted.state(), uncounted.chip()), ("unknown", "deck ?".to_string()));
         assert_eq!((head.state(), head.chip()), ("head", "deck ●".to_string()));
         assert_eq!((behind.state(), behind.chip()), ("behind", "deck 23▼".to_string()));
         assert_eq!((failed.state(), failed.chip()), ("failed", "deck ✕".to_string()));
