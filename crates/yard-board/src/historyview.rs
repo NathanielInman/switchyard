@@ -12,12 +12,12 @@ use yard_core::model::{duration, Outcome};
 use yard_core::protocol::HistoryData;
 use yard_core::size::human;
 
-const GO: (f64, f64, f64) = (0.639, 0.745, 0.549);
-const STOP: (f64, f64, f64) = (0.749, 0.380, 0.416);
-const CAUTION: (f64, f64, f64) = (0.922, 0.796, 0.545);
-const FROST: (f64, f64, f64) = (0.533, 0.753, 0.816);
+pub(crate) const GO: (f64, f64, f64) = (0.639, 0.745, 0.549);
+pub(crate) const STOP: (f64, f64, f64) = (0.749, 0.380, 0.416);
+pub(crate) const CAUTION: (f64, f64, f64) = (0.922, 0.796, 0.545);
+pub(crate) const FROST: (f64, f64, f64) = (0.533, 0.753, 0.816);
 const VIOLET: (f64, f64, f64) = (0.706, 0.557, 0.678);
-const DIM: (f64, f64, f64) = (0.486, 0.514, 0.557);
+pub(crate) const DIM: (f64, f64, f64) = (0.486, 0.514, 0.557);
 
 pub enum Action {
     OpenStrip(String),

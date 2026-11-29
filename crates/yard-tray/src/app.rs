@@ -10,7 +10,6 @@ use yard_core::manifest::Confirm;
 use yard_core::model::*;
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request, SubKind};
 use yard_core::search::{floor, rank, ranked, score, shelf_hay, split_tags};
-use yard_core::size::human;
 
 pub const WIDTH: f32 = 680.0;
 const HINTS: &str = "asdfghjklqwertyuiopzxcvbnm";
@@ -131,6 +130,8 @@ pub struct App {
     insp_rev: u64,
     order: Vec<String>,
     hints: Vec<(char, String)>,
+    /// The main line shows its timeline rather than the train.
+    line_detail: bool,
     was_focused: bool,
     started: bool,
     show_now: bool,
@@ -233,6 +234,7 @@ impl App {
             insp_rev: u64::MAX,
             order: vec![],
             hints: vec![],
+            line_detail: false,
             was_focused: false,
             started: false,
             show_now,
@@ -915,6 +917,10 @@ impl App {
             if repeat && (self.hold.is_some() || self.spent_key == Some(key) || self.insp.holding()) {
                 continue;
             }
+            if key == Key::L && modifiers.ctrl && self.line_visible() {
+                self.line_detail = !self.line_detail;
+                continue;
+            }
             // Menus.
             if let Some(m) = self.menu.as_mut() {
                 if key == Key::Escape {
@@ -1215,57 +1221,16 @@ impl App {
         });
     }
 
-    fn mainline(&self, ui: &mut egui::Ui) {
+    fn mainline(&mut self, ui: &mut egui::Ui) {
         let Some(s) = self.snap.as_ref() else { return };
-        let m = &s.mainline;
-        if m.current.is_none() && m.queue.is_empty() {
-            return;
-        }
-        let label_of = |id: &str| s.tasks.iter().find(|t| t.id == id).map(|t| t.label.clone()).unwrap_or_else(|| id.to_string());
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-        let p = ui.painter();
-        let tint = if m.waiting_memory { STOP } else { CAUTION };
-        p.rect_filled(rect, CornerRadius::same(9), tint.gamma_multiply(0.08));
-        p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, tint.gamma_multiply(0.3)), StrokeKind::Inside);
         let pulse = 0.55 + 0.45 * ((self.now() * std::f64::consts::TAU / 1.4).sin() as f32 * 0.5 + 0.5);
-        draw::lamp(p, pos2(rect.left() + 14.0, rect.center().y), Phase::Building, pulse, 0.0, 1.0);
-        let (title, right, frac) = match &m.current {
-            Some(cur) => {
-                let step = s
-                    .tasks
-                    .iter()
-                    .find(|t| &t.id == cur)
-                    .and_then(|t| t.step.as_ref().filter(|st| st.total > 0).map(|st| format!(" · {}", st.name)))
-                    .unwrap_or_default();
-                let used = m.current_mem.unwrap_or(0);
-                let waiting = match m.queue.len() {
-                    0 => String::new(),
-                    1 => format!(" · {} waiting", label_of(&m.queue[0])),
-                    n => format!(" · {n} waiting"),
-                };
-                (
-                    format!("Main line: {}{step}", label_of(cur)),
-                    format!("{} of {}{waiting}", human(used), human(m.cap)),
-                    used as f32 / m.cap.max(1) as f32,
-                )
-            }
-            None => {
-                let head = m.queue.first().map(|h| label_of(h)).unwrap_or_default();
-                if m.waiting_memory {
-                    (
-                        format!("Main line: {head} waiting for memory"),
-                        format!("needs {} free, {} available", human(m.min_free), human(m.mem_available)),
-                        1.0 - m.mem_available as f32 / m.mem_total.max(1) as f32,
-                    )
-                } else {
-                    (format!("Main line: {head} next"), String::new(), 0.0)
-                }
-            }
-        };
-        p.text(pos2(rect.left() + 26.0, rect.center().y), Align2::LEFT_CENTER, title, mono(12.0), FG);
-        let rg = p.text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, right, mono(11.5), DIM);
-        let g = Rect::from_min_size(pos2(rg.left() - 100.0, rect.center().y - 3.0), vec2(88.0, 6.0));
-        draw::gauge(p, g, frac, tint);
+        if let Some(id) = crate::lineview::show(ui, s, self.now(), &mut self.line_detail, pulse) {
+            self.open_log(&id);
+        }
+    }
+
+    fn line_visible(&self) -> bool {
+        self.snap.as_ref().is_some_and(|s| s.mainline.current.is_some() || !s.mainline.queue.is_empty())
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, max_h: f32) {
@@ -1579,6 +1544,7 @@ impl App {
             "↵ choose   1-9 pick   s star   esc back".to_string()
         } else {
             match &self.mode {
+                Mode::Grid if self.line_visible() => "a-z run   ⇧ variants   / filter   ^l line view   tab next   esc close".into(),
                 Mode::Grid => "a-z run   ⇧ variants   / filter   tab next   esc close".into(),
                 Mode::Log(_) => self.log.as_ref().map(|l| format!("{}   t tail in a terminal", l.path.display())).unwrap_or_default(),
                 Mode::Shelf => "↵ run   m man page   / filter   tab next   esc close".into(),

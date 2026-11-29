@@ -1,0 +1,470 @@
+//! The main line strip: a header with the line's memory and how long until
+//! it clears, then one of two views. The train (the default) is a row of
+//! cars, the job on the line first and each waiting job after it. The
+//! timeline draws the last hour of heavy runs and the projected queue. A
+//! two-way switch in the header (or ctrl+l) flips between them.
+
+use crate::historyview::{CAUTION, DIM, FROST, GO, STOP};
+use gtk::cairo;
+use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use yard_core::line::{self, Car, Plan, Row, RowKind};
+use yard_core::model::{clock, Snapshot};
+use yard_core::size::human;
+
+const ROW_H: f64 = 16.0;
+const AXIS_H: f64 = 16.0;
+const LABEL_W: f64 = 230.0;
+const RIGHT_PAD: f64 = 44.0;
+
+type OpenFn = Rc<RefCell<Option<Box<dyn Fn(String)>>>>;
+
+struct CarW {
+    root: gtk::Box,
+    what: gtk::Label,
+    sub: gtk::Label,
+    left: gtk::Label,
+    right: gtk::Label,
+    bar: gtk::DrawingArea,
+    frac: Rc<Cell<Option<f64>>>,
+}
+
+pub struct LineView {
+    pub root: gtk::Box,
+    label: gtk::Label,
+    gauge: gtk::DrawingArea,
+    gauge_frac: Rc<Cell<f64>>,
+    text: gtk::Label,
+    train_btn: gtk::Button,
+    tl_btn: gtk::Button,
+    cars_scroll: gtk::ScrolledWindow,
+    cars: gtk::Box,
+    car_ws: RefCell<Vec<CarW>>,
+    car_key: RefCell<Vec<(String, Option<usize>)>>,
+    timeline: gtk::Box,
+    stats: gtk::Label,
+    chart: gtk::DrawingArea,
+    plan: Rc<RefCell<Plan>>,
+    detail: Cell<bool>,
+    on_open: OpenFn,
+}
+
+fn label(text: &str, class: &str) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    if !class.is_empty() {
+        l.add_css_class(class);
+    }
+    l.set_xalign(0.0);
+    l
+}
+
+impl LineView {
+    pub fn new() -> Rc<LineView> {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        root.add_css_class("mainline");
+        root.set_visible(false);
+
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+        let lamp = gtk::Label::new(Some("●"));
+        lamp.add_css_class("lamp");
+        lamp.add_css_class("building");
+        let title = label("", "");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_hexpand(true);
+        let gauge = gtk::DrawingArea::new();
+        gauge.add_css_class("gauge");
+        gauge.set_content_height(6);
+        gauge.set_content_width(90);
+        gauge.set_valign(gtk::Align::Center);
+        let text = label("", "dim");
+        let seg = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        seg.add_css_class("seg");
+        seg.set_valign(gtk::Align::Center);
+        let train_btn = gtk::Button::with_label("Train");
+        let tl_btn = gtk::Button::with_label("Timeline");
+        for b in [&train_btn, &tl_btn] {
+            b.set_focusable(false);
+            b.set_tooltip_text(Some("ctrl+l switches the main line view"));
+            seg.append(b);
+        }
+        head.append(&lamp);
+        head.append(&title);
+        head.append(&gauge);
+        head.append(&text);
+        head.append(&seg);
+
+        let cars = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let cars_scroll = gtk::ScrolledWindow::new();
+        cars_scroll.set_child(Some(&cars));
+        cars_scroll.set_vscrollbar_policy(gtk::PolicyType::Never);
+        cars_scroll.set_hscrollbar_policy(gtk::PolicyType::Automatic);
+        cars_scroll.set_propagate_natural_height(true);
+
+        let timeline = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let stats = label("", "dim");
+        stats.add_css_class("line-stats");
+        let chart = gtk::DrawingArea::new();
+        chart.set_hexpand(true);
+        chart.set_has_tooltip(true);
+        chart.set_cursor_from_name(Some("pointer"));
+        let legend = label(
+            &format!("hatched: waiting   solid: ran   dashed: projected   ?: no clean run yet, {} guessed", line::approx(line::GUESS_SECS)),
+            "dim",
+        );
+        legend.add_css_class("line-legend");
+        timeline.append(&stats);
+        timeline.append(&chart);
+        timeline.append(&legend);
+        timeline.set_visible(false);
+
+        root.append(&head);
+        root.append(&cars_scroll);
+        root.append(&timeline);
+
+        let v = Rc::new(LineView {
+            root,
+            label: title,
+            gauge,
+            gauge_frac: Rc::new(Cell::new(0.0)),
+            text,
+            train_btn,
+            tl_btn,
+            cars_scroll,
+            cars,
+            car_ws: RefCell::new(vec![]),
+            car_key: RefCell::new(vec![]),
+            timeline,
+            stats,
+            chart,
+            plan: Rc::new(RefCell::new(Plan::default())),
+            detail: Cell::new(false),
+            on_open: Rc::new(RefCell::new(None)),
+        });
+        v.wire();
+        v.show_view();
+        v
+    }
+
+    fn wire(self: &Rc<Self>) {
+        let frac = self.gauge_frac.clone();
+        self.gauge.set_draw_func(move |area, cr, wd, ht| {
+            let c = area.color();
+            let (wd, ht) = (wd as f64, ht as f64);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.1);
+            crate::tile::rounded(cr, 0.0, 0.0, wd, ht, ht / 2.0);
+            let _ = cr.fill();
+            cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 1.0);
+            crate::tile::rounded(cr, 0.0, 0.0, (wd * frac.get()).max(ht), ht, ht / 2.0);
+            let _ = cr.fill();
+        });
+        let w = Rc::downgrade(self);
+        self.train_btn.connect_clicked(move |_| {
+            if let Some(v) = w.upgrade() {
+                v.set_detail(false);
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.tl_btn.connect_clicked(move |_| {
+            if let Some(v) = w.upgrade() {
+                v.set_detail(true);
+            }
+        });
+        let plan = self.plan.clone();
+        self.chart.set_draw_func(move |_, cr, w, h| draw_chart(&plan.borrow(), cr, w as f64, h as f64));
+        let plan = self.plan.clone();
+        self.chart.connect_query_tooltip(move |_, _, y, _, tip| {
+            let p = plan.borrow();
+            let Some(r) = row_at(&p, y as f64) else { return false };
+            tip.set_text(Some(&row_detail(r)));
+            true
+        });
+        let click = gtk::GestureClick::new();
+        let plan = self.plan.clone();
+        let open = self.on_open.clone();
+        click.connect_released(move |_, _, _, y| {
+            let id = row_at(&plan.borrow(), y).map(|r| r.id.clone());
+            if let (Some(id), Some(f)) = (id, open.borrow().as_ref()) {
+                f(id);
+            }
+        });
+        self.chart.add_controller(click);
+    }
+
+    /// Called with a task id when a car or a timeline row is clicked.
+    pub fn connect_open(&self, f: impl Fn(String) + 'static) {
+        *self.on_open.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn toggle(&self) {
+        self.set_detail(!self.detail.get());
+    }
+
+    fn set_detail(&self, on: bool) {
+        self.detail.set(on);
+        self.show_view();
+    }
+
+    fn show_view(&self) {
+        let on = self.detail.get();
+        self.cars_scroll.set_visible(!on);
+        self.timeline.set_visible(on);
+        for (b, active) in [(&self.train_btn, !on), (&self.tl_btn, on)] {
+            if active {
+                b.add_css_class("on");
+            } else {
+                b.remove_css_class("on");
+            }
+        }
+    }
+
+    pub fn update(&self, s: &Snapshot, now: f64) {
+        let m = &s.mainline;
+        if m.current.is_none() && m.queue.is_empty() {
+            self.root.set_visible(false);
+            return;
+        }
+        self.root.set_visible(true);
+        if m.waiting_memory {
+            self.root.add_css_class("memory");
+        } else {
+            self.root.remove_css_class("memory");
+        }
+        let plan = line::plan(m, &s.tasks, now);
+        let summary = plan.summary();
+        let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
+        let head = || plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
+        if m.current.is_some() {
+            let used = m.current_mem.unwrap_or(0);
+            self.label.set_text("Main line");
+            self.gauge_frac.set((used as f64 / m.cap.max(1) as f64).clamp(0.0, 1.0));
+            self.gauge.set_visible(true);
+            self.text.set_text(&join(format!("{} of {}", human(used), human(m.cap))));
+        } else if m.waiting_memory {
+            self.label.set_text(&format!("Main line: {} waiting for memory", head()));
+            self.gauge_frac.set(1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64));
+            self.gauge.set_visible(true);
+            self.text.set_text(&join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))));
+        } else {
+            self.label.set_text(&format!("Main line: {} next", head()));
+            self.gauge.set_visible(false);
+            self.text.set_text(&summary);
+        }
+        self.gauge.queue_draw();
+        self.render_cars(&plan.cars);
+        self.stats.set_text(&plan.stats());
+        self.chart.set_content_height((AXIS_H + plan.rows.len() as f64 * ROW_H + 4.0) as i32);
+        *self.plan.borrow_mut() = plan;
+        self.chart.queue_draw();
+    }
+
+    fn render_cars(&self, cars: &[Car]) {
+        let key: Vec<(String, Option<usize>)> = cars.iter().map(|c| (c.id.clone(), c.place)).collect();
+        if *self.car_key.borrow() != key {
+            while let Some(c) = self.cars.first_child() {
+                self.cars.remove(&c);
+            }
+            let mut ws = vec![];
+            for (i, c) in cars.iter().enumerate() {
+                if i > 0 {
+                    let coupler = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    coupler.add_css_class("coupler");
+                    coupler.set_valign(gtk::Align::Center);
+                    self.cars.append(&coupler);
+                }
+                let w = self.car_widget(c);
+                self.cars.append(&w.root);
+                ws.push(w);
+            }
+            *self.car_ws.borrow_mut() = ws;
+            *self.car_key.borrow_mut() = key;
+        }
+        for (c, w) in cars.iter().zip(self.car_ws.borrow().iter()) {
+            w.what.set_text(&c.what);
+            w.sub.set_text(&c.subtitle());
+            let (l, r) = c.meta();
+            w.left.set_text(&l);
+            w.right.set_text(&r);
+            if c.long_wait() {
+                w.root.add_css_class("long");
+            } else {
+                w.root.remove_css_class("long");
+            }
+            w.root.set_tooltip_text(Some(&format!("{}\nclick for its log", c.detail())));
+            w.frac.set(c.progress());
+            w.bar.set_visible(c.progress().is_some());
+            w.bar.queue_draw();
+        }
+    }
+
+    fn car_widget(&self, c: &Car) -> CarW {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        root.add_css_class("car");
+        if c.place.is_none() {
+            root.add_css_class("engine");
+        }
+        root.set_cursor_from_name(Some("pointer"));
+        let what = label("", "car-what");
+        what.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        what.set_max_width_chars(20);
+        let sub = label("", "dim");
+        sub.add_css_class("car-sub");
+        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        sub.set_max_width_chars(22);
+        let meta = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        meta.add_css_class("car-meta");
+        let left = label("", "waited");
+        left.set_hexpand(true);
+        let right = label("", "dim");
+        meta.append(&left);
+        meta.append(&right);
+        let bar = gtk::DrawingArea::new();
+        bar.add_css_class("gauge");
+        bar.set_content_height(3);
+        let frac: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(None));
+        let f = frac.clone();
+        bar.set_draw_func(move |area, cr, wd, ht| {
+            let c = area.color();
+            let (wd, ht) = (wd as f64, ht as f64);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.1);
+            crate::tile::rounded(cr, 0.0, 0.0, wd, ht, ht / 2.0);
+            let _ = cr.fill();
+            cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 1.0);
+            crate::tile::rounded(cr, 0.0, 0.0, (wd * f.get().unwrap_or(0.0)).max(ht), ht, ht / 2.0);
+            let _ = cr.fill();
+        });
+        bar.set_visible(false);
+        root.append(&what);
+        root.append(&sub);
+        root.append(&meta);
+        root.append(&bar);
+        let click = gtk::GestureClick::new();
+        let id = c.id.clone();
+        let open = self.on_open.clone();
+        click.connect_released(move |_, _, _, _| {
+            if let Some(f) = open.borrow().as_ref() {
+                f(id.clone());
+            }
+        });
+        root.add_controller(click);
+        CarW { root, what, sub, left, right, bar, frac }
+    }
+}
+
+fn row_at(p: &Plan, y: f64) -> Option<&Row> {
+    if y < AXIS_H {
+        return None;
+    }
+    p.rows.get(((y - AXIS_H) / ROW_H) as usize)
+}
+
+fn row_detail(r: &Row) -> String {
+    let wait = if r.waited() >= 1.0 { format!("waited {}", clock(r.waited())) } else { "no wait".into() };
+    let run = match r.kind {
+        RowKind::Ok => format!("ran {}", clock(r.end - r.start)),
+        RowKind::Failed => format!("failed after {}", clock(r.end - r.start)),
+        RowKind::Stopped => format!("stopped after {}", clock(r.end - r.start)),
+        RowKind::Running => format!("running {}, done in ~{}", clock(-r.start), line::approx(r.end)),
+        RowKind::Next => format!("starts in ~{}, takes ~{}", line::approx(r.start), line::approx(r.end - r.start)),
+    };
+    let guess = if r.guessed { "\nno clean run yet: its length is a guess" } else { "" };
+    format!("{}\n{wait} · {run}{guess}\nclick for its log", r.label)
+}
+
+fn set(cr: &cairo::Context, c: (f64, f64, f64), a: f64) {
+    cr.set_source_rgba(c.0, c.1, c.2, a);
+}
+
+fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
+    if p.rows.is_empty() {
+        return;
+    }
+    let (a, b) = p.span();
+    let plot = (w - LABEL_W - RIGHT_PAD).max(40.0);
+    let x = |t: f64| LABEL_W + (t.clamp(a, b) - a) / (b - a) * plot;
+    let bottom = AXIS_H + p.rows.len() as f64 * ROW_H;
+    cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.set_font_size(10.5);
+    cr.set_line_width(1.0);
+    for (t, l) in p.ticks() {
+        let tx = x(t).round() + 0.5;
+        cr.set_source_rgba(1.0, 1.0, 1.0, if t == 0.0 { 0.0 } else { 0.06 });
+        cr.move_to(tx, AXIS_H - 2.0);
+        cr.line_to(tx, bottom);
+        let _ = cr.stroke();
+        set(cr, if t == 0.0 { CAUTION } else { DIM }, 1.0);
+        let width = cr.text_extents(&l).map(|e| e.width()).unwrap_or(0.0);
+        cr.move_to(tx - width / 2.0, AXIS_H - 5.0);
+        let _ = cr.show_text(&l);
+    }
+    for (i, r) in p.rows.iter().enumerate() {
+        let y = AXIS_H + i as f64 * ROW_H;
+        let mid = y + ROW_H / 2.0;
+        // The label, right-aligned against the plot and cut to fit.
+        let mut text = r.label.clone();
+        if text.chars().count() > 32 {
+            text = text.chars().take(31).collect::<String>() + "…";
+        }
+        set(cr, if r.kind == RowKind::Next { DIM } else { (0.773, 0.784, 0.776) }, 1.0);
+        let width = cr.text_extents(&text).map(|e| e.width()).unwrap_or(0.0);
+        cr.move_to(LABEL_W - 10.0 - width, mid + 3.5);
+        let _ = cr.show_text(&text);
+        // The wait: hatched from asked until it started (or until now).
+        let (w0, w1) = (x(r.asked), x(r.start.min(0.0)));
+        if r.waited() >= 1.0 && w1 - w0 >= 1.0 {
+            let (top, ht) = (mid - 3.5, 7.0);
+            set(cr, CAUTION, 0.12);
+            cr.rectangle(w0, top, w1 - w0, ht);
+            let _ = cr.fill();
+            let _ = cr.save();
+            cr.rectangle(w0, top, w1 - w0, ht);
+            cr.clip();
+            set(cr, CAUTION, 0.45);
+            let mut sx = w0 - ht;
+            while sx < w1 {
+                cr.move_to(sx, top + ht);
+                cr.line_to(sx + ht, top);
+                sx += 4.0;
+            }
+            let _ = cr.stroke();
+            let _ = cr.restore();
+        }
+        // The run itself.
+        let (top, ht) = (mid - 5.0, 10.0);
+        let (r0, r1) = (x(r.start), x(r.end).max(x(r.start) + 2.0));
+        let solid = |cr: &cairo::Context, c, x0: f64, x1: f64| {
+            set(cr, c, 1.0);
+            crate::tile::rounded(cr, x0, top, (x1 - x0).max(2.0), ht, 2.0);
+            let _ = cr.fill();
+        };
+        let dashed = |cr: &cairo::Context, c, x0: f64, x1: f64| {
+            set(cr, c, 0.9);
+            cr.set_dash(&[3.0, 2.0], 0.0);
+            crate::tile::rounded(cr, x0 + 0.5, top + 0.5, (x1 - x0 - 1.0).max(2.0), ht - 1.0, 2.0);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        };
+        match r.kind {
+            RowKind::Ok => solid(cr, GO, r0, r1),
+            RowKind::Failed => solid(cr, STOP, r0, r1),
+            RowKind::Stopped => solid(cr, DIM, r0, r1),
+            RowKind::Running => {
+                let now = x(0.0);
+                solid(cr, CAUTION, r0, now);
+                dashed(cr, CAUTION, now, r1);
+            }
+            RowKind::Next => dashed(cr, FROST, r0, r1),
+        }
+        if r.guessed {
+            set(cr, DIM, 1.0);
+            cr.move_to(r1 + 4.0, mid + 3.5);
+            let _ = cr.show_text("?");
+        }
+    }
+    // Now.
+    let nx = x(0.0).round() + 0.5;
+    set(cr, CAUTION, 0.9);
+    cr.move_to(nx, AXIS_H - 2.0);
+    cr.line_to(nx, bottom);
+    let _ = cr.stroke();
+}

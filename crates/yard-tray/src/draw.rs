@@ -117,7 +117,7 @@ pub fn error_code(text: &str) -> Option<String> {
     re.captures(text).map(|c| c[1].to_string())
 }
 
-fn ellipsize(p: &egui::Painter, text: &str, font: &FontId, max: f32) -> String {
+pub fn ellipsize(p: &egui::Painter, text: &str, font: &FontId, max: f32) -> String {
     let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), FG).size().x;
     if width(text) <= max {
         return text.to_string();

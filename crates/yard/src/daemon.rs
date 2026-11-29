@@ -185,6 +185,8 @@ pub struct Daemon {
     next_run: u64,
     queue: VecDeque<String>,
     mainline: Option<String>,
+    /// Main line runs that ended in the last hour, for the boards' timeline.
+    line_runs: VecDeque<LineRun>,
     history: History,
     history_dirty: bool,
     subs: Vec<Sub>,
@@ -270,6 +272,7 @@ pub fn run() -> Result<()> {
     let mut d = Daemon::new(tx);
     d.reload(true);
     d.adopt();
+    d.seed_line();
     eprintln!("switchyard: {} tasks, {} backend, {}", d.tasks.len(), d.sup.name(), yard_core::transport::endpoint().display());
     d.event_loop(rx);
     d.history.save();
@@ -364,6 +367,13 @@ fn run_hook_command(shell: &[String], cmd: &str, env: &BTreeMap<String, String>,
 }
 
 /// Where a watched timer's last run's journal is written.
+/// A finished run as the main line saw it: a task that launches something
+/// after its build gives the line back when the build ends.
+fn line_run(r: &RunRecord) -> LineRun {
+    let ended = if r.build_secs > 0.0 { (r.started + r.build_secs).min(r.ended) } else { r.ended };
+    LineRun { task: r.task.clone(), label: r.label.clone(), asked: r.requested, started: r.started, ended, outcome: r.outcome }
+}
+
 fn timer_log(id: &str) -> PathBuf {
     paths::state_dir().join("timers").join(format!("{}.log", manifest::unit_safe(id)))
 }
@@ -423,6 +433,7 @@ impl Daemon {
             next_run: start,
             queue: VecDeque::new(),
             mainline: None,
+            line_runs: VecDeque::new(),
             history: History::load(),
             history_dirty: false,
             subs: vec![],
@@ -1508,6 +1519,28 @@ impl Daemon {
         Some(GitRef { sha, branch, dirty })
     }
 
+    /// Loads the last hour of main line runs from the history, so a restarted
+    /// daemon's timeline is not empty. Exec tasks are gone by now, but every
+    /// one was heavy.
+    fn seed_line(&mut self) {
+        let t = now();
+        let mut runs: Vec<LineRun> = crate::runlog::read(None, 500)
+            .iter()
+            .filter(|r| !r.steps.is_empty())
+            .filter(|r| r.task.starts_with("exec.") || self.def(&r.task).is_some_and(|d| d.heavy))
+            .map(line_run)
+            .filter(|r| r.ended >= t - yard_core::line::WINDOW_SECS)
+            .collect();
+        runs.sort_by(|a, b| a.ended.total_cmp(&b.ended));
+        self.line_runs = runs.into();
+    }
+
+    fn prune_line(&mut self, t: f64) {
+        while self.line_runs.front().is_some_and(|r| r.ended < t - yard_core::line::WINDOW_SECS) {
+            self.line_runs.pop_front();
+        }
+    }
+
     /// Writes the finished run to the history.
     fn write_record(&mut self, id: &str, outcome: Outcome, code: i32, message: Option<String>, error: Option<ErrorHit>) {
         let Some(def) = self.def(id).cloned() else { return };
@@ -1551,6 +1584,12 @@ impl Daemon {
                 self.history.task(id).delivered = Some(Delivered { sha: g.sha.clone(), at: t });
                 self.history_dirty = true;
             }
+        }
+        if def.heavy && !rec.steps.is_empty() {
+            // A server's record lands when it stops, long after its build.
+            self.line_runs.push_back(line_run(&rec));
+            self.line_runs.make_contiguous().sort_by(|a, b| a.ended.total_cmp(&b.ended));
+            self.prune_line(t);
         }
         crate::runlog::append(&rec);
         self.run_hook(&rec, &def.tags, &def.dir);
@@ -2280,6 +2319,17 @@ impl Daemon {
             min_free: self.cfg.mainline.min_free_bytes(),
             cap: self.cfg.mainline.mem_bytes(),
             current_mem: self.mainline.as_ref().and_then(|m| self.rt.get(m)).and_then(|r| r.mem),
+            asked: self
+                .mainline
+                .iter()
+                .chain(self.queue.iter())
+                .filter_map(|id| {
+                    let r = self.rt.get(id)?;
+                    let at = r.meta.as_ref().map(|m| m.requested).or(r.requested)?;
+                    Some((id.clone(), at))
+                })
+                .collect(),
+            recent: self.line_runs.iter().filter(|r| r.ended >= t - yard_core::line::WINDOW_SECS).cloned().collect(),
         };
         let aggregate = Aggregate::from_tasks(&tasks);
         let tabs = if self.cfg.tabs.is_empty() {
@@ -2666,5 +2716,26 @@ impl Daemon {
         }
         self.dirty = true;
         let _ = self.tx.send(Msg::Wake);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(build_secs: f64) -> RunRecord {
+        let json = format!(
+            r#"{{"run":1,"task":"storefront","label":"storefront","requested":90,"started":100,"ended":1000,"outcome":"ok","build_secs":{build_secs}}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn a_line_run_ends_when_its_build_does() {
+        // Built for 30 s, then served until 1000: the line was free at 130.
+        let r = line_run(&record(30.0));
+        assert_eq!((r.asked, r.started, r.ended), (90.0, 100.0, 130.0));
+        // A build-only record has no launch to leave out.
+        assert_eq!(line_run(&record(0.0)).ended, 1000.0);
     }
 }

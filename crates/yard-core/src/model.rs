@@ -5,6 +5,7 @@ use crate::errors::ErrorHit;
 use crate::manifest::Confirm;
 use crate::Problem;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
@@ -173,7 +174,7 @@ impl TargetView {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TaskView {
     pub id: String,
     pub label: String,
@@ -241,6 +242,26 @@ pub struct MainlineView {
     pub cap: u64,
     /// Memory used by the current heavy build's unit.
     pub current_mem: Option<u64>,
+    /// When each job on the line (the current one and every queued one) was
+    /// asked for, in unix seconds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked: BTreeMap<String, f64>,
+    /// Heavy runs that ended within the last hour, oldest first: the past
+    /// half of a board's timeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<LineRun>,
+}
+
+/// A finished run on the main line, as the timeline draws it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LineRun {
+    pub task: String,
+    pub label: String,
+    /// Unix seconds: asked for, started on the line, ended.
+    pub asked: f64,
+    pub started: f64,
+    pub ended: f64,
+    pub outcome: Outcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

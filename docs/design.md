@@ -165,6 +165,31 @@ below `mainline.min_free`. Each heavy build gets `MemoryMax` from the task or
 `mainline.mem`, `MemorySwapMax=0`, `CPUWeight=idle` and nice 19. Non-heavy
 tasks never wait.
 
+Both boards show the line as a strip above the tiles while anything is on
+it. Its header has the current build's memory against the cap, how many jobs
+wait, when the line should clear and how many of those times are guesses. A
+switch at its right (or ctrl+l) picks one of two views, and the board starts
+on the train:
+
+- **Train.** One car per job: the build on the line first (elapsed time, its
+  step, a bar against its usual time), then each waiting job in order with
+  how long it has waited and how long it usually takes. A car that has
+  waited 5 minutes turns red. The repo or agent session an exec came from is
+  its second line, without the session folder's date.
+- **Timeline.** One row per job over the last hour (at most 10 past runs),
+  then the current build and the queue projected past "now": hatched while
+  waiting, solid while running (green ok, red failed, grey stopped), dashed
+  for what is projected. Its headline is the time waited for the line this
+  hour, the worst wait, and when it clears.
+
+Clicking a car or a row opens that task's log. Projections use each task's
+typical run (the median of its last ten clean ones); a job with none counts
+as 5 minutes and is marked as a guess. `yard_core::line::plan` computes both
+views, so the two boards agree. The snapshot's `mainline` carries what they
+need: `asked` (when each job on the line was asked for) and `recent` (heavy
+runs that ended in the last hour, kept in memory by the daemon and reloaded
+from the history when it starts).
+
 ### Schedules
 
 A task with `schedule` also runs on its own. The daemon is the clock: on its
@@ -848,6 +873,7 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 | Grid | Space | variants for the selected tile |
 | Grid | `/` | filter |
 | Grid | Tab, Shift+Tab, 1-9 | switch tabs |
+| Any | ctrl+l | switch the main line between train and timeline |
 | Log | `y` | copy the error with context |
 | Log | `e` | open the error location in the editor |
 | Log | `r` | run again |

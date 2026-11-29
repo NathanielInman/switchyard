@@ -6,6 +6,7 @@ pub mod errors;
 pub mod history;
 pub mod hypr;
 pub mod inspect;
+pub mod line;
 pub mod manifest;
 pub mod model;
 pub mod paths;

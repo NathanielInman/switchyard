@@ -75,6 +75,33 @@ entry.search:focus-within { border-color: @yard_accent; }
 .mainline.memory { background: alpha(@yard_stop, 0.08); border-color: alpha(@yard_stop, 0.35); }
 .gauge { color: @yard_caution; }
 .gauge.track { color: #3a3e45; }
+.mainline .seg { border: 1px solid alpha(@yard_caution, 0.3); border-radius: 6px; }
+.mainline .seg button {
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  box-shadow: none;
+  min-height: 0;
+  padding: 1px 9px;
+  color: @yard_dim;
+  font-size: 11.5px;
+}
+.mainline .seg button:hover { color: @yard_fg; }
+.mainline .seg button.on { background: alpha(@yard_caution, 0.16); color: @yard_caution; }
+.car {
+  background: @yard_tile;
+  border: 1px solid @yard_border;
+  border-radius: 7px;
+  padding: 5px 9px;
+  min-width: 132px;
+}
+.car:hover { background: @yard_tile_hover; border-color: @yard_accent; }
+.car.engine { border-color: alpha(@yard_caution, 0.7); }
+.car-what { font-weight: bold; }
+.car-sub, .car-meta { font-size: 11.5px; }
+.car.long .waited { color: @yard_stop; }
+.coupler { background: @yard_border; min-height: 2px; min-width: 10px; }
+.line-stats, .line-legend { font-size: 11.5px; }
 
 .problems {
   color: @yard_caution;

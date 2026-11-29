@@ -125,7 +125,10 @@ cargo build && examples/demo/run-demo.sh
       <img src="docs/assets/mainline.svg" alt="The main line: one heavy build running, two waiting, a light task running beside them, and a memory bar with a start limit."><br>
       <b>The main line.</b> Tasks marked <code>heavy</code> build one at a
       time. The next one starts by itself when the slot frees up and memory
-      allows. Each build runs in its own capped systemd unit.
+      allows. Each build runs in its own capped systemd unit. The strip
+      shows the line as a train of waiting jobs with their waits and usual
+      times; its <b>Timeline</b> switch (or <kbd>ctrl</kbd>+<kbd>l</kbd>)
+      draws the last hour of builds and the projected queue instead.
     </td>
   </tr>
 </table>
@@ -330,6 +333,7 @@ Switchyard tasks to a repo.
 | <kbd>Shift</kbd> + letter | its variants | |
 | <kbd>/</kbd> | filter | |
 | <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>9</kbd> | switch tabs | |
+| <kbd>ctrl</kbd>+<kbd>l</kbd> | main line: train or timeline | |
 | <kbd>y</kbd> | | copy the error with context |
 | <kbd>e</kbd> | | open the error in your editor |
 | <kbd>r</kbd> | | run again |

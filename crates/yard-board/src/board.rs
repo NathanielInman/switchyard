@@ -15,7 +15,6 @@ use yard_core::manifest::Confirm;
 use yard_core::model::*;
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request};
 use yard_core::search::{floor, rank, ranked, score, shelf_hay, split_tags};
-use yard_core::size::human;
 
 pub enum Msg {
     /// Another app's drawer opened: close this one.
@@ -117,10 +116,7 @@ pub struct Board {
     tabs_box: gtk::Box,
     search: gtk::Entry,
     problems: gtk::Label,
-    mainline: gtk::Box,
-    ml_label: gtk::Label,
-    ml_gauge: gtk::DrawingArea,
-    ml_text: gtk::Label,
+    line: Rc<crate::lineview::LineView>,
     stack: gtk::Stack,
     flow: gtk::FlowBox,
     grid_scroller: gtk::ScrolledWindow,
@@ -155,7 +151,6 @@ pub struct Board {
     ticker: RefCell<Option<glib::SourceId>>,
     last_slow: Cell<Option<Instant>>,
     connected: Cell<bool>,
-    gauge_frac: Cell<f64>,
 }
 
 fn label(text: &str, class: &str) -> gtk::Label {
@@ -200,25 +195,7 @@ impl Board {
         problems.set_wrap(true);
 
         // ---- main line
-        let mainline = gtk::Box::new(gtk::Orientation::Horizontal, 9);
-        mainline.add_css_class("mainline");
-        let ml_lamp = gtk::Label::new(Some("●"));
-        ml_lamp.add_css_class("lamp");
-        ml_lamp.add_css_class("building");
-        let ml_label = label("", "");
-        ml_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        ml_label.set_hexpand(true);
-        let ml_gauge = gtk::DrawingArea::new();
-        ml_gauge.add_css_class("gauge");
-        ml_gauge.set_content_height(6);
-        ml_gauge.set_content_width(90);
-        ml_gauge.set_valign(gtk::Align::Center);
-        let ml_text = label("", "dim");
-        mainline.append(&ml_lamp);
-        mainline.append(&ml_label);
-        mainline.append(&ml_gauge);
-        mainline.append(&ml_text);
-        mainline.set_visible(false);
+        let line = crate::lineview::LineView::new();
 
         // ---- grid
         let flow = gtk::FlowBox::new();
@@ -280,7 +257,7 @@ impl Board {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.append(&header);
         body.append(&problems);
-        body.append(&mainline);
+        body.append(&line.root);
         body.append(&stack);
         body.append(&recent);
         body.append(&footer);
@@ -310,10 +287,7 @@ impl Board {
             tabs_box,
             search,
             problems,
-            mainline,
-            ml_label,
-            ml_gauge,
-            ml_text,
+            line,
             stack,
             flow,
             grid_scroller,
@@ -346,7 +320,6 @@ impl Board {
             ticker: RefCell::new(None),
             last_slow: Cell::new(None),
             connected: Cell::new(false),
-            gauge_frac: Cell::new(0.0),
         });
         b.wire();
         let w = Rc::downgrade(&b);
@@ -378,16 +351,10 @@ impl Board {
             }
         });
         let w = Rc::downgrade(self);
-        self.ml_gauge.set_draw_func(move |area, cr, wd, ht| {
-            let Some(b) = w.upgrade() else { return };
-            let c = area.color();
-            let (wd, ht) = (wd as f64, ht as f64);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.1);
-            crate::tile::rounded(cr, 0.0, 0.0, wd, ht, ht / 2.0);
-            let _ = cr.fill();
-            cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 1.0);
-            crate::tile::rounded(cr, 0.0, 0.0, (wd * b.gauge_frac.get()).max(ht), ht, ht / 2.0);
-            let _ = cr.fill();
+        self.line.connect_open(move |id| {
+            if let Some(b) = w.upgrade() {
+                b.open_log(&id);
+            }
         });
 
         // Keyboard.
@@ -822,6 +789,7 @@ impl Board {
                 }
             }
         }
+        self.render_mainline();
         if let Mode::Log(id) = self.mode.borrow().clone() {
             self.log.poll();
             if let Some(v) = self.task(&id) {
@@ -974,54 +942,9 @@ impl Board {
     }
 
     fn render_mainline(&self) {
-        let snap = self.snap.borrow();
-        let Some(s) = snap.as_ref() else { return };
-        let m = &s.mainline;
-        let label_of = |id: &str| s.tasks.iter().find(|t| t.id == id).map(|t| t.label.clone()).unwrap_or_else(|| id.to_string());
-        if m.current.is_none() && m.queue.is_empty() {
-            self.mainline.set_visible(false);
-            return;
+        if let Some(s) = self.snap.borrow().as_ref() {
+            self.line.update(s, now_corrected());
         }
-        self.mainline.set_visible(true);
-        if m.waiting_memory {
-            self.mainline.add_css_class("memory");
-        } else {
-            self.mainline.remove_css_class("memory");
-        }
-        match &m.current {
-            Some(cur) => {
-                let step = s
-                    .tasks
-                    .iter()
-                    .find(|t| &t.id == cur)
-                    .and_then(|t| t.step.as_ref().filter(|st| st.total > 0).map(|st| format!(" · {}", st.name)))
-                    .unwrap_or_default();
-                self.ml_label.set_text(&format!("Main line: {}{step}", label_of(cur)));
-                let used = m.current_mem.unwrap_or(0);
-                self.gauge_frac.set((used as f64 / m.cap.max(1) as f64).clamp(0.0, 1.0));
-                self.ml_gauge.set_visible(true);
-                let waiting = if m.queue.is_empty() {
-                    String::new()
-                } else if m.queue.len() == 1 {
-                    format!(" · {} waiting", label_of(&m.queue[0]))
-                } else {
-                    format!(" · {} waiting", m.queue.len())
-                };
-                self.ml_text.set_text(&format!("{} of {}{waiting}", human(used), human(m.cap)));
-            }
-            None => {
-                let head = m.queue.first().map(|h| label_of(h)).unwrap_or_default();
-                if m.waiting_memory {
-                    self.ml_label.set_text(&format!("Main line: {head} waiting for memory"));
-                    self.gauge_frac.set(1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64));
-                    self.ml_text.set_text(&format!("needs {} free, {} available", human(m.min_free), human(m.mem_available)));
-                } else {
-                    self.ml_label.set_text(&format!("Main line: {head} next"));
-                    self.ml_text.set_text("");
-                }
-            }
-        }
-        self.ml_gauge.queue_draw();
     }
 
     fn visible_tasks(&self) -> Vec<TaskView> {
@@ -1215,6 +1138,7 @@ impl Board {
             "↵ choose   1-9 pick   s star   esc back"
         } else {
             match &*self.mode.borrow() {
+                Mode::Grid if self.line.root.is_visible() => "a-z run   ⇧ variants   / filter   ^l line view   tab next   esc close",
                 Mode::Grid => "a-z run   ⇧ variants   / filter   tab next   esc close",
                 Mode::Log(_) => "",
                 Mode::Shelf => "↵ run   m man page   / filter   tab next   esc close",
@@ -1822,6 +1746,11 @@ impl Board {
         }
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let esc = key == gdk::Key::Escape;
+
+        if ctrl && key == gdk::Key::l && self.line.root.is_visible() {
+            self.line.toggle();
+            return Stop;
+        }
 
         // Menus first.
         if self.menu.borrow().is_some() {
