@@ -361,6 +361,35 @@ memory, queue time (or "scheduled" for a run its schedule started), the
 commit (or the last green commit for a failure), and replays it with the same
 params or opens that run's own log.
 
+## Exec
+
+`yard exec [--mem 16G] -- <command>` puts any command on the main line, so
+heavy work started from a terminal or by a coding agent (a test suite, an
+engine export, a release build, a batch sim) takes turns with the board's
+builds instead of running beside them. It behaves like running the command
+in place: it runs in the caller's directory with the caller's environment,
+its output (stdout and stderr, from the log) streams to stdout as it comes,
+and `yard exec` exits with the command's exit code. Waits for the main line
+or for memory are said on stderr. An interrupt (SIGINT, SIGTERM, SIGHUP:
+Ctrl-C, or a tool's timeout) stops the run and exits 128 plus the signal. It
+exits 125 when Switchyard could not run the command at all.
+
+Each exec is a task of its own while it is queued or building: heavy, tagged
+`exec`, with the main line's memory cap or `--mem`, `notify = "never"`, and
+the id `exec.<repo>.<what>`, where `<repo>` is the git repository's folder
+(the directory's name outside one) and `<what>` the program and its first
+argument that isn't a flag ("make test", "cargo build"; a shell's `-c` script
+is named by its own first words). It shows on the board while it waits or
+runs, leaves when it ends, and its runs share one History strip, log copies
+included. Asking for the same command in the same repo while one is queued or
+building follows that run instead of starting another.
+
+Stdin does not reach the command (it runs in a unit), so a command fed by a
+pipe or a heredoc should run directly. A script that wraps heavy commands
+(`lowprio`, say) should call `yard exec` only outside Switchyard runs
+(`YARD_TASK` unset): a task's step that queued again would wait behind its
+own task.
+
 ## Targets
 
 A task that puts a repo somewhere (a web host, a handheld, a store) names
@@ -777,6 +806,7 @@ events.
 {"cmd":"run_at","id":"hollowdeep","at":1795500000,"params":{}}
 {"cmd":"stop","id":"undertow"}
 {"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
+{"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"16G"}
 {"cmd":"ack","phase":"open"}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}

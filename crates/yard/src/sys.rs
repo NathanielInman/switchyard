@@ -149,6 +149,23 @@ pub fn git_info(dir: &Path) -> Option<GitInfo> {
     Some(g)
 }
 
+/// The name of the repository `dir` is in (its top folder's name), or `dir`'s
+/// own name outside one.
+pub fn repo_name(dir: &Path) -> String {
+    let top = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let at = top.as_deref().unwrap_or(dir);
+    at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into())
+}
+
 /// Commits on `dir`'s HEAD since `sha`, or None when `sha` isn't in the repo.
 pub fn commits_since(dir: &Path, sha: &str) -> Option<u32> {
     let out = Command::new("git")

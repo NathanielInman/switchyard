@@ -740,6 +740,7 @@ impl Daemon {
                 Reply::ok()
             }
             Request::Mark { id, commit, failed } => self.mark(&id, commit, failed),
+            Request::Exec { dir, argv, env, mem } => self.exec(dir, argv, env, mem),
             Request::Shutdown => {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 Reply::msg("shutting down")
@@ -1231,12 +1232,57 @@ impl Daemon {
         self.save_runs();
         let _ = std::fs::remove_file(exit_file(run, "build"));
         self.sup.forget(&rec.handle, code != 0);
+        let task = rec.task.clone();
         match rec.phase {
             RunPhase::Build => self.end_build(rec, code, oom),
             RunPhase::Launch => self.end_launch(rec, code, oom),
         }
+        self.drop_exec(&task);
         self.dirty = true;
         self.schedule();
+    }
+
+    /// An exec's task leaves once nothing of it is queued or running; its
+    /// History stays.
+    fn drop_exec(&mut self, id: &str) {
+        let done = self.def(id).is_some_and(|d| d.origin == manifest::Origin::Exec) && !self.rt.get(id).is_some_and(|r| r.phase.active());
+        if done {
+            self.tasks.retain(|t| t.id != id);
+        }
+    }
+
+    /// `yard exec`: `argv` as a heavy task of its own on the main line.
+    fn exec(&mut self, dir: String, argv: Vec<String>, env: BTreeMap<String, String>, mem: Option<String>) -> Reply {
+        if argv.is_empty() {
+            return Reply::err("nothing to run");
+        }
+        let dir = PathBuf::from(dir);
+        if !dir.is_dir() {
+            return Reply::err(format!("directory not found: {}", paths::tilde(&dir)));
+        }
+        let mem = match mem.as_deref() {
+            Some(m) => match yard_core::size::parse_size(m) {
+                Some(b) => Some(b),
+                None => return Reply::err(format!("--mem {m}: expected a size like 16G")),
+            },
+            None => None,
+        };
+        let def = manifest::exec_def(&dir, &argv, &sys::repo_name(&dir), mem, env, &self.cfg.log_dir());
+        let id = def.id.clone();
+        if self.rt.get(&id).is_some_and(|r| r.phase.active()) {
+            // The same command in the same repo is already on its way: wait for that one.
+            let label = def.label.clone();
+            return Reply { ok: true, task: Some(id), message: Some(format!("{label} is already queued; following it")), ..Default::default() };
+        }
+        match self.tasks.iter().position(|t| t.id == id) {
+            Some(i) => self.tasks[i] = def,
+            None => self.tasks.push(def),
+        }
+        self.rt.entry(id.clone()).or_insert_with(|| TaskRt { since: now(), ..Default::default() });
+        let r = self.request_run(&id, Pending::default());
+        // A start that failed at once (no such directory, no unit) leaves nothing running.
+        self.drop_exec(&id);
+        Reply { task: Some(id), ..r }
     }
 
     fn cleanup_run(&self, run: u64) {
@@ -1369,6 +1415,7 @@ impl Daemon {
         if notify {
             sys::notify(&format!("{label} failed"), &message, "critical");
         }
+        self.drop_exec(id);
     }
 
     fn fail(&mut self, def: &TaskDef, code: i32, oom: bool, step: Option<usize>, secs: f64, build: bool) {
@@ -2122,6 +2169,8 @@ impl Daemon {
         let tasks: Vec<TaskView> = self
             .tasks
             .iter()
+            // An exec shows only while it is queued or running.
+            .filter(|def| def.origin != manifest::Origin::Exec || self.rt.get(&def.id).is_some_and(|r| r.phase.active()))
             .map(|def| {
                 let empty = TaskRt::default();
                 let r = self.rt.get(&def.id).unwrap_or(&empty);

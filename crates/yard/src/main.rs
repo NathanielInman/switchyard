@@ -30,6 +30,10 @@ usage: yard <command> [args]
                            cancel its --at run
   log <id> [-f] [-n N]     print or follow a task's log
   ack [id]                 acknowledge failures
+  exec [--mem 16G] -- <command>
+                           run a command on the main line (queued, memory
+                           checked, capped) with its output here and its
+                           exit code; kept in History
   mark <id> [--commit sha] [--failed reason]
                            record a run done outside Switchyard (a deploy
                            by hand): ok at head or sha, or failed
@@ -87,6 +91,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "log" | "logs" => cli::log(rest),
         "ack" => cli::ack(rest),
         "mark" => cli::mark(rest),
+        "exec" => cli::exec(rest),
         "where" => cli::where_(rest),
         "status" => cli::status(),
         "history" => cli::history(rest),

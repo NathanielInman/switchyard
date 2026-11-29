@@ -59,6 +59,9 @@ pub enum Origin {
     Repo,
     Overlay,
     Script,
+    /// A command handed over with `yard exec`: kept only while it is queued
+    /// or running.
+    Exec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,6 +183,88 @@ pub fn unit_safe(id: &str) -> String {
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// A one-off command run on the main line (`yard exec`), as a task of its
+/// own. Named for its repo and what it runs ("exec.kepler452b-code.make-test"),
+/// so every run of the same command in the same repo shares a History strip.
+/// `repo` names the repository (its folder's name when it isn't one).
+pub fn exec_def(dir: &Path, argv: &[String], repo: &str, mem: Option<u64>, env: BTreeMap<String, String>, log_dir: &Path) -> TaskDef {
+    let what = exec_name(argv);
+    let id = format!("exec.{}.{}", slug(repo), slug(&what));
+    TaskDef {
+        id: id.clone(),
+        label: format!("{repo} · {what}"),
+        description: argv.join(" "),
+        dir: dir.to_path_buf(),
+        tags: vec!["exec".into()],
+        pin: None,
+        heavy: true,
+        mem,
+        idle_cpu: None,
+        env,
+        steps: vec![Step { name: what, cmd: argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ") }],
+        run: None,
+        log: log_dir.join(format!("{}.log", unit_safe(&id))),
+        clean: None,
+        check: None,
+        errors: vec![],
+        error_regex: None,
+        confirm: Confirm::None,
+        // Whoever ran it is watching its output; a failing test run is not news.
+        notify: NotifyMode::Never,
+        notify_tail: 0,
+        shelf: false,
+        retry: None,
+        params: vec![],
+        variants: vec![],
+        watch: vec![],
+        rerun: Rerun::default(),
+        schedule: None,
+        catch_up: false,
+        target: None,
+        source: dir.to_path_buf(),
+        origin: Origin::Exec,
+    }
+}
+
+/// What a command runs, in two words: the program and its first argument
+/// that isn't a flag ("make test", "cargo build", "godot run_tests.gd"). A
+/// shell's `-c` script is named by its own first words.
+pub fn exec_name(argv: &[String]) -> String {
+    let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).trim_end_matches([';', '&', '|']).to_string();
+    let Some(prog) = argv.first() else { return "command".into() };
+    if ["sh", "bash", "zsh", "dash"].contains(&base(prog).as_str()) {
+        if let Some(i) = argv.iter().position(|a| a == "-c") {
+            let words: Vec<String> = argv.get(i + 1).map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
+            if !words.is_empty() {
+                return exec_name(&words);
+            }
+        }
+    }
+    let mut name = base(prog);
+    if let Some(arg) = argv[1..].iter().find(|a| !a.starts_with('-') && !a.contains('=')) {
+        name = format!("{name} {}", base(arg));
+    }
+    name
+}
+
+/// Lowercase letters, digits and single '-' between them, at most 40 long.
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out: String = out.trim_end_matches('-').chars().take(40).collect();
+    if out.is_empty() {
+        "command".into()
+    } else {
+        out.trim_end_matches('-').to_string()
+    }
 }
 
 /// A target names a place in one short word ("web", "deck", "steam-beta").
@@ -744,6 +829,21 @@ mod tests {
         let mut p = vec![];
         let t = parse_manifest(text, Path::new("/code/game/.yard.toml"), Origin::Repo, Path::new("/logs"), &mut p);
         (t, p)
+    }
+
+    #[test]
+    fn an_exec_is_named_for_its_repo_and_command() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(exec_name(&v(&["make", "test"])), "make test");
+        assert_eq!(exec_name(&v(&["cargo", "build", "--release", "--locked"])), "cargo build");
+        assert_eq!(exec_name(&v(&["/scratch/godot/Godot_v4", "--headless", "--script", "tests/run_tests.gd"])), "Godot_v4 run_tests.gd");
+        assert_eq!(exec_name(&v(&["bash", "-c", "make deploy; echo done"])), "make deploy");
+        assert_eq!(exec_name(&v(&["sh", "-c", "echo hi"])), "echo hi");
+        let d = exec_def(Path::new("/code/kepler"), &v(&["make", "test"]), "Kepler452b", None, BTreeMap::new(), Path::new("/logs"));
+        assert_eq!(d.id, "exec.kepler452b.make-test");
+        assert_eq!(d.label, "Kepler452b · make test");
+        assert!(d.heavy && d.origin == Origin::Exec);
+        assert_eq!(d.steps[0].cmd, "make test");
     }
 
     #[test]

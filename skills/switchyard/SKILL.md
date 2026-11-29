@@ -109,6 +109,17 @@ A systemd timer that already exists needs no task: a `[[timer]] unit =
 the board. Only work that needs judgment at that later time belongs to an
 agent, and then the user starts it.
 
+## Heavy commands: yard exec
+
+Run heavy one-off work (test suites, engine exports, release builds, batch
+sims) with `yard exec [--mem 16G] -- <command>` instead of running it
+directly: it queues on the main line, waits for free memory, runs capped, and
+lands in History with its log. Output and exit code come back as if the
+command ran in place; an interrupt or timeout stops the run. Stdin is not
+passed through, so commands fed by a pipe or heredoc run directly. Inside a
+Switchyard task's steps (`YARD_TASK` set) run commands directly: queuing
+again would wait behind your own task.
+
 ## Where each build is
 
 Tasks with a `target` say what each place has. To answer "is the deck

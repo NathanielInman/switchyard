@@ -153,6 +153,18 @@ pub enum Request {
         oom: bool,
     },
     Shutdown,
+    /// Runs a command on the main line as a task of its own (`yard exec`):
+    /// in `dir`, with `env`, capped at `mem` ("16G"). The reply's `task` names
+    /// it; a run of the same command in the same repo already queued or
+    /// building is followed instead of started again.
+    Exec {
+        dir: String,
+        argv: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        mem: Option<String>,
+    },
     /// Records a run that happened outside Switchyard (`yard mark`): ok at
     /// `commit` (the repo's head when absent), or failed with `failed` as its
     /// message.
@@ -180,6 +192,9 @@ pub struct Reply {
     pub history: Option<Box<HistoryData>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspection: Option<Box<crate::inspect::InspectionData>>,
+    /// The task an `exec` started or joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

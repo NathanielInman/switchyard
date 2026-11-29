@@ -202,6 +202,191 @@ pub fn stop(rest: &[String]) -> Result<i32> {
     simple(Request::Stop { id: id.clone() })
 }
 
+/// Set by SIGINT, SIGTERM or SIGHUP while `yard exec` waits: stop the run.
+#[cfg(unix)]
+static INTERRUPTED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn on_signal(sig: libc::c_int) {
+    INTERRUPTED.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn interrupted() -> i32 {
+    #[cfg(unix)]
+    {
+        INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// `yard exec [--mem 16G] -- <command>`: runs a command on the main line as a
+/// task of its own and behaves like running it here: its output on stdout as
+/// it comes, and its exit code. Queue and memory waits are said on stderr.
+/// An interrupt stops the run. Exits 125 when Switchyard could not run it.
+pub fn exec(rest: &[String]) -> Result<i32> {
+    let mut mem = None;
+    let mut argv: Vec<String> = vec![];
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--" => {
+                argv.extend(it.by_ref().cloned());
+            }
+            "--mem" | "-m" => mem = Some(it.next().ok_or_else(|| anyhow!("--mem needs a size, like 16G"))?.clone()),
+            _ => {
+                argv.push(a.clone());
+                argv.extend(it.by_ref().cloned());
+            }
+        }
+    }
+    if argv.is_empty() {
+        eprintln!("usage: yard exec [--mem 16G] -- <command> [args...]");
+        return Ok(2);
+    }
+    #[cfg(unix)]
+    unsafe {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(sig, on_signal as *const () as libc::sighandler_t);
+        }
+    }
+    let dir = std::env::current_dir()?.to_string_lossy().to_string();
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let t0 = yard_core::model::now();
+    let reply = match send(Request::Exec { dir, argv, env, mem }) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("yard: {e:#}");
+            return Ok(125);
+        }
+    };
+    let Some(id) = reply.task.clone() else {
+        eprintln!("yard: the daemon named no task for this run");
+        return Ok(125);
+    };
+    if let Some(m) = &reply.message {
+        if !m.starts_with("building") {
+            eprintln!("yard: {m}");
+        }
+    }
+    let mut out = std::io::stdout();
+    let mut log: Option<(PathBuf, u64)> = None;
+    let mut said_wait = String::new();
+    let mut missing = 0;
+    loop {
+        if interrupted() != 0 {
+            let _ = request(&Request::Stop { id: id.clone() });
+            eprintln!("yard: stopped {id}");
+            return Ok(128 + interrupted());
+        }
+        let snap = snapshot()?;
+        let view = snap.tasks.iter().find(|t| t.id == id);
+        match view.map(|v| v.phase) {
+            Some(Phase::Queued) | Some(Phase::Waiting) => {
+                let v = view.unwrap();
+                let why = match (v.phase, &snap.mainline.current) {
+                    (Phase::Waiting, _) => v.message.clone().unwrap_or_else(|| "waiting for memory".into()),
+                    (_, Some(cur)) => format!("queued on the main line behind {cur}"),
+                    _ => "queued on the main line".into(),
+                };
+                if why != said_wait {
+                    eprintln!("yard: {why}");
+                    said_wait = why;
+                }
+            }
+            Some(_) if log.is_none() => {
+                log = view.map(|v| (PathBuf::from(&v.log), 0));
+            }
+            _ => {}
+        }
+        if let Some((path, pos)) = log.as_mut() {
+            *pos = copy_new(path, *pos, &mut out, false);
+        }
+        if view.is_none_or(|v| !v.phase.active()) {
+            // Finished: its History record has the outcome and the code.
+            let h = send(Request::History { id: Some(id.clone()), limit: Some(20) })?;
+            let rec = h.history.and_then(|h| h.records.into_iter().filter(|r| r.task == id && r.ended >= t0 - 1.0).max_by(|a, b| a.ended.total_cmp(&b.ended)));
+            if let Some(rec) = rec {
+                match log.as_mut() {
+                    Some((path, pos)) => {
+                        copy_new(path, *pos, &mut out, true);
+                    }
+                    // Over before it was seen running: print the copy History kept.
+                    None => {
+                        if let Some(l) = rec.log.as_deref().map(PathBuf::from).or_else(|| view.map(|v| PathBuf::from(&v.log))) {
+                            copy_new(&l, 0, &mut out, true);
+                        }
+                    }
+                }
+                let _ = out.flush();
+                return Ok(match rec.outcome {
+                    yard_core::model::Outcome::Ok => 0,
+                    yard_core::model::Outcome::Stopped => 130,
+                    yard_core::model::Outcome::Failed => {
+                        if let Some(m) = rec.message.as_deref().filter(|_| rec.code <= 0) {
+                            eprintln!("yard: {m}");
+                        }
+                        if rec.code > 0 {
+                            rec.code
+                        } else {
+                            125
+                        }
+                    }
+                });
+            }
+            missing += 1;
+            if missing > 40 {
+                eprintln!("yard: {id} left the board without a result (did the daemon restart?)");
+                return Ok(125);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Copies the whole lines `path` gained past `pos` to `out` (everything, the
+/// last partial line too, when `last`), leaving out the runner's own
+/// "===== step 1/1: ... =====" markers so the output reads as the command's.
+/// Returns the new position.
+fn copy_new(path: &Path, pos: u64, out: &mut impl Write, last: bool) -> u64 {
+    let Ok(mut f) = std::fs::File::open(path) else { return pos };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // A log that shrank was started over.
+    let from = if len < pos { 0 } else { pos };
+    if len == from || f.seek(SeekFrom::Start(from)).is_err() {
+        return from;
+    }
+    let mut buf = vec![];
+    let _ = f.read_to_end(&mut buf);
+    let take = if last { buf.len() } else { buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0) };
+    for line in buf[..take].split_inclusive(|b| *b == b'\n') {
+        let _ = out.write_all(without_marker(line));
+    }
+    let _ = out.flush();
+    from + take as u64
+}
+
+/// `line` without the runner's own "===== step 1/1: ... =====" marker: the
+/// whole line when it is one, or the end of a line it was written onto (a
+/// command whose output had no final newline).
+fn without_marker(line: &[u8]) -> &[u8] {
+    let text = String::from_utf8_lossy(line);
+    if !text.trim_end().ends_with(" =====") {
+        return line;
+    }
+    for p in ["===== switchyard · ", "===== step ", "===== exit ", "===== build ok · "] {
+        if let Some(i) = text.find(p) {
+            // Byte offsets match while the line is valid UTF-8; otherwise keep it whole.
+            if text.len() == line.len() {
+                return &line[..i];
+            }
+        }
+    }
+    line
+}
+
 pub fn mark(rest: &[String]) -> Result<i32> {
     let mut id = None;
     let mut commit = None;

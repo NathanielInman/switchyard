@@ -561,6 +561,55 @@ fn targets_say_what_each_place_has() {
     assert!(table.contains("game") && table.contains("deck") && table.contains("at head") && table.contains("never"), "{table}");
 }
 
+#[test]
+#[cfg(not(windows))]
+fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
+    let sb = Sandbox::new("exec");
+    let work = sb.root.join("work");
+    let exec = |args: &[&str]| sb.cmd().current_dir(&work).arg("exec").args(args).output().unwrap();
+
+    // Output comes back on stdout and the command's own exit code is ours.
+    let o = exec(&["--", "sh", "-c", "echo out-line; echo err-line >&2; exit 0"]);
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(stdout.contains("out-line") && stdout.contains("err-line"), "{stdout}");
+    let o = exec(&["--", "sh", "-c", "echo broken; exit 3"]);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("broken"));
+
+    // It takes its turn on the main line behind a heavy build.
+    sb.run("heavy-a");
+    sb.wait_for("heavy-a", &["building"], 30);
+    let o = exec(&["--mem", "1G", "--", "sh", "-c", "echo after-the-build"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("queued on the main line"), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("after-the-build"));
+    assert_ne!(sb.task("heavy-a")["phase"], "building");
+
+    // Gone from the board once done; its runs share one History strip.
+    let ls = sb.cmd().args(["ls", "--json"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&ls.stdout).contains("exec."), "an exec stayed on the board");
+    let h = sb.cmd().args(["history", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap_or(Value::Null);
+    let runs: Vec<&Value> = h["records"]
+        .as_array()
+        .map(|a| a.iter().filter(|r| r["task"].as_str().is_some_and(|t| t.starts_with("exec.work.echo-"))).collect())
+        .unwrap_or_default();
+    assert_eq!(runs.len(), 3, "{h}");
+    assert!(runs.iter().any(|r| r["outcome"] == "failed" && r["code"] == 3 && r["label"] == "work · echo broken"), "{h}");
+
+    // Killing the waiting command (a tool's timeout) stops the run too.
+    let mut child = sb.cmd().current_dir(&work).args(["exec", "--", "sh", "-c", &cmds::sleep(60)]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    sb.wait_for("exec.work.sleep-60", &["building"], 30);
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
+    let start = Instant::now();
+    while sb.task("exec.work.sleep-60") != Value::Null {
+        assert!(start.elapsed() < Duration::from_secs(20), "the stopped exec stayed: {}", sb.task("exec.work.sleep-60"));
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 fn toml_str(s: &str) -> String {
     format!("'''{s}'''")
 }
