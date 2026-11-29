@@ -73,6 +73,7 @@ entry.search:focus-within { border-color: @yard_accent; }
   padding: 6px 10px;
 }
 .mainline.memory { background: alpha(@yard_stop, 0.08); border-color: alpha(@yard_stop, 0.35); }
+.mainline.idle { background: alpha(@yard_fg, 0.03); border-color: @yard_border; }
 .gauge { color: @yard_caution; }
 .gauge.track { color: #3a3e45; }
 .mainline .seg { border: 1px solid alpha(@yard_caution, 0.3); border-radius: 6px; }
@@ -88,6 +89,8 @@ entry.search:focus-within { border-color: @yard_accent; }
 }
 .mainline .seg button:hover { color: @yard_fg; }
 .mainline .seg button.on { background: alpha(@yard_caution, 0.16); color: @yard_caution; }
+.mainline.idle .seg { border-color: @yard_border; }
+.mainline.idle .seg button.on { background: alpha(@yard_fg, 0.08); color: @yard_fg; }
 .car {
   background: @yard_tile;
   border: 1px solid @yard_border;

@@ -32,6 +32,7 @@ struct CarW {
 
 pub struct LineView {
     pub root: gtk::Box,
+    lamp: gtk::Label,
     label: gtk::Label,
     gauge: gtk::DrawingArea,
     gauge_frac: Rc<Cell<f64>>,
@@ -47,6 +48,8 @@ pub struct LineView {
     chart: gtk::DrawingArea,
     plan: Rc<RefCell<Plan>>,
     detail: Cell<bool>,
+    /// Nothing on the line: the train has no cars to show.
+    idle: Cell<bool>,
     on_open: OpenFn,
 }
 
@@ -124,6 +127,7 @@ impl LineView {
 
         let v = Rc::new(LineView {
             root,
+            lamp,
             label: title,
             gauge,
             gauge_frac: Rc::new(Cell::new(0.0)),
@@ -139,6 +143,7 @@ impl LineView {
             chart,
             plan: Rc::new(RefCell::new(Plan::default())),
             detail: Cell::new(false),
+            idle: Cell::new(false),
             on_open: Rc::new(RefCell::new(None)),
         });
         v.wire();
@@ -207,7 +212,7 @@ impl LineView {
 
     fn show_view(&self) {
         let on = self.detail.get();
-        self.cars_scroll.set_visible(!on);
+        self.cars_scroll.set_visible(!on && !self.idle.get());
         self.timeline.set_visible(on);
         for (b, active) in [(&self.train_btn, !on), (&self.tl_btn, on)] {
             if active {
@@ -220,7 +225,7 @@ impl LineView {
 
     pub fn update(&self, s: &Snapshot, now: f64) {
         let m = &s.mainline;
-        if m.current.is_none() && m.queue.is_empty() {
+        if !line::visible(m, now) {
             self.root.set_visible(false);
             return;
         }
@@ -231,10 +236,30 @@ impl LineView {
             self.root.remove_css_class("memory");
         }
         let plan = line::plan(m, &s.tasks, now);
+        if plan.idle() != self.idle.get() {
+            self.idle.set(plan.idle());
+            self.show_view();
+        }
+        for (class, on) in [("idle", plan.idle()), ("building", !plan.idle())] {
+            if on {
+                self.lamp.add_css_class(class);
+            } else {
+                self.lamp.remove_css_class(class);
+            }
+        }
+        if plan.idle() {
+            self.root.add_css_class("idle");
+        } else {
+            self.root.remove_css_class("idle");
+        }
         let summary = plan.summary();
         let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
         let head = || plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
-        if m.current.is_some() {
+        if plan.idle() {
+            self.label.set_text("Main line idle");
+            self.gauge.set_visible(false);
+            self.text.set_text(&plan.idle_summary());
+        } else if m.current.is_some() {
             let used = m.current_mem.unwrap_or(0);
             self.label.set_text("Main line");
             self.gauge_frac.set((used as f64 / m.cap.max(1) as f64).clamp(0.0, 1.0));

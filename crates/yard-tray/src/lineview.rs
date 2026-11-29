@@ -19,14 +19,20 @@ const CAR_H: f32 = 56.0;
 /// when a car or a row was clicked.
 pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse: f32) -> Option<String> {
     let m = &s.mainline;
-    if m.current.is_none() && m.queue.is_empty() {
+    if !line::visible(m, now) {
         return None;
     }
     let plan = line::plan(m, &s.tasks, now);
-    let tint = if m.waiting_memory { STOP } else { CAUTION };
+    let tint = if plan.idle() {
+        DIM
+    } else if m.waiting_memory {
+        STOP
+    } else {
+        CAUTION
+    };
     let mut open = None;
     egui::Frame::new()
-        .fill(tint.gamma_multiply(0.08))
+        .fill(if plan.idle() { FG.gamma_multiply(0.03) } else { tint.gamma_multiply(0.08) })
         .stroke(Stroke::new(1.0, tint.gamma_multiply(0.3)))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(egui::Margin::symmetric(10, 6))
@@ -34,7 +40,13 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             header(ui, s, &plan, detail, pulse, tint);
-            open = if *detail { timeline(ui, &plan) } else { train(ui, &plan) };
+            open = if *detail {
+                timeline(ui, &plan)
+            } else if plan.idle() {
+                None
+            } else {
+                train(ui, &plan)
+            };
         });
     open
 }
@@ -43,11 +55,14 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
     let m = &s.mainline;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let p = ui.painter().clone();
-    draw::lamp(&p, pos2(rect.left() + 4.0, rect.center().y), Phase::Building, pulse, 0.0, 1.0);
+    let phase = if plan.idle() { Phase::Idle } else { Phase::Building };
+    draw::lamp(&p, pos2(rect.left() + 4.0, rect.center().y), phase, pulse, 0.0, 1.0);
     let summary = plan.summary();
     let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
     let head = plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
-    let (title, right, frac) = if m.current.is_some() {
+    let (title, right, frac) = if plan.idle() {
+        ("Main line idle".to_string(), plan.idle_summary(), None)
+    } else if m.current.is_some() {
         let used = m.current_mem.unwrap_or(0);
         ("Main line".to_string(), join(format!("{} of {}", human(used), human(m.cap))), Some(used as f32 / m.cap.max(1) as f32))
     } else if m.waiting_memory {
@@ -78,7 +93,9 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
         if active {
             p.rect_filled(r.shrink(1.0), CornerRadius::same(5), tint.gamma_multiply(0.18));
         }
-        let color = if active {
+        let color = if active && plan.idle() {
+            FG
+        } else if active {
             tint
         } else if resp.hovered() {
             FG

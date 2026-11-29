@@ -128,7 +128,8 @@ cargo build && examples/demo/run-demo.sh
       allows. Each build runs in its own capped systemd unit. The strip
       shows the line as a train of waiting jobs with their waits and usual
       times; its <b>Timeline</b> switch (or <kbd>ctrl</kbd>+<kbd>l</kbd>)
-      draws the last hour of builds and the projected queue instead.
+      draws the last hour of builds and the projected queue instead. It
+      stays for an hour after the line goes idle, so you can look back.
     </td>
   </tr>
 </table>

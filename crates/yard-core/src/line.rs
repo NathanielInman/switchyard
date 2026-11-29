@@ -5,7 +5,7 @@
 //! turns a snapshot into both, so the GTK board and the tray agree on every
 //! number.
 
-use crate::model::{clock, LineRun, MainlineView, Outcome, TaskView};
+use crate::model::{ago, clock, LineRun, MainlineView, Outcome, TaskView};
 
 /// What a job with no clean run yet is assumed to take.
 pub const GUESS_SECS: f64 = 300.0;
@@ -132,11 +132,45 @@ pub struct Plan {
     /// waits so far included.
     pub waited: f64,
     pub worst: f64,
+    /// Seconds since the last run on the line ended, within the hour.
+    pub last_ended: Option<f64>,
+    /// Heavy runs that finished within the hour.
+    pub runs: usize,
+}
+
+/// Whether a board shows the main line strip: while anything is on the line,
+/// and for an hour after the last run, so the timeline can look back.
+pub fn visible(m: &MainlineView, now: f64) -> bool {
+    m.current.is_some() || !m.queue.is_empty() || m.recent.iter().any(|r| r.ended >= now - WINDOW_SECS)
 }
 
 impl Plan {
     pub fn waiting(&self) -> usize {
         self.cars.iter().filter(|c| c.place.is_some()).count()
+    }
+
+    /// Nothing on the line now; the strip shows the hour behind it.
+    pub fn idle(&self) -> bool {
+        self.cars.is_empty()
+    }
+
+    /// The idle headline: "last run 4m ago · 6 runs this hour · waited 41m".
+    pub fn idle_summary(&self) -> String {
+        let mut parts = vec![];
+        if let Some(e) = self.last_ended {
+            parts.push(format!("last run {}", ago(e)));
+        }
+        parts.push(format!("{} {} this hour", self.runs, if self.runs == 1 { "run" } else { "runs" }));
+        parts.push(self.waits());
+        parts.join(" · ")
+    }
+
+    fn waits(&self) -> String {
+        if self.waited < 1.0 {
+            "no waits".into()
+        } else {
+            format!("waited {}", approx(self.waited))
+        }
     }
 
     /// The train's headline: "6 waiting · clears in ~19m · 2 guessed".
@@ -156,7 +190,7 @@ impl Plan {
 
     /// The timeline's headline: "waited 41m this hour · worst 18:20 · clears in ~19m".
     pub fn stats(&self) -> String {
-        let mut parts = vec![format!("waited {} this hour", approx(self.waited))];
+        let mut parts = vec![format!("{} this hour", self.waits())];
         if self.worst >= 1.0 {
             parts.push(format!("worst {}", clock(self.worst)));
         }
@@ -313,6 +347,8 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
     p.clears_in = if p.rows.is_empty() { 0.0 } else { free };
 
     let past: Vec<&LineRun> = m.recent.iter().filter(|r| r.ended >= now - WINDOW_SECS).collect();
+    p.runs = past.len();
+    p.last_ended = past.iter().map(|r| (now - r.ended).max(0.0)).reduce(f64::min);
     let waits = past.iter().map(|r| (r.started - r.asked).max(0.0)).chain(p.rows.iter().map(Row::waited));
     for w in waits {
         p.waited += w;
@@ -444,10 +480,27 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_line_still_shows_the_hour_behind_it() {
+        let (mut m, tasks) = line();
+        m.current = None;
+        m.queue.clear();
+        let now = 10_000.0;
+        assert!(visible(&m, now));
+        let p = plan(&m, &tasks, now);
+        assert!(p.idle());
+        assert_eq!(p.rows.len(), 1);
+        assert_eq!(p.idle_summary(), "last run 8m ago · 1 run this hour · waited 8m");
+        assert_eq!(p.stats(), "waited 8m this hour · worst 7:36");
+        // An hour on, there is nothing left to show.
+        assert!(!visible(&m, now + WINDOW_SECS));
+    }
+
+    #[test]
     fn an_empty_line_has_nothing_to_clear() {
         let p = plan(&MainlineView::default(), &[], 100.0);
         assert!(p.cars.is_empty() && p.rows.is_empty());
         assert_eq!(p.clears_in, 0.0);
         assert_eq!(p.summary(), "");
+        assert!(!visible(&MainlineView::default(), 100.0));
     }
 }

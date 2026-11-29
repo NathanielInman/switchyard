@@ -1230,7 +1230,7 @@ impl App {
     }
 
     fn line_visible(&self) -> bool {
-        self.snap.as_ref().is_some_and(|s| s.mainline.current.is_some() || !s.mainline.queue.is_empty())
+        self.snap.as_ref().is_some_and(|s| yard_core::line::visible(&s.mainline, self.now()))
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, max_h: f32) {

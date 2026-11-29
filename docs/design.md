@@ -166,12 +166,15 @@ below `mainline.min_free`. Each heavy build gets `MemoryMax` from the task or
 tasks never wait.
 
 Both boards show the line as a strip above the tiles while anything is on
-it. Its header has the current build's memory against the cap, how many jobs
-wait, when the line should clear and how many of those times are guesses. A
-switch at its right (or ctrl+l) picks one of two views, and the board starts
-on the train:
+it, and for an hour after the last run so the timeline can look back. Its
+header has the current build's memory against the cap, how many jobs wait,
+when the line should clear and how many of those times are guesses. With
+nothing on the line it turns grey and reads "Main line idle" with when the
+last run ended, how many ran this hour and the time spent waiting. A switch
+at its right (or ctrl+l) picks one of two views, and the board starts on the
+train:
 
-- **Train.** One car per job: the build on the line first (elapsed time, its
+- **Train.** Just the header while the line is idle; otherwise one car per job: the build on the line first (elapsed time, its
   step, a bar against its usual time), then each waiting job in order with
   how long it has waited and how long it usually takes. A car that has
   waited 5 minutes turns red. The repo or agent session an exec came from is
