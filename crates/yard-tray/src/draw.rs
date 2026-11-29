@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};
 use yard_core::manifest::Confirm;
-use yard_core::model::{ago, clock, duration, Outcome, Phase, TaskView};
+use yard_core::model::{ago, clock, duration, Outcome, Phase, TargetView, TaskView};
 use yard_core::size::human;
 
 pub const PANEL: Color32 = Color32::from_rgba_premultiplied(30, 32, 36, 245);
@@ -148,8 +148,12 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
         bg = lerp(bg, STOP, 0.12);
     }
     p.rect_filled(rect, CornerRadius::same(11), bg.gamma_multiply(o));
+    // A target behind or failed takes the edge while the task itself is quiet.
+    let worst = TargetView::worst(&v.repo_targets);
     let border = if look.selected {
         ACCENT
+    } else if matches!(v.phase, Phase::Idle | Phase::Ok) && !worst.is_empty() {
+        place_color(worst).gamma_multiply(0.7)
     } else {
         match v.phase {
             Phase::Idle => Color32::TRANSPARENT,
@@ -221,6 +225,34 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
         let r = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 15.0), vec2(w, 15.0));
         p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, CAUTION.gamma_multiply(0.5 * o)), StrokeKind::Inside);
         p.text(r.center(), Align2::CENTER_CENTER, label, f, CAUTION.gamma_multiply(o));
+    }
+    places(p, inner, v, o);
+}
+
+fn place_color(state: &str) -> Color32 {
+    match state {
+        "failed" => STOP,
+        "behind" => CAUTION,
+        "head" => GO,
+        _ => DIM,
+    }
+}
+
+/// The repo's targets as chips along the tile's bottom right ("web ●", "deck 23▼").
+fn places(p: &egui::Painter, inner: Rect, v: &TaskView, o: f32) {
+    let f = mono(10.0);
+    let mut x = inner.right();
+    for t in v.repo_targets.iter().rev() {
+        let text = t.chip();
+        let w = p.layout_no_wrap(text.clone(), f.clone(), FG).size().x + 10.0;
+        if x - w < inner.left() + inner.width() * 0.35 {
+            break;
+        }
+        let c = place_color(t.state());
+        let r = Rect::from_min_size(pos2(x - w, inner.bottom() - 15.0), vec2(w, 15.0));
+        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, c.gamma_multiply(0.5 * o)), StrokeKind::Inside);
+        p.text(r.center(), Align2::CENTER_CENTER, text, f.clone(), c.gamma_multiply(o));
+        x -= w + 4.0;
     }
 }
 
