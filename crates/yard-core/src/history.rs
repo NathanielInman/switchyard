@@ -79,6 +79,8 @@ pub enum Trigger {
     Schedule,
     /// A watched systemd timer's own run.
     Timer,
+    /// Recorded with `yard mark`: the work happened outside Switchyard.
+    Mark,
 }
 
 impl RunRecord {

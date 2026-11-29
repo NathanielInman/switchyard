@@ -36,6 +36,10 @@ that is not in the example below.
      must run in order belong in one task, not two schedules a few minutes
      apart. To move cron jobs over, `yard adopt cron` writes
      `tasks.d/cron.toml`; ask before the user's crontab lines are removed.
+   - `target = "web"` (or `"deck"`, `"steam"`, any short lowercase word)
+     on a task that deploys or installs the repo somewhere: its last good
+     run's commit becomes what that place has. The word is all Switchyard
+     learns; hosts and paths stay in the task's steps.
    - `errors` names the matchers for the toolchain (`rust`, `typescript`,
      `go`, `csharp`, `gradle`, `godot`, `python`, `generic`) so the log opens
      on the first real error.
@@ -104,6 +108,20 @@ A systemd timer that already exists needs no task: a `[[timer]] unit =
 "<name>"` entry in the user's `config.toml` (ask first) puts its health on
 the board. Only work that needs judgment at that later time belongs to an
 agent, and then the user starts it.
+
+## Where each build is
+
+Tasks with a `target` say what each place has. To answer "is the deck
+current?" or to catch places up:
+
+1. `yard where --json`: one row per repo, each target with `state` (`head`,
+   `behind`, `failed`, `never`), `sha`, `behind` (commits), `at` and
+   `failed` (the message).
+2. To catch a place up, `yard run` its task (the `task` field) and poll
+   `yard ls --json` as below. A task with `confirm` set waits for the user.
+3. A deploy you did outside Switchyard (a script by hand): record it with
+   `yard mark <task>` (head) or `yard mark <task> --commit <sha>`; a try that
+   could not reach the place with `yard mark <task> --failed "<why>"`.
 
 ## Diagnose a failed task
 

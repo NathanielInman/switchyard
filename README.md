@@ -137,6 +137,7 @@ cargo build && examples/demo/run-demo.sh
 | **History** | Every run is recorded with its step times, retries, queue wait, peak memory and commit, and folded into episodes by day: "broken for 18m, fixed by 3f2a1c", "9 ok, 23% slower in next build". Open a task's strip to see every run as a bar against its usual time, and any past run's own log. `yard history` prints the same in a terminal. |
 | **Schedules** | `schedule = "03:00"` (or `hourly`, `mon-fri 09:00`, `every 15m`, five cron fields) runs a task on its own, with the same log, lamp and History as a click. `catch_up = true` runs a slot missed while you were logged out once you are back. `yard run <id> --at 18:00` (or `tomorrow 08:00`, `in 30m`) books a single run instead. `yard adopt cron` turns your crontab into scheduled tasks and tells you which lines to remove. |
 | **Watched timers** | On Linux, list systemd timers you did not write as `[[timer]]` entries in the config and each gets a read-only tile: last result with its journal as the log, next run, History, and a red lamp when its service fails. Running a user timer's tile starts it now. Switchyard never edits the units. |
+| **Targets** | `target = "deck"` (or `web`, `steam`, any word) on a task that puts a repo somewhere makes its last good run's commit "what the deck has". Tiles show the repo's targets as chips, amber when the place is behind the repo's head and red when the last try failed; `yard where` prints the table. A deploy done by hand is recorded with `yard mark <id>` (or `--failed "deck asleep"`). Switchyard only learns the word; the task's own script knows where the place is. |
 | **Hooks** | `hooks.on_finish` runs your command after every finished run with `YARD_TASK`, `YARD_OUTCOME`, `YARD_TRIGGER`, `YARD_ERROR` and the run's log in its environment: file a todo when a nightly job fails, close it when the job passes. A hook that fails shows on the board. |
 | **Inspection** | Optional: add `[inspection]` with `roots = ["~/code/*"]` and a tab lists every repo there with one lamp and the thing that most needs you: commits on no remote, old uncommitted work, merged worktrees and branches, bots committing to your repos. A card shows churn and bug hotspots, monthly rhythm, who writes the code and build output size, and holding <kbd>w</kbd> or <kbd>b</kbd> clears merged worktrees or branches. Tags from each remote (`github`, your org) filter the list. `yard inspect` prints the same in a terminal. |
 | **Anchoring** | Reads the bar's position and your click from Hyprland's IPC, so the panel grows out of the icon on any edge. Falls back to a centered panel elsewhere. |
@@ -282,6 +283,7 @@ A manifest holds one or more tasks. The common keys:
 | `confirm` | `"hold"` or `"type"` for tasks you should not fire by reflex. |
 | `check` | A command that must pass after the steps, such as a health check. |
 | `schedule` | Also run on its own: `"03:00"`, `"hourly"`, `"mon-fri 09:00"`, `"every 15m"` or five cron fields. Add `catch_up = true` to run a missed slot later. |
+| `target` | Where the task puts the repo, in one word (`"web"`, `"deck"`): its last good run's commit is what that place has. See `yard where`. |
 
 The full reference, with every key and the config file, is in
 [docs/design.md](docs/design.md#manifest-reference). Example manifests live in
@@ -302,6 +304,8 @@ yard log <id> [-f]         print or follow a task's log
 yard history [id]          what ran, folded into episodes by day
 yard inspect [repo]        what each repo needs from you (with [inspection])
 yard ack                   acknowledge failures
+yard where                 what each target has: at head, behind or failed
+yard mark <id>             record a deploy done outside Switchyard
 yard add                   scaffold a .yard.toml in the current repo
 yard adopt cron            turn your crontab into scheduled tasks
 yard bar                   waybar module: stream the aggregate state

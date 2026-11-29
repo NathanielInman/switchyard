@@ -20,6 +20,17 @@ pub struct TaskHist {
     pub last: Option<LastRun>,
     #[serde(default)]
     pub params: BTreeMap<String, Vec<ParamUse>>,
+    /// For a task with a `target`: the commit its last good run (or `yard
+    /// mark`) put there.
+    #[serde(default)]
+    pub delivered: Option<Delivered>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Delivered {
+    pub sha: String,
+    /// Unix seconds.
+    pub at: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

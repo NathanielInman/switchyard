@@ -136,6 +136,10 @@ pub struct TaskDef {
     /// Runs a slot missed while the daemon was down or the machine asleep once
     /// it is back.
     pub catch_up: bool,
+    /// Where this task puts the repo's code ("web", "deck", "steam"): its
+    /// last good run's commit is what that place has. Only a word; the task's
+    /// own steps know where and how.
+    pub target: Option<String>,
     pub source: PathBuf,
     pub origin: Origin,
 }
@@ -176,6 +180,11 @@ pub fn unit_safe(id: &str) -> String {
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// A target names a place in one short word ("web", "deck", "steam-beta").
+pub fn valid_target(w: &str) -> bool {
+    !w.is_empty() && w.len() <= 24 && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c))
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +289,7 @@ struct RawTask {
     rerun: Option<Rerun>,
     schedule: Option<String>,
     catch_up: Option<bool>,
+    target: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -361,6 +371,8 @@ fn merge(t: RawTask, d: &RawTask) -> RawTask {
         // the whole file at once.
         schedule: t.schedule,
         catch_up: t.catch_up.or(d.catch_up),
+        // One place per task, as with `schedule`.
+        target: t.target,
     }
 }
 
@@ -466,6 +478,14 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         },
         None => None,
     };
+    let target = match t.target {
+        Some(w) if valid_target(&w) => Some(w),
+        Some(w) => {
+            problem(problems, format!("task \"{id}\": target \"{w}\" should be one short word: lowercase letters, digits, '-' or '_'"));
+            None
+        }
+        None => None,
+    };
     let retry = t.retry.map(|r| Retry { step: r.step, on: r.on.unwrap_or_default(), attempts: r.attempts.unwrap_or(3).max(1) });
     let log = match &t.log {
         Some(l) => paths::expand_in(l, ctx.base),
@@ -501,6 +521,7 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         rerun: t.rerun.unwrap_or_default(),
         schedule,
         catch_up: t.catch_up.unwrap_or(false),
+        target,
         source: ctx.source.to_path_buf(),
         origin: ctx.origin,
     })
@@ -723,6 +744,28 @@ mod tests {
         let mut p = vec![];
         let t = parse_manifest(text, Path::new("/code/game/.yard.toml"), Origin::Repo, Path::new("/logs"), &mut p);
         (t, p)
+    }
+
+    #[test]
+    fn a_target_is_one_word_per_task() {
+        let (t, p) = parse(
+            r#"
+            [defaults]
+            steps = ["make deploy"]
+            [task.web]
+            target = "web"
+            [task.deck]
+            target = "steam-deck"
+            [task.odd]
+            target = "Steam Deck"
+            "#,
+        );
+        let get = |id: &str| t.iter().find(|t| t.id == id).unwrap().target.clone();
+        assert_eq!(get("web").as_deref(), Some("web"));
+        assert_eq!(get("deck").as_deref(), Some("steam-deck"));
+        assert_eq!(get("odd"), None);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].message.contains("target \"Steam Deck\""), "{p:?}");
     }
 
     #[test]

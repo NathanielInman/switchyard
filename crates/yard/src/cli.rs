@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use yard_core::config::Config;
-use yard_core::model::{ago, clock, duration, Phase, Snapshot, TaskView};
+use yard_core::model::{ago, clock, duration, Phase, Snapshot, TargetView, TaskView};
 use yard_core::paths;
 use yard_core::protocol::{request, AckPhase, BarLine, Reply, Request, SubKind};
 
@@ -200,6 +200,120 @@ pub fn run(rest: &[String]) -> Result<i32> {
 pub fn stop(rest: &[String]) -> Result<i32> {
     let id = rest.first().ok_or_else(|| anyhow!("usage: yard stop <id>"))?;
     simple(Request::Stop { id: id.clone() })
+}
+
+pub fn mark(rest: &[String]) -> Result<i32> {
+    let mut id = None;
+    let mut commit = None;
+    let mut failed = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--commit" | "-c" => commit = Some(it.next().ok_or_else(|| anyhow!("--commit needs a commit"))?.clone()),
+            "--failed" => failed = Some(it.next().ok_or_else(|| anyhow!("--failed needs a reason, like \"deck offline\""))?.clone()),
+            s if id.is_none() => id = Some(s.to_string()),
+            s => bail!("unexpected argument \"{s}\""),
+        }
+    }
+    let id = id.ok_or_else(|| anyhow!("usage: yard mark <id> [--commit sha] [--failed reason]"))?;
+    simple(Request::Mark { id, commit, failed })
+}
+
+/// One repo's row in `yard where`.
+#[derive(serde::Serialize)]
+struct WhereRepo {
+    repo: String,
+    dir: String,
+    head: String,
+    targets: Vec<WhereTarget>,
+}
+
+#[derive(serde::Serialize)]
+struct WhereTarget {
+    name: String,
+    task: String,
+    state: &'static str,
+    #[serde(flatten)]
+    view: TargetView,
+}
+
+/// Every task with a `target`, grouped by repo: what each place has.
+fn where_rows(tasks: &[TaskView]) -> Vec<WhereRepo> {
+    let mut rows: Vec<WhereRepo> = vec![];
+    for t in tasks {
+        let Some(v) = &t.target else { continue };
+        let i = match rows.iter().position(|r| r.dir == t.dir) {
+            Some(i) => i,
+            None => {
+                let repo = Path::new(&t.dir).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| t.dir.clone());
+                let head = t.git.as_ref().map(|g| g.head.clone()).unwrap_or_default();
+                rows.push(WhereRepo { repo, dir: t.dir.clone(), head, targets: vec![] });
+                rows.len() - 1
+            }
+        };
+        rows[i].targets.push(WhereTarget { name: v.name.clone(), task: t.id.clone(), state: v.state(), view: v.clone() });
+    }
+    rows.sort_by(|a, b| a.repo.cmp(&b.repo));
+    for r in &mut rows {
+        r.targets.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    rows
+}
+
+pub fn where_(rest: &[String]) -> Result<i32> {
+    let snap = snapshot()?;
+    let rows = where_rows(&snap.tasks);
+    if rest.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(0);
+    }
+    if rows.is_empty() {
+        eprintln!("no task names a target yet: add `target = \"web\"` (or deck, steam...) to the tasks that deliver a repo");
+        return Ok(0);
+    }
+    let p = Paint::new();
+    let mut names: Vec<String> = rows.iter().flat_map(|r| r.targets.iter().map(|t| t.name.clone())).collect();
+    names.sort();
+    names.dedup();
+    // Each cell as (plain text, colour) so the columns line up under colour codes.
+    let cell = |t: &WhereTarget| -> (String, &'static str) {
+        let v = &t.view;
+        let when = |at: Option<f64>| at.map(|a| ago(snap.now - a)).unwrap_or_default();
+        match t.state {
+            "failed" => (format!("failed: {} ({})", v.failed.clone().unwrap_or_default(), when(v.failed_at)), "31"),
+            "never" => ("never".into(), "90"),
+            "behind" => (format!("{} behind ({}, {})", v.behind.unwrap_or(0), v.sha.clone().unwrap_or_default(), when(v.at)), "33"),
+            _ => (format!("at head ({})", when(v.at)), "32"),
+        }
+    };
+    let mut table: Vec<Vec<(String, &'static str)>> = vec![];
+    let mut header = vec![("repo".to_string(), "90"), ("head".to_string(), "90")];
+    header.extend(names.iter().map(|n| (n.clone(), "90")));
+    table.push(header);
+    for r in &rows {
+        let mut line = vec![(r.repo.clone(), ""), (r.head.clone(), "")];
+        for n in &names {
+            line.push(r.targets.iter().find(|t| &t.name == n).map(cell).unwrap_or_else(|| ("-".into(), "90")));
+        }
+        table.push(line);
+    }
+    let widths: Vec<usize> = (0..table[0].len()).map(|c| table.iter().map(|l| l[c].0.chars().count()).max().unwrap_or(0)).collect();
+    for line in &table {
+        let out: Vec<String> = line
+            .iter()
+            .zip(&widths)
+            .map(|((text, code), w)| {
+                let padded = format!("{text:w$}", w = *w);
+                if code.is_empty() {
+                    padded
+                } else {
+                    p.c(code, &padded)
+                }
+            })
+            .collect();
+        println!("{}", out.join("  ").trim_end());
+    }
+    Ok(0)
 }
 
 pub fn ack(rest: &[String]) -> Result<i32> {

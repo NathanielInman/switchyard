@@ -337,7 +337,7 @@ Every finished run appends one JSON line to
 `~/.local/state/switchyard/history/runs.jsonl` (outcome and exit code, the
 first error, each step's time and attempts, time in the main-line queue, peak
 memory and the cap, params and variant, the commit and branch at start, and
-its `trigger`: `manual`, `schedule` or `timer`) and
+its `trigger`: `manual`, `schedule`, `timer` or `mark`) and
 keeps a copy of the end of its log under `history/logs/<task>/<run>.log`, the
 newest 20 per task. The file is trimmed by half past 8 MB.
 
@@ -360,6 +360,42 @@ runs shaded as "usual". The card for a run shows where its time went, peak
 memory, queue time (or "scheduled" for a run its schedule started), the
 commit (or the last green commit for a failure), and replays it with the same
 params or opens that run's own log.
+
+## Targets
+
+A task that puts a repo somewhere (a web host, a handheld, a store) names
+the place in one word: `target = "web"`, `"deck"`, `"steam"`. The word is
+all Switchyard learns; how to reach the place stays in the task's own steps,
+so nothing about any one machine lives in Switchyard. A target is lowercase
+letters, digits, `-` and `_`, at most 24 characters, and belongs to one task
+(it is not taken from `[defaults]`).
+
+What a place has comes from History. A task's last good run with a target
+records the commit it started on as **delivered**; a later failure is shown
+against it until the next good run. `yard mark <id>` records a run that
+happened outside Switchyard (a deploy by hand, by an agent, from another
+tool) as a History record with `trigger: mark`: ok at the repo's head or at
+`--commit`, or failed with `--failed <reason>` (a handheld that was asleep).
+A running task refuses a mark; it records itself.
+
+On each git refresh (once a minute, and after a target's run or mark) the
+daemon counts the commits on the repo's head since each delivered one
+(`git rev-list --count <sha>..HEAD`). A target is then one of:
+
+| State | Meaning |
+|---|---|
+| `head` | the delivered commit is the repo's head |
+| `behind` | the head has moved on by `behind` commits |
+| `failed` | the latest try failed after the last good one |
+| `never` | nothing delivered yet |
+
+Each `TaskView` carries its own `target` and `repo_targets`, the targets of
+every task in the same directory. Both boards draw `repo_targets` as chips
+along the bottom of the tile ("web ●", "deck 23▼", "deck ✕", "steam –"),
+with a tooltip naming the commit and its age, and while the task itself is
+idle the tile's edge takes the worst one: amber for behind, red for failed.
+`yard where` prints one row per repo and one column per target name;
+`--json` gives the same rows for scripts and agents.
 
 ## Inspection
 
@@ -655,6 +691,7 @@ notify_tail = 0                       # include the last N log lines on success
 shelf = false                         # start on the Shelf
 schedule = "03:00"                    # also run on its own; see Schedules
 catch_up = true                       # run a missed slot once the daemon is back
+target = "deck"                       # what this task delivers the repo to; see Targets
 
 [task.lanternfall.retry]              # retry a step that crashed
 step = 2                              # 1-based; omit for every step
@@ -739,6 +776,7 @@ events.
 {"cmd":"run","id":"hollowdeep","params":{"seed":"7731904"},"variant":null}
 {"cmd":"run_at","id":"hollowdeep","at":1795500000,"params":{}}
 {"cmd":"stop","id":"undertow"}
+{"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
 {"cmd":"ack","phase":"open"}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}

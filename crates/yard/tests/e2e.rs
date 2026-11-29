@@ -490,6 +490,77 @@ fn the_finish_hook_hears_every_finished_run() {
     }
 }
 
+#[test]
+fn targets_say_what_each_place_has() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let sb = Sandbox::new("targets");
+    let repo = sb.root.join("repos/game");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(git(&repo, &["init", "-q"]));
+    let commit = |n: &str| {
+        std::fs::write(repo.join("f.txt"), n).unwrap();
+        assert!(git(&repo, &["add", "."]));
+        assert!(git(&repo, &["commit", "-q", "-m", n]));
+    };
+    commit("one");
+    let dir = repo.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/targets.toml"),
+        format!(
+            "[task.ship]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"deck\"\n\n[task.web]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"web\"\n\n[task.odd]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"Steam Deck\"\n",
+            ok = cmds::OK
+        ),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let ls = sb.cmd().arg("ls").output().unwrap();
+    assert!(String::from_utf8_lossy(&ls.stderr).contains("target \"Steam Deck\""), "{ls:?}");
+
+    // `yard where --json`: the repo's row and one target's state, once it settles.
+    let target = |name: &str, want: &str| -> Value {
+        let start = Instant::now();
+        loop {
+            let o = sb.cmd().args(["where", "--json"]).output().unwrap();
+            let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+            let t = v[0]["targets"].as_array().and_then(|a| a.iter().find(|t| t["name"] == name).cloned()).unwrap_or(Value::Null);
+            if t["state"] == want {
+                return t;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{name} never became {want}: {v}");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+    target("web", "never");
+
+    // A good run puts its commit there.
+    sb.run("ship");
+    sb.wait_for("ship", &["ok", "idle"], 30);
+    let t = target("deck", "head");
+    assert_eq!(t["task"], "ship");
+    assert!(t["sha"].as_str().is_some_and(|s| !s.is_empty()), "{t}");
+
+    // A failure after it shows until the next good one, which `yard mark` can record.
+    let o = sb.cmd().args(["mark", "ship", "--failed", "deck offline"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(target("deck", "failed")["failed"], "deck offline");
+    commit("two");
+    commit("three");
+    let o = sb.cmd().args(["mark", "ship", "--commit", "HEAD~1"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(target("deck", "behind")["behind"], 1);
+    let o = sb.cmd().args(["mark", "ship"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    target("deck", "head");
+    let bad = sb.cmd().args(["mark", "ship", "--commit", "nope"]).output().unwrap();
+    assert!(!bad.status.success());
+
+    // The table names the repo and each target's column.
+    let table = String::from_utf8_lossy(&sb.cmd().arg("where").output().unwrap().stdout).to_string();
+    assert!(table.contains("game") && table.contains("deck") && table.contains("at head") && table.contains("never"), "{table}");
+}
+
 fn toml_str(s: &str) -> String {
     format!("'''{s}'''")
 }

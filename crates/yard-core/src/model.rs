@@ -94,6 +94,78 @@ pub struct GitInfo {
     pub dirty: u32,
     pub ahead: u32,
     pub behind: u32,
+    /// The checked-out commit, abbreviated.
+    #[serde(default)]
+    pub head: String,
+}
+
+/// What a task with a `target` has put there: its last good run's commit,
+/// how far the repo has moved on since, and whether the latest try failed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct TargetView {
+    /// The manifest's word ("web", "deck").
+    pub name: String,
+    /// The commit the last good run (or `yard mark`) started on.
+    pub sha: Option<String>,
+    /// Unix seconds that run ended.
+    pub at: Option<f64>,
+    /// Commits on the repo's head since `sha`; None until counted, or when
+    /// `sha` is no longer in the repo.
+    pub behind: Option<u32>,
+    /// The latest try's message when it failed after the last good one.
+    pub failed: Option<String>,
+    /// Unix seconds of that failure.
+    pub failed_at: Option<f64>,
+}
+
+impl TargetView {
+    /// "head", "behind", "failed" or "never": how a chip is drawn.
+    pub fn state(&self) -> &'static str {
+        if self.failed.is_some() {
+            "failed"
+        } else if self.sha.is_none() {
+            "never"
+        } else if self.behind.unwrap_or(0) > 0 {
+            "behind"
+        } else {
+            "head"
+        }
+    }
+
+    /// The chip's words: "web ●", "deck 23▼", "deck ✕", "steam –".
+    pub fn chip(&self) -> String {
+        match self.state() {
+            "failed" => format!("{} ✕", self.name),
+            "never" => format!("{} –", self.name),
+            "behind" => format!("{} {}▼", self.name, self.behind.unwrap_or(0)),
+            _ => format!("{} ●", self.name),
+        }
+    }
+
+    /// The chip's tooltip: what is there, and since when.
+    pub fn detail(&self, now: f64) -> String {
+        let when = |at: Option<f64>| at.map(|a| ago(now - a)).unwrap_or_default();
+        let has = match (&self.sha, self.state()) {
+            (None, _) => format!("{}: nothing delivered yet", self.name),
+            (Some(sha), "behind") => format!("{}: {sha}, {} commits behind head ({})", self.name, self.behind.unwrap_or(0), when(self.at)),
+            (Some(sha), _) => format!("{}: {sha} ({})", self.name, when(self.at)),
+        };
+        match &self.failed {
+            Some(m) => format!("{has}\nlast try failed: {m} ({})", when(self.failed_at)),
+            None => has,
+        }
+    }
+
+    /// The worst of several, for a tile's edge: "failed", then "behind", else "".
+    pub fn worst(all: &[TargetView]) -> &'static str {
+        if all.iter().any(|t| t.state() == "failed") {
+            "failed"
+        } else if all.iter().any(|t| t.state() == "behind") {
+            "behind"
+        } else {
+            ""
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -144,6 +216,13 @@ pub struct TaskView {
     /// A systemd timer Switchyard only watches: no steps, params or variants.
     #[serde(default)]
     pub watched: bool,
+    /// Where this task delivers the repo (manifest `target`), and what it has.
+    #[serde(default)]
+    pub target: Option<TargetView>,
+    /// Every target of the tasks in this task's directory (its own too), by
+    /// name: the chips a tile shows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_targets: Vec<TargetView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -337,6 +416,31 @@ pub fn duration(secs: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn targets_draw_by_what_the_place_has() {
+        let t = |sha: Option<&str>, behind: Option<u32>, failed: Option<&str>| TargetView {
+            name: "deck".into(),
+            sha: sha.map(String::from),
+            at: Some(0.0),
+            behind,
+            failed: failed.map(String::from),
+            failed_at: Some(10.0),
+        };
+        let head = t(Some("abc1234"), Some(0), None);
+        let behind = t(Some("abc1234"), Some(23), None);
+        let failed = t(Some("abc1234"), Some(0), Some("deck offline"));
+        let never = t(None, None, None);
+        assert_eq!((head.state(), head.chip()), ("head", "deck ●".to_string()));
+        assert_eq!((behind.state(), behind.chip()), ("behind", "deck 23▼".to_string()));
+        assert_eq!((failed.state(), failed.chip()), ("failed", "deck ✕".to_string()));
+        assert_eq!((never.state(), never.chip()), ("never", "deck –".to_string()));
+        assert!(behind.detail(3600.0).contains("23 commits behind"));
+        assert!(failed.detail(3600.0).contains("last try failed: deck offline"));
+        assert_eq!(TargetView::worst(&[head.clone(), behind.clone()]), "behind");
+        assert_eq!(TargetView::worst(&[behind, failed]), "failed");
+        assert_eq!(TargetView::worst(&[head, never]), "");
+    }
     use super::*;
 
     #[test]

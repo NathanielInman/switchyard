@@ -1,6 +1,6 @@
 //! The daemon: one event loop that owns every task's state.
 
-use crate::history::{History, Later};
+use crate::history::{Delivered, History, Later};
 use crate::spec::{exit_file, spec_file, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
@@ -46,6 +46,8 @@ enum Msg {
     },
     Tick,
     Git(Vec<(PathBuf, Option<GitInfo>)>),
+    /// Targets: commits each task's delivered one is behind its repo's head.
+    Behind(Vec<(String, Option<u32>)>),
     /// Inspection: every repo's status from one sweep.
     InspectStatus(Vec<(PathBuf, Option<Status>)>),
     /// Inspection: one repo's history, read because its HEAD moved.
@@ -188,6 +190,8 @@ pub struct Daemon {
     pending_board: Option<(Event, Instant)>,
     board_spawned: Option<Instant>,
     git: HashMap<PathBuf, GitInfo>,
+    /// Per task with a target: commits its delivered one is behind.
+    behind: HashMap<String, Option<u32>>,
     git_at: Option<Instant>,
     git_busy: bool,
     shelf: Option<(ShelfData, Instant)>,
@@ -421,6 +425,7 @@ impl Daemon {
             pending_board: None,
             board_spawned: None,
             git: HashMap::new(),
+            behind: HashMap::new(),
             git_at: None,
             git_busy: false,
             shelf: None,
@@ -460,6 +465,10 @@ impl Daemon {
                             }
                         }
                     }
+                    self.dirty = true;
+                }
+                Msg::Behind(r) => {
+                    self.behind = r.into_iter().collect();
                     self.dirty = true;
                 }
                 Msg::InspectStatus(r) => self.inspect_status(r),
@@ -720,6 +729,7 @@ impl Daemon {
                 self.finished(run, code, oom);
                 Reply::ok()
             }
+            Request::Mark { id, commit, failed } => self.mark(&id, commit, failed),
             Request::Shutdown => {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 Reply::msg("shutting down")
@@ -1474,10 +1484,83 @@ impl Daemon {
             log,
             trigger: if m.scheduled { Trigger::Schedule } else { Trigger::Manual },
         };
+        if outcome == Outcome::Ok && def.target.is_some() {
+            if let Some(g) = &rec.git {
+                self.history.task(id).delivered = Some(Delivered { sha: g.sha.clone(), at: t });
+                self.history_dirty = true;
+            }
+        }
         crate::runlog::append(&rec);
         self.run_hook(&rec, &def.tags, &def.dir);
         self.history_rev += 1;
         self.dirty = true;
+        if def.target.is_some() {
+            self.refresh_git(true);
+        }
+    }
+
+    /// `yard mark`: a run of `id` that happened elsewhere (a deploy by hand,
+    /// an agent's), written to the history as one: ok at `commit` (head when
+    /// absent), or failed with `failed` as its message.
+    fn mark(&mut self, id: &str, commit: Option<String>, failed: Option<String>) -> Reply {
+        let Some(def) = self.def(id).cloned() else { return Reply::err(format!("no task called {id}")) };
+        if self.rt(id).phase.active() {
+            return Reply::err(format!("{id} is running; it records itself"));
+        }
+        let mut git = self.git_ref(&def.dir);
+        if let Some(c) = &commit {
+            let Some(sha) = sys::short_sha(&def.dir, c) else {
+                return Reply::err(format!("{c} is not a commit in {}", paths::tilde(&def.dir)));
+            };
+            if let Some(g) = git.as_mut() {
+                g.sha = sha;
+            }
+        }
+        let t = now();
+        let outcome = if failed.is_some() { Outcome::Failed } else { Outcome::Ok };
+        let run = self.next_run;
+        self.next_run += 1;
+        let rec = RunRecord {
+            run,
+            task: def.id.clone(),
+            label: def.label.clone(),
+            requested: t,
+            started: t,
+            ended: t,
+            outcome,
+            code: if failed.is_some() { 1 } else { 0 },
+            message: failed.clone(),
+            error: None,
+            steps: vec![],
+            queued_secs: 0.0,
+            build_secs: 0.0,
+            run_secs: 0.0,
+            peak_mem: None,
+            mem_cap: None,
+            params: BTreeMap::new(),
+            variant: None,
+            git: git.clone(),
+            log: None,
+            trigger: Trigger::Mark,
+        };
+        crate::runlog::append(&rec);
+        self.run_hook(&rec, &def.tags, &def.dir);
+        self.history_rev += 1;
+        let h = self.history.task(id);
+        h.last = Some(LastRun { outcome, at: t, duration: 0.0, message: failed.clone() });
+        if outcome == Outcome::Ok {
+            if let Some(g) = &git {
+                h.delivered = Some(Delivered { sha: g.sha.clone(), at: t });
+            }
+        }
+        self.history_dirty = true;
+        self.dirty = true;
+        self.refresh_git(true);
+        let sha = git.map(|g| g.sha).unwrap_or_default();
+        Reply::msg(match failed {
+            Some(m) => format!("{id}: marked failed ({m})"),
+            None => format!("{id}: marked at {sha}"),
+        })
     }
 
     /// Runs `hooks.on_finish` for a finished run, off the event loop, with
@@ -1494,6 +1577,7 @@ impl Daemon {
             Trigger::Manual => "manual",
             Trigger::Schedule => "schedule",
             Trigger::Timer => "timer",
+            Trigger::Mark => "mark",
         };
         let mut env = self.base_env.clone();
         for (k, v) in [
@@ -1857,6 +1941,8 @@ impl Daemon {
             next_run: s.and_then(|s| s.next),
             next_label: s.and_then(|s| s.next).map(|n| yard_core::schedule::next_label(n, t)),
             watched: true,
+            target: None,
+            repo_targets: vec![],
         }
     }
 
@@ -1973,6 +2059,16 @@ impl Daemon {
         let mut dirs: Vec<PathBuf> = self.tasks.iter().filter(|t| t.origin != manifest::Origin::Script).map(|t| t.dir.clone()).collect();
         dirs.sort();
         dirs.dedup();
+        // Each target's delivered commit, to count how far its repo has moved on.
+        let targets: Vec<(String, PathBuf, String)> = self
+            .tasks
+            .iter()
+            .filter(|t| t.target.is_some())
+            .filter_map(|t| {
+                let d = self.history.tasks.get(&t.id)?.delivered.as_ref()?;
+                Some((t.id.clone(), t.dir.clone(), d.sha.clone()))
+            })
+            .collect();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res: Vec<(PathBuf, Option<GitInfo>)> = dirs
@@ -1982,11 +2078,32 @@ impl Daemon {
                     (d, g)
                 })
                 .collect();
+            let behind: Vec<(String, Option<u32>)> =
+                targets.into_iter().map(|(id, dir, sha)| (id, sys::commits_since(&dir, &sha))).collect();
+            let _ = tx.send(Msg::Behind(behind));
             let _ = tx.send(Msg::Git(res));
         });
     }
 
     // ----------------------------------------------------------- output
+
+    /// What a task with a target has put there (TargetView).
+    fn target_view(&self, id: &str, name: &str) -> TargetView {
+        let hist = self.history.tasks.get(id);
+        let delivered = hist.and_then(|h| h.delivered.clone());
+        // A failure after the last good run means the place didn't get what was asked for.
+        let failed = hist
+            .and_then(|h| h.last.as_ref())
+            .filter(|l| l.outcome == Outcome::Failed && delivered.as_ref().is_none_or(|d| l.at > d.at));
+        TargetView {
+            name: name.to_string(),
+            sha: delivered.as_ref().map(|d| d.sha.clone()),
+            at: delivered.as_ref().map(|d| d.at),
+            behind: self.behind.get(id).copied().flatten(),
+            failed: failed.map(|l| l.message.clone().unwrap_or_else(|| "failed".into())),
+            failed_at: failed.map(|l| l.at),
+        }
+    }
 
     fn snapshot(&self) -> Snapshot {
         let t = now();
@@ -2052,6 +2169,17 @@ impl Daemon {
                     schedule: def.schedule.as_ref().map(|s| s.text().to_string()),
                     next_run: next.map(|(n, _)| n),
                     watched: false,
+                    target: def.target.as_ref().map(|name| self.target_view(&def.id, name)),
+                    repo_targets: {
+                        let mut v: Vec<TargetView> = self
+                            .tasks
+                            .iter()
+                            .filter(|o| o.dir == def.dir)
+                            .filter_map(|o| o.target.as_ref().map(|name| self.target_view(&o.id, name)))
+                            .collect();
+                        v.sort_by(|a, b| a.name.cmp(&b.name));
+                        v
+                    },
                     next_label: next.map(|(n, once)| {
                         let l = yard_core::schedule::next_label(n, t);
                         if once {

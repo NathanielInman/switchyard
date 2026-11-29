@@ -153,6 +153,16 @@ pub enum Request {
         oom: bool,
     },
     Shutdown,
+    /// Records a run that happened outside Switchyard (`yard mark`): ok at
+    /// `commit` (the repo's head when absent), or failed with `failed` as its
+    /// message.
+    Mark {
+        id: String,
+        #[serde(default)]
+        commit: Option<String>,
+        #[serde(default)]
+        failed: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

@@ -131,6 +131,9 @@ pub fn git_info(dir: &Path) -> Option<GitInfo> {
     for l in text.lines() {
         if let Some(b) = l.strip_prefix("# branch.head ") {
             g.branch = b.to_string();
+        } else if let Some(o) = l.strip_prefix("# branch.oid ") {
+            // "(initial)" before the first commit.
+            g.head = if o.starts_with('(') { String::new() } else { o.chars().take(7).collect() };
         } else if let Some(ab) = l.strip_prefix("# branch.ab ") {
             for part in ab.split_whitespace() {
                 if let Some(a) = part.strip_prefix('+') {
@@ -144,6 +147,35 @@ pub fn git_info(dir: &Path) -> Option<GitInfo> {
         }
     }
     Some(g)
+}
+
+/// Commits on `dir`'s HEAD since `sha`, or None when `sha` isn't in the repo.
+pub fn commits_since(dir: &Path, sha: &str) -> Option<u32> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-list", "--count", &format!("{sha}..HEAD")])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// `rev` in `dir` as an abbreviated commit, or None when git doesn't know it.
+pub fn short_sha(dir: &Path, rev: &str) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--short", &format!("{rev}^{{commit}}")])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Explicitly installed packages that ship a program in /usr/bin, with their
