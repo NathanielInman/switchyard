@@ -22,17 +22,18 @@ run=()
 command -v lowprio >/dev/null && run=(lowprio)
 for p in $platforms; do
   case $p in
-    linux) target=x86_64-unknown-linux-gnu ;;
+    # Linux is the host here: no --target, so it shares the normal build cache.
+    linux) [[ $(uname -s) == Linux ]] || continue; target= ;;
     windows) target=x86_64-pc-windows-gnu ;;
     macos) target=aarch64-apple-darwin ;;
     *) continue ;;
   esac
-  if ! rustup target list --installed | grep -qx "$target"; then
+  if [[ -n $target ]] && ! rustup target list --installed | grep -qx "$target"; then
     echo "pre-push: skipped $p; run rustup target add $target to check it" >&2
     continue
   fi
-  echo "pre-push: clippy for $p ($target)" >&2
-  if ! "${run[@]}" cargo clippy --workspace --all-targets --locked --target "$target" -- -D warnings; then
+  echo "pre-push: clippy for $p (${target:-host})" >&2
+  if ! "${run[@]}" cargo clippy --workspace --all-targets --locked ${target:+--target "$target"} -- -D warnings; then
     echo "error: the $p build is broken; fix it before pushing" >&2
     exit 1
   fi
