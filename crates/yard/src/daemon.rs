@@ -46,8 +46,10 @@ enum Msg {
     },
     Tick,
     Git(Vec<(PathBuf, Option<GitInfo>)>),
-    /// Targets: commits each task's delivered one is behind its repo's head.
-    Behind(Vec<(String, Option<u32>)>),
+    /// Targets: commits each task's delivered one is behind its repo's head,
+    /// from the refresh numbered first (a forced refresh can overtake an
+    /// earlier one, whose older counts are then dropped).
+    Behind(u64, Vec<(String, Option<u32>)>),
     /// Inspection: every repo's status from one sweep.
     InspectStatus(Vec<(PathBuf, Option<Status>)>),
     /// Inspection: one repo's history, read because its HEAD moved.
@@ -192,6 +194,9 @@ pub struct Daemon {
     git: HashMap<PathBuf, GitInfo>,
     /// Per task with a target: commits its delivered one is behind.
     behind: HashMap<String, Option<u32>>,
+    /// Numbers each git refresh; `behind_from` is the newest one applied.
+    git_gen: u64,
+    behind_from: u64,
     git_at: Option<Instant>,
     git_busy: bool,
     shelf: Option<(ShelfData, Instant)>,
@@ -426,6 +431,8 @@ impl Daemon {
             board_spawned: None,
             git: HashMap::new(),
             behind: HashMap::new(),
+            git_gen: 0,
+            behind_from: 0,
             git_at: None,
             git_busy: false,
             shelf: None,
@@ -467,9 +474,12 @@ impl Daemon {
                     }
                     self.dirty = true;
                 }
-                Msg::Behind(r) => {
-                    self.behind = r.into_iter().collect();
-                    self.dirty = true;
+                Msg::Behind(gen, r) => {
+                    if gen >= self.behind_from {
+                        self.behind_from = gen;
+                        self.behind = r.into_iter().collect();
+                        self.dirty = true;
+                    }
                 }
                 Msg::InspectStatus(r) => self.inspect_status(r),
                 Msg::InspectSignals(dir, sig) => {
@@ -2069,6 +2079,8 @@ impl Daemon {
                 Some((t.id.clone(), t.dir.clone(), d.sha.clone()))
             })
             .collect();
+        self.git_gen += 1;
+        let gen = self.git_gen;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res: Vec<(PathBuf, Option<GitInfo>)> = dirs
@@ -2080,7 +2092,7 @@ impl Daemon {
                 .collect();
             let behind: Vec<(String, Option<u32>)> =
                 targets.into_iter().map(|(id, dir, sha)| (id, sys::commits_since(&dir, &sha))).collect();
-            let _ = tx.send(Msg::Behind(behind));
+            let _ = tx.send(Msg::Behind(gen, behind));
             let _ = tx.send(Msg::Git(res));
         });
     }
