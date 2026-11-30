@@ -141,7 +141,7 @@ pub struct Plan {
 /// Whether a board shows the main line strip: while anything is on the line,
 /// and for an hour after the last run, so the timeline can look back.
 pub fn visible(m: &MainlineView, now: f64) -> bool {
-    m.current.is_some() || !m.queue.is_empty() || m.recent.iter().any(|r| r.ended >= now - WINDOW_SECS)
+    m.current.is_some() || !m.beside.is_empty() || !m.queue.is_empty() || m.recent.iter().any(|r| r.ended >= now - WINDOW_SECS)
 }
 
 impl Plan {
@@ -284,15 +284,17 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
     let task = |id: &str| tasks.iter().find(|t| t.id == id);
     let label = |id: &str| task(id).map(|t| t.label.clone()).unwrap_or_else(|| id.to_string());
     let mut p = Plan::default();
-    // Seconds from now until the line is free.
-    let mut free = 0.0;
-    if let Some(cur) = &m.current {
+    // Seconds from now until the next job can start: when the first build
+    // on the line should end.
+    let mut free: Option<f64> = None;
+    for cur in m.current.iter().chain(m.beside.iter()) {
         let v = task(cur);
         let started = v.map(|v| v.since).unwrap_or(now).min(now);
         let asked = m.asked.get(cur).copied().unwrap_or(started).min(started);
         let running = now - started;
         let usual = v.and_then(|v| v.typical);
-        free = (usual.unwrap_or(GUESS_SECS) - running).max(MIN_LEFT_SECS);
+        let left = (usual.unwrap_or(GUESS_SECS) - running).max(MIN_LEFT_SECS);
+        free = Some(free.map_or(left, |f: f64| f.min(left)));
         let (what, from) = split_label(&label(cur));
         p.cars.push(Car {
             id: cur.clone(),
@@ -302,7 +304,7 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
             waited: started - asked,
             running: Some(running),
             usual,
-            eta: free,
+            eta: left,
             step: v.and_then(step_text),
         });
         p.rows.push(Row {
@@ -310,11 +312,13 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
             label: short_label(&label(cur)),
             asked: asked - now,
             start: started - now,
-            end: free,
+            end: left,
             kind: RowKind::Running,
             guessed: usual.is_none(),
         });
     }
+    let ends = p.rows.iter().map(|r| r.end).reduce(f64::max).unwrap_or(0.0);
+    let mut free = free.unwrap_or(0.0);
     for (i, id) in m.queue.iter().enumerate() {
         let v = task(id);
         let asked = m.asked.get(id).copied().or(v.map(|v| v.since)).unwrap_or(now).min(now);
@@ -343,6 +347,7 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
         });
         free += len;
     }
+    let free = if m.queue.is_empty() { ends } else { free.max(ends) };
     p.guessed = p.rows.iter().filter(|r| r.guessed).count();
     p.clears_in = if p.rows.is_empty() { 0.0 } else { free };
 
@@ -493,6 +498,25 @@ mod tests {
         assert_eq!(p.stats(), "waited 8m this hour · worst 7:36");
         // An hour on, there is nothing left to show.
         assert!(!visible(&m, now + WINDOW_SECS));
+    }
+
+    #[test]
+    fn builds_sharing_the_line_each_get_a_car() {
+        let now = 1_000.0;
+        let m = MainlineView { current: Some("a".into()), beside: vec!["b".into()], queue: vec!["c".into()], ..Default::default() };
+        let tasks = vec![
+            task("a", "repo · make test", Phase::Building, now - 100.0, Some(700.0)),
+            task("b", "repo · dotnet test", Phase::Building, now - 10.0, Some(40.0)),
+            task("c", "repo · gradlew", Phase::Queued, now - 5.0, Some(300.0)),
+        ];
+        let p = plan(&m, &tasks, now);
+        assert_eq!(p.cars.iter().map(|c| c.place).collect::<Vec<_>>(), vec![None, None, Some(1)]);
+        assert_eq!(p.cars[0].eta, 600.0);
+        assert_eq!(p.cars[1].eta, 30.0);
+        // The next job starts when the first build ends; the line clears
+        // when the last one does.
+        assert_eq!(p.cars[2].eta, 30.0);
+        assert_eq!(p.clears_in, 600.0);
     }
 
     #[test]

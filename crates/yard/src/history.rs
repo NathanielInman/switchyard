@@ -16,6 +16,10 @@ pub struct TaskHist {
     pub runs: Vec<f64>,
     #[serde(default)]
     pub durations: Vec<f64>,
+    /// Cores each good build used at its busiest (a short average), newest
+    /// last: what the main line expects of the task before it shares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpus: Vec<f32>,
     #[serde(default)]
     pub last: Option<LastRun>,
     #[serde(default)]
@@ -99,6 +103,20 @@ impl History {
         }
     }
 
+    pub fn record_cpu(&mut self, id: &str, cores: f32) {
+        let t = self.task(id);
+        t.cpus.push(cores);
+        if t.cpus.len() > KEEP_DURATIONS {
+            let drop = t.cpus.len() - KEEP_DURATIONS;
+            t.cpus.drain(..drop);
+        }
+    }
+
+    /// The most cores the task's recent good builds used, if any were seen.
+    pub fn busiest(&self, id: &str) -> Option<f32> {
+        self.tasks.get(id)?.cpus.iter().copied().reduce(f32::max)
+    }
+
     /// Adds a value to a parameter's history, newest first, keeping starred
     /// values no matter how old they are.
     pub fn record_param(&mut self, id: &str, param: &str, value: &str, at: f64, keep: usize) {
@@ -160,6 +178,20 @@ mod tests {
         assert_eq!(vals, vec!["9", "4", "3"]);
         h.record_param("t", "seed", "3", 11.0, 2);
         assert!(h.tasks["t"].params["seed"][0].starred);
+    }
+
+    #[test]
+    fn busiest_is_the_most_of_recent_builds() {
+        let mut h = History::default();
+        assert_eq!(h.busiest("t"), None);
+        h.record_cpu("t", 1.0);
+        h.record_cpu("t", 6.5);
+        h.record_cpu("t", 2.0);
+        assert_eq!(h.busiest("t"), Some(6.5));
+        for _ in 0..KEEP_DURATIONS {
+            h.record_cpu("t", 1.0);
+        }
+        assert_eq!(h.busiest("t"), Some(1.0));
     }
 
     #[test]

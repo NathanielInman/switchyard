@@ -31,6 +31,13 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// A scheduled run this late (the daemon was down, the machine asleep) is
 /// skipped unless the task has `catch_up`.
 const LATE_SECS: f64 = 120.0;
+/// CPU samples (about one a second) averaged into a build's load, so a
+/// moment's burst or lull does not decide whether the main line shares.
+const CPU_WINDOW: usize = 20;
+/// How long a build that has never run before is watched before the main
+/// line judges how busy it is: long enough to see a compiler past its
+/// single-threaded start.
+const SETTLE_SECS: f64 = 120.0;
 
 const INSPECTION_OFF: &str = "Inspection is off. Add an [inspection] table with roots to config.toml.";
 
@@ -121,6 +128,8 @@ struct TaskRt {
     mem: Option<u64>,
     cpu: Option<f32>,
     mem_hist: VecDeque<u64>,
+    /// The last `CPU_WINDOW` CPU readings of the run in flight, in cores.
+    cpu_hist: VecDeque<f32>,
     cpu_prev: Option<(u64, Instant)>,
     capture_offset: u64,
     /// When the current run was asked for (it may queue first).
@@ -143,6 +152,8 @@ struct RunMeta {
     cur: Option<(usize, String, f64, u32)>,
     steps: Vec<StepTime>,
     peak: Option<u64>,
+    /// The most cores the build has used, averaged over `CPU_WINDOW`.
+    busiest: Option<f32>,
     mem_cap: Option<u64>,
     params: BTreeMap<String, String>,
     variant: Option<String>,
@@ -169,6 +180,7 @@ impl TaskRt {
         self.mem = None;
         self.cpu = None;
         self.cpu_prev = None;
+        self.cpu_hist.clear();
     }
 }
 
@@ -184,7 +196,8 @@ pub struct Daemon {
     runs: BTreeMap<u64, RunRec>,
     next_run: u64,
     queue: VecDeque<String>,
-    mainline: Option<String>,
+    /// Heavy builds on the main line now, oldest first.
+    mainline: Vec<String>,
     /// Main line runs that ended in the last hour, for the boards' timeline.
     line_runs: VecDeque<LineRun>,
     history: History,
@@ -432,7 +445,7 @@ impl Daemon {
             runs: BTreeMap::new(),
             next_run: start,
             queue: VecDeque::new(),
-            mainline: None,
+            mainline: Vec::new(),
             line_runs: VecDeque::new(),
             history: History::load(),
             history_dirty: false,
@@ -973,18 +986,25 @@ impl Daemon {
     }
 
     fn schedule(&mut self) {
-        loop {
-            if self.mainline.is_some() {
-                break;
-            }
-            let Some(head) = self.queue.front().cloned() else { break };
-            if self.def(&head).is_none() {
+        while let Some(head) = self.queue.front().cloned() {
+            let Some(def) = self.def(&head) else {
                 self.queue.pop_front();
                 continue;
+            };
+            let mut min_free = self.cfg.mainline.min_free_bytes();
+            if !self.mainline.is_empty() {
+                if !self.can_share(&head) {
+                    break;
+                }
+                // Room for the newcomer to grow to its cap as well.
+                min_free += def.mem.unwrap_or(self.cfg.mainline.mem_bytes());
             }
-            let min_free = self.cfg.mainline.min_free_bytes();
             let mem = sys::meminfo();
             if mem.available < min_free {
+                if !self.mainline.is_empty() {
+                    // Sharing is a bonus: wait for the line as usual.
+                    break;
+                }
                 let r = self.rt(&head);
                 if r.phase != Phase::Waiting {
                     r.set(Phase::Waiting);
@@ -994,7 +1014,7 @@ impl Daemon {
                 break;
             }
             self.queue.pop_front();
-            self.mainline = Some(head.clone());
+            self.mainline.push(head.clone());
             let p = self.rt(&head).pending.take().unwrap_or_default();
             let def = self.def(&head).cloned().unwrap();
             self.start(&def, p);
@@ -1011,8 +1031,39 @@ impl Daemon {
     }
 
     fn release_mainline(&mut self, task: &str) {
-        if self.mainline.as_deref() == Some(task) {
-            self.mainline = None;
+        self.mainline.retain(|t| t != task);
+    }
+
+    /// Whether `head` may start beside the builds already on the main line:
+    /// there is a free place, every build there has run long enough (or
+    /// often enough) to judge, and together with what `head` used last time
+    /// they stay under `share_cores`.
+    fn can_share(&self, head: &str) -> bool {
+        let cfg = &self.cfg.mainline;
+        if cfg.share_cores <= 0.0 || self.mainline.len() >= cfg.max_jobs.max(1) {
+            return false;
+        }
+        let mut load = 0.0;
+        for id in &self.mainline {
+            match self.line_load(id) {
+                Some(l) => load += l,
+                None => return false,
+            }
+        }
+        load + self.history.busiest(head).unwrap_or(0.0) <= cfg.share_cores
+    }
+
+    /// Cores a build on the main line uses, as far as anyone can tell: the
+    /// most its recent good builds used, or the most this run has used once
+    /// it has had `SETTLE_SECS` to show it. None while it is too new to say.
+    fn line_load(&self, id: &str) -> Option<f32> {
+        let r = self.rt.get(id)?;
+        let m = r.meta.as_ref()?;
+        let seen = m.busiest.unwrap_or(0.0);
+        match self.history.busiest(id) {
+            Some(known) => Some(known.max(seen)),
+            None if now() - m.started >= SETTLE_SECS => Some(seen),
+            None => None,
         }
     }
 
@@ -1115,6 +1166,7 @@ impl Daemon {
             r.error = None;
             r.message = None;
             r.mem_hist.clear();
+            r.cpu_hist.clear();
             r.capture_offset = log_len;
             r.pending = None;
             let requested = r.requested.take().unwrap_or(at);
@@ -1326,6 +1378,9 @@ impl Daemon {
         }
         if code == 0 {
             self.history.record_duration(&def.id, secs);
+            if let Some(b) = self.rt(&def.id).meta.as_ref().and_then(|m| m.busiest) {
+                self.history.record_cpu(&def.id, b);
+            }
             if rec.run_cmd.is_some() {
                 if let Some(m) = self.rt(&def.id).meta.as_mut() {
                     m.launch_started = Some(now());
@@ -1751,7 +1806,7 @@ impl Daemon {
         if !self.watch.is_empty() && !self.timers_busy && self.timers_at.is_none_or(|a| a.elapsed() >= every) {
             self.refresh_timers();
         }
-        if !self.queue.is_empty() && self.mainline.is_none() {
+        if !self.queue.is_empty() && self.mainline.len() < self.cfg.mainline.max_jobs.max(1) {
             self.schedule();
         }
         if self.ticks.is_multiple_of(3) {
@@ -2051,6 +2106,7 @@ impl Daemon {
         let Some(rec) = self.runs.get(&id) else { return };
         let handle = rec.handle.clone();
         let task = rec.task.clone();
+        let building = rec.phase == RunPhase::Build;
         let usage = self.sup.poll(&handle);
         if usage.alive {
             if let Some(rec) = self.runs.get_mut(&id) {
@@ -2062,6 +2118,20 @@ impl Daemon {
                 m.peak = Some(m.peak.unwrap_or(0).max(mem));
             }
             r.cpu = usage.cpu;
+            if building {
+                if let Some(c) = usage.cpu {
+                    r.cpu_hist.push_back(c / 100.0);
+                    while r.cpu_hist.len() > CPU_WINDOW {
+                        r.cpu_hist.pop_front();
+                    }
+                    if r.cpu_hist.len() >= CPU_WINDOW / 2 {
+                        let avg = r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32;
+                        if let Some(m) = r.meta.as_mut() {
+                            m.busiest = Some(m.busiest.unwrap_or(0.0).max(avg));
+                        }
+                    }
+                }
+            }
             if sample {
                 if let Some(m) = usage.mem {
                     r.mem_hist.push_back(m);
@@ -2311,14 +2381,25 @@ impl Daemon {
         }
         let mem = sys::meminfo();
         let mainline = MainlineView {
-            current: self.mainline.clone(),
+            current: self.mainline.first().cloned(),
+            beside: self.mainline.iter().skip(1).cloned().collect(),
             queue: self.queue.iter().cloned().collect(),
             waiting_memory: self.queue.front().is_some_and(|h| self.rt.get(h).is_some_and(|r| r.phase == Phase::Waiting)),
             mem_available: mem.available,
             mem_total: mem.total,
             min_free: self.cfg.mainline.min_free_bytes(),
-            cap: self.cfg.mainline.mem_bytes(),
-            current_mem: self.mainline.as_ref().and_then(|m| self.rt.get(m)).and_then(|r| r.mem),
+            cap: if self.mainline.is_empty() {
+                self.cfg.mainline.mem_bytes()
+            } else {
+                self.mainline
+                    .iter()
+                    .map(|id| {
+                        self.rt.get(id).and_then(|r| r.meta.as_ref()).and_then(|m| m.mem_cap).unwrap_or(self.cfg.mainline.mem_bytes())
+                    })
+                    .sum()
+            },
+            current_mem: (!self.mainline.is_empty())
+                .then(|| self.mainline.iter().filter_map(|id| self.rt.get(id).and_then(|r| r.mem)).sum()),
             asked: self
                 .mainline
                 .iter()
@@ -2709,8 +2790,8 @@ impl Daemon {
                 RunPhase::Build => Phase::Building,
                 RunPhase::Launch => Phase::Running,
             };
-            if rec.heavy && rec.phase == RunPhase::Build {
-                self.mainline = Some(rec.task.clone());
+            if rec.heavy && rec.phase == RunPhase::Build && !self.mainline.contains(&rec.task) {
+                self.mainline.push(rec.task.clone());
             }
             self.runs.insert(rec.id, rec);
         }

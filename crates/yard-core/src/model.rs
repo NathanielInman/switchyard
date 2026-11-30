@@ -233,14 +233,19 @@ pub struct TaskView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MainlineView {
+    /// The oldest build on the main line.
     pub current: Option<String>,
+    /// Builds sharing the line with `current`, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
     pub queue: Vec<String>,
     pub waiting_memory: bool,
     pub mem_available: u64,
     pub mem_total: u64,
     pub min_free: u64,
     pub cap: u64,
-    /// Memory used by the current heavy build's unit.
+    /// Memory used by the builds on the line, together (`cap` is theirs
+    /// together too while any run).
     pub current_mem: Option<u64>,
     /// When each job on the line (the current one and every queued one) was
     /// asked for, in unix seconds.

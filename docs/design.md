@@ -18,9 +18,10 @@ tour; this is the spec.
    building, running, ok, failed. The bar icon carries the aggregate.
 3. **Failures that explain themselves.** The log opens on the first real error,
    which you can copy or open in your editor.
-4. **A machine that stays usable.** Heavy tasks take a single "main line" one
-   at a time, only start when enough memory is free, and run capped at idle CPU
-   priority.
+4. **A machine that stays usable.** Heavy tasks take turns on a "main line",
+   only start when enough memory is free, and run capped at idle CPU
+   priority. Builds that turn out light share the line instead of making
+   the rest wait.
 5. **Motion that helps.** The board grows out of the clicked icon, tiles
    arrive in order, and state changes fade instead of jumping.
 6. **Know where each project stands.** The optional Inspection tab shows
@@ -41,8 +42,8 @@ tour; this is the spec.
 | Task | A named unit of work with a working directory, optional build steps and an optional long-running `run` command. |
 | Steps | Commands run in order before `run`. A failing step stops the task. Steps are the "build" phase. |
 | Run | An optional long-running command after the steps succeed, such as the game window or a dev server. |
-| Heavy | A task whose steps need the main line. Only one heavy build runs at a time. |
-| Main line | The single slot heavy builds take turns on, guarded by a free-memory check. |
+| Heavy | A task whose steps need the main line. Heavy builds run one at a time unless the ones running are light. |
+| Main line | Where heavy builds take turns, guarded by a free-memory check and a shared core budget. |
 | Schedule | When a task runs on its own: `hourly`, `03:00`, five cron fields. |
 | Watched timer | A systemd timer someone else installed, shown as a read-only tile. |
 | Board | The panel window. |
@@ -165,22 +166,42 @@ below `mainline.min_free`. Each heavy build gets `MemoryMax` from the task or
 `mainline.mem`, `MemorySwapMax=0`, `CPUWeight=idle` and nice 19. Non-heavy
 tasks never wait.
 
+"Heavy" says what a build might need, not what it does, and every `yard
+exec` is heavy. So the line watches each build's CPU (averaged over about
+20 seconds) and lets the head of the queue start beside the builds already
+running when all of these hold:
+
+- fewer than `mainline.max_jobs` builds are on the line;
+- every build there is judged: it has a good build on record, or has run
+  for two minutes, long enough to get past a compiler's single-threaded
+  start. A build's load is the most cores its recent good builds used, or
+  the most this run has used, whichever is higher;
+- those loads, plus the most cores the head used on its recent good builds
+  (none on record counts as nothing), come to at most `mainline.share_cores`;
+- `MemAvailable` covers `min_free` plus the head's memory cap.
+
+A newcomer is too new to judge, so jobs join one at a time. A single-threaded
+test suite no longer holds a four-second test and a release script behind
+it, and a build that fills the cores still runs alone. `share_cores = 0`
+keeps one build at a time.
+
 Both boards show the line as a strip above the tiles while anything is on
 it, and for an hour after the last run so the timeline can look back. Its
-header has the current build's memory against the cap, how many jobs wait,
+header has the memory the line's builds use against their caps, how many
+jobs wait,
 when the line should clear and how many of those times are guesses. With
 nothing on the line it turns grey and reads "Main line idle" with when the
 last run ended, how many ran this hour and the time spent waiting. A switch
 at its right (or ctrl+l) picks one of two views, and the board starts on the
 train:
 
-- **Train.** Just the header while the line is idle; otherwise one car per job: the build on the line first (elapsed time, its
+- **Train.** Just the header while the line is idle; otherwise one car per job: the builds on the line first (elapsed time, its
   step, a bar against its usual time), then each waiting job in order with
   how long it has waited and how long it usually takes. A car that has
   waited 5 minutes turns red. The repo or agent session an exec came from is
   its second line, without the session folder's date.
 - **Timeline.** One row per job over the last hour (at most 10 past runs),
-  then the current build and the queue projected past "now": hatched while
+  then the builds on the line and the queue projected past "now": hatched while
   waiting, solid while running (green ok, red failed, grey stopped), dashed
   for what is projected. Its headline is the time waited for the line this
   hour, the worst wait, and when it clears.
@@ -650,6 +671,8 @@ min_free = "16G"      # MemAvailable required before a heavy build starts
 mem = "16G"           # default MemoryMax for heavy builds
 idle_cpu = true       # CPUWeight=idle for heavy builds
 nice = 19
+share_cores = 4       # builds share the line while together under this many cores; 0: one at a time
+max_jobs = 3          # most builds on the line at once
 
 [board]
 width = 640

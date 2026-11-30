@@ -74,12 +74,21 @@ steps = ["{s2}"]
 heavy = true
 steps = ["{s2}"]
 
+[task.light-a]
+heavy = true
+steps = ["{s6}"]
+
+[task.light-b]
+heavy = true
+steps = ["{s2}"]
+
 [task.server]
 run = "{s60}"
 "#,
                 ok = cmds::OK,
                 fail = cmds::FAIL.replace('"', "\\\""),
                 s2 = cmds::sleep(2),
+                s6 = cmds::sleep(6),
                 s60 = cmds::sleep(60),
             ),
         )
@@ -619,4 +628,20 @@ fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
 
 fn toml_str(s: &str) -> String {
     format!("'''{s}'''")
+}
+
+#[test]
+fn a_light_build_shares_the_main_line() {
+    let mut sb = Sandbox::new("share");
+    // light-a's good builds have used a tenth of a core.
+    sb.stop_daemon();
+    std::fs::write(sb.root.join("state/state.json"), r#"{"tasks":{"light-a":{"cpus":[0.1]}}}"#).unwrap();
+    sb.start();
+    sb.run("light-a");
+    sb.wait_for("light-a", &["building"], 10);
+    let out = sb.run("light-b");
+    assert!(out.contains("building"), "{out}");
+    assert_eq!(sb.task("light-a")["phase"], "building");
+    sb.wait_for("light-b", &["ok", "idle"], 30);
+    sb.wait_for("light-a", &["ok", "idle"], 30);
 }

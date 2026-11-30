@@ -134,11 +134,17 @@ pub struct MainlineConfig {
     pub mem: String,
     pub idle_cpu: bool,
     pub nice: i32,
+    /// Cores the line's builds may use between them before the next job
+    /// waits for one to finish. A job joins a running one only while the
+    /// line stays under this; 0 keeps one job at a time.
+    pub share_cores: f32,
+    /// Most jobs on the line at once.
+    pub max_jobs: usize,
 }
 
 impl Default for MainlineConfig {
     fn default() -> Self {
-        MainlineConfig { min_free: "8G".into(), mem: "16G".into(), idle_cpu: true, nice: 19 }
+        MainlineConfig { min_free: "8G".into(), mem: "16G".into(), idle_cpu: true, nice: 19, share_cores: 4.0, max_jobs: 3 }
     }
 }
 

@@ -86,9 +86,10 @@ Switchyard replaces that pile with one small daemon and one panel:
   bar icon shows the one that needs you.
 - **Failures explain themselves.** The log opens on the first real error, with
   a key to copy it and a key to jump to the line in your editor.
-- **Heavy builds take turns.** One at a time on the "main line", started only
-  when enough memory is free, capped and at idle CPU priority so your browser,
-  music and calls keep running.
+- **Heavy builds take turns.** On the "main line", started only when enough
+  memory is free, capped and at idle CPU priority so your browser, music and
+  calls keep running. A build that turns out to use a core or two shares the
+  line instead of holding the rest behind it.
 - **It opens from where you clicked.** The board springs out of the bar icon,
   wherever your bar is.
 
