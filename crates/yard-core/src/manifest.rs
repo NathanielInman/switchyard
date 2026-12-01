@@ -185,16 +185,37 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
+/// The id of a `yard exec` run: its repo and what it runs
+/// ("exec.kepler452b-code.make-test"), so every run of the same command in the
+/// same repo shares a History strip. `copy` numbers a run asked for while an
+/// earlier one of the same command is still queued or building (from another
+/// worktree, folder or session): the second is "exec.kepler452b-code.make-test-2".
+pub fn exec_id(argv: &[String], repo: &str, copy: u32) -> String {
+    let id = format!("exec.{}.{}", slug(repo), slug(&exec_name(argv)));
+    if copy > 1 {
+        format!("{id}-{copy}")
+    } else {
+        id
+    }
+}
+
 /// A one-off command run on the main line (`yard exec`), as a task of its
-/// own. Named for its repo and what it runs ("exec.kepler452b-code.make-test"),
-/// so every run of the same command in the same repo shares a History strip.
-/// `repo` names the repository (its folder's name when it isn't one).
-pub fn exec_def(dir: &Path, argv: &[String], repo: &str, mem: Option<u64>, env: BTreeMap<String, String>, log_dir: &Path) -> TaskDef {
+/// own, with the id [`exec_id`] gives. `repo` names the repository (its
+/// folder's name when it isn't one).
+pub fn exec_def(
+    dir: &Path,
+    argv: &[String],
+    repo: &str,
+    copy: u32,
+    mem: Option<u64>,
+    env: BTreeMap<String, String>,
+    log_dir: &Path,
+) -> TaskDef {
     let what = exec_name(argv);
-    let id = format!("exec.{}.{}", slug(repo), slug(&what));
+    let id = exec_id(argv, repo, copy);
     TaskDef {
         id: id.clone(),
-        label: format!("{repo} · {what}"),
+        label: if copy > 1 { format!("{repo} · {what} ({copy})") } else { format!("{repo} · {what}") },
         description: argv.join(" "),
         dir: dir.to_path_buf(),
         tags: vec!["exec".into()],
@@ -839,11 +860,16 @@ mod tests {
         assert_eq!(exec_name(&v(&["/scratch/godot/Godot_v4", "--headless", "--script", "tests/run_tests.gd"])), "Godot_v4 run_tests.gd");
         assert_eq!(exec_name(&v(&["bash", "-c", "make deploy; echo done"])), "make deploy");
         assert_eq!(exec_name(&v(&["sh", "-c", "echo hi"])), "echo hi");
-        let d = exec_def(Path::new("/code/kepler"), &v(&["make", "test"]), "Kepler452b", None, BTreeMap::new(), Path::new("/logs"));
+        let d = exec_def(Path::new("/code/kepler"), &v(&["make", "test"]), "Kepler452b", 1, None, BTreeMap::new(), Path::new("/logs"));
         assert_eq!(d.id, "exec.kepler452b.make-test");
         assert_eq!(d.label, "Kepler452b · make test");
         assert!(d.heavy && d.origin == Origin::Exec);
         assert_eq!(d.steps[0].cmd, "make test");
+        // A second copy queued beside the first is a job of its own, with its own log.
+        let d2 = exec_def(Path::new("/code/kepler-wt"), &v(&["make", "test"]), "Kepler452b", 2, None, BTreeMap::new(), Path::new("/logs"));
+        assert_eq!(d2.id, "exec.kepler452b.make-test-2");
+        assert_eq!(d2.label, "Kepler452b · make test (2)");
+        assert_ne!(d.log, d2.log);
     }
 
     #[test]

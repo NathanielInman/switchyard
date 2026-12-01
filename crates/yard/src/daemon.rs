@@ -1330,22 +1330,16 @@ impl Daemon {
             },
             None => None,
         };
-        let def = manifest::exec_def(&dir, &argv, &sys::repo_name(&dir), mem, env, &self.cfg.log_dir());
+        // Every caller gets a run of its own, with its own log and exit code,
+        // even when the same command is already queued from another worktree,
+        // folder or session: that one's output is not this caller's. A copy
+        // takes the first number free, so History keeps one strip per copy.
+        let repo = sys::repo_name(&dir);
+        let taken = |id: &str| self.tasks.iter().any(|t| t.id == id) || self.rt.get(id).is_some_and(|r| r.phase.active());
+        let copy = (1..).find(|n| !taken(&manifest::exec_id(&argv, &repo, *n))).unwrap_or(1);
+        let def = manifest::exec_def(&dir, &argv, &repo, copy, mem, env, &self.cfg.log_dir());
         let id = def.id.clone();
-        if self.rt.get(&id).is_some_and(|r| r.phase.active()) {
-            // The same command in the same repo is already on its way: wait for that one.
-            let label = def.label.clone();
-            return Reply {
-                ok: true,
-                task: Some(id),
-                message: Some(format!("{label} is already queued; following it")),
-                ..Default::default()
-            };
-        }
-        match self.tasks.iter().position(|t| t.id == id) {
-            Some(i) => self.tasks[i] = def,
-            None => self.tasks.push(def),
-        }
+        self.tasks.push(def);
         self.rt.entry(id.clone()).or_insert_with(|| TaskRt { since: now(), ..Default::default() });
         let r = self.request_run(&id, Pending::default());
         // A start that failed at once (no such directory, no unit) leaves nothing running.

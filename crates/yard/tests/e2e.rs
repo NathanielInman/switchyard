@@ -626,6 +626,70 @@ fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
     }
 }
 
+#[test]
+#[cfg(not(windows))]
+fn identical_execs_queued_together_each_get_their_own_run() {
+    let sb = Sandbox::new("exec-twins");
+    // Two folders with the same name (two worktrees of one repo) and one of
+    // them used twice: the same command from three callers.
+    let a = sb.root.join("a/proj");
+    let b = sb.root.join("b/proj");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    sb.run("light-a");
+    sb.wait_for("light-a", &["building"], 30);
+    let spawn = |dir: &Path, who: &str, code: &str| {
+        sb.cmd()
+            .current_dir(dir)
+            .env("WHO", who)
+            .env("CODE", code)
+            .args(["exec", "--", "sh", "-c", "echo caller-$WHO; pwd; exit $CODE"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn(&a, "first", "0");
+    sb.wait_for("exec.proj.echo-caller-who", &["queued", "waiting"], 30);
+    let same_dir = spawn(&a, "same-dir", "4");
+    sb.wait_for("exec.proj.echo-caller-who-2", &["queued", "waiting"], 30);
+    let other_dir = spawn(&b, "other-dir", "5");
+    sb.wait_for("exec.proj.echo-caller-who-3", &["queued", "waiting"], 30);
+    assert_eq!(sb.task("light-a")["phase"], "building", "the line freed before all three queued");
+
+    for (child, who, code, dir) in [(first, "first", 0, &a), (same_dir, "same-dir", 4, &a), (other_dir, "other-dir", 5, &b)] {
+        let o = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert_eq!(o.status.code(), Some(code), "{who}: {o:?}");
+        assert!(out.contains(&format!("caller-{who}")), "{who} lost its own output: {out}");
+        assert_eq!(out.matches("caller-").count(), 1, "{who} got another caller's output: {out}");
+        assert!(out.contains(&dir.to_string_lossy().to_string()), "{who} ran elsewhere: {out}");
+    }
+
+    // Three runs in History, one per caller, each under its own name.
+    let h = sb.cmd().args(["history", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap_or(Value::Null);
+    let mut runs: Vec<(String, String)> = h["records"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|r| r["task"].as_str().is_some_and(|t| t.starts_with("exec.proj.")))
+                .map(|r| (r["task"].as_str().unwrap().to_string(), r["label"].as_str().unwrap_or("").to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    runs.sort();
+    assert_eq!(
+        runs,
+        vec![
+            ("exec.proj.echo-caller-who".into(), "proj · echo caller-$WHO".into()),
+            ("exec.proj.echo-caller-who-2".into(), "proj · echo caller-$WHO (2)".into()),
+            ("exec.proj.echo-caller-who-3".into(), "proj · echo caller-$WHO (3)".into()),
+        ],
+        "{h}"
+    );
+}
+
 fn toml_str(s: &str) -> String {
     format!("'''{s}'''")
 }

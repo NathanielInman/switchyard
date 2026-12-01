@@ -430,8 +430,11 @@ the id `exec.<repo>.<what>`, where `<repo>` is the git repository's folder
 argument that isn't a flag ("make test", "cargo build"; a shell's `-c` script
 is named by its own first words). It shows on the board while it waits or
 runs, leaves when it ends, and its runs share one History strip, log copies
-included. Asking for the same command in the same repo while one is queued or
-building follows that run instead of starting another.
+included. Every `yard exec` gets a run of its own, with its own log, output
+and exit code: the same command asked for while one is still queued or
+building (from another worktree, folder or agent session, or the same one) is
+a second job, `exec.<repo>.<what>-2` labelled "<repo> · <what> (2)", taking
+the lowest number free, so concurrent copies keep a strip each.
 
 Stdin does not reach the command (it runs in a unit), so a command fed by a
 pipe or a heredoc should run directly. A script that wraps heavy commands
