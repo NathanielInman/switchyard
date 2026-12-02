@@ -46,6 +46,9 @@ const CALLER_GRACE: Duration = Duration::from_secs(10);
 /// the history.
 const KEEP_ENDED: usize = 200;
 
+/// Ticks between two looks for what execs left that nobody will read.
+const EXPIRE_TICKS: u64 = 6 * 3600;
+
 const INSPECTION_OFF: &str = "Inspection is off. Add an [inspection] table with roots to config.toml.";
 
 #[cfg(unix)]
@@ -2167,10 +2170,23 @@ impl Daemon {
                 self.inspect_refresh(false);
             }
         }
+        if self.ticks % EXPIRE_TICKS == 1 {
+            self.expire();
+        }
         if self.history_dirty && self.ticks.is_multiple_of(2) {
             self.history.save();
             self.history_dirty = false;
         }
+    }
+
+    /// Drops what old execs left: their entries here, their logs on a thread.
+    fn expire(&mut self) {
+        if self.history.expire_execs(now()) {
+            self.history_dirty = true;
+        }
+        let keep: std::collections::HashSet<PathBuf> = self.tasks.iter().map(|t| t.log.clone()).collect();
+        let logs = self.cfg.log_dir();
+        std::thread::spawn(move || crate::runlog::expire(&logs, &keep, std::time::SystemTime::now()));
     }
 
     /// Works out each scheduled task's next run, again only when its schedule

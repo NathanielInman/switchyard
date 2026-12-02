@@ -501,7 +501,13 @@ included. Every `yard exec` gets a run of its own, with its own log, output
 and exit code: the same command asked for while one is still queued or
 building (from another worktree, folder or agent session, or the same one) is
 a second job, `exec.<repo>.<what>-2` labelled "<repo> · <what> (2)", taking
-the lowest number free, so concurrent copies keep a strip each.
+the lowest number free, so concurrent copies keep a strip each. Its usual time
+and CPU use are kept by the whole command (repo, name and a hash of every
+argument), shared by its copies and by nothing else.
+
+What execs leave behind ends: entries in `state.json` after a month unused or
+past the newest 300, History's log folders likewise, live logs after two weeks
+or past the newest 200.
 
 Stdin does not reach the command (it runs in a unit), so a command fed by a
 pipe or a heredoc should run directly. A script that wraps heavy commands

@@ -8,6 +8,9 @@ use yard_core::paths;
 
 const KEEP_RUNS: usize = 50;
 const KEEP_DURATIONS: usize = 10;
+/// Execs are any command anyone ran: what is kept of them ends.
+const KEEP_EXECS: usize = 300;
+const KEEP_EXEC_SECS: f64 = 30.0 * 86400.0;
 const HALF_LIFE_DAYS: f64 = 7.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -117,6 +120,25 @@ impl History {
         self.tasks.get(id)?.cpus.iter().copied().reduce(f32::max)
     }
 
+    /// Drops exec entries unused for a month, and all but the newest few
+    /// hundred. True when any went.
+    pub fn expire_execs(&mut self, now: f64) -> bool {
+        let before = self.tasks.len();
+        let mut execs: Vec<(f64, String)> = self
+            .tasks
+            .iter()
+            .filter(|(id, _)| id.starts_with("exec."))
+            .map(|(id, t)| (t.runs.last().copied().or(t.last.as_ref().map(|l| l.at)).unwrap_or(0.0), id.clone()))
+            .collect();
+        execs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (i, (used, id)) in execs.iter().enumerate() {
+            if i >= KEEP_EXECS || now - used > KEEP_EXEC_SECS {
+                self.tasks.remove(id);
+            }
+        }
+        before != self.tasks.len()
+    }
+
     /// Adds a value to a parameter's history, newest first, keeping starred
     /// values no matter how old they are.
     pub fn record_param(&mut self, id: &str, param: &str, value: &str, at: f64, keep: usize) {
@@ -192,6 +214,22 @@ mod tests {
             h.record_cpu("t", 1.0);
         }
         assert_eq!(h.busiest("t"), Some(1.0));
+    }
+
+    #[test]
+    fn exec_entries_expire_and_tasks_do_not() {
+        let mut h = History::default();
+        let now = 100.0 * 86400.0;
+        h.record_start("storefront", 0.0);
+        h.record_start("exec.old.make", now - 31.0 * 86400.0);
+        for i in 0..(KEEP_EXECS + 5) {
+            h.record_start(&format!("exec.r.c{i}"), now - 1000.0 + i as f64);
+        }
+        assert!(h.expire_execs(now));
+        assert!(h.tasks.contains_key("storefront") && !h.tasks.contains_key("exec.old.make"));
+        assert!(!h.tasks.contains_key("exec.r.c4") && h.tasks.contains_key("exec.r.c5"));
+        assert_eq!(h.tasks.len(), KEEP_EXECS + 1);
+        assert!(!h.expire_execs(now));
     }
 
     #[test]
