@@ -545,14 +545,15 @@ pub fn log(rest: &[String]) -> Result<i32> {
     let t = snap.tasks.iter().find(|t| t.id == id).ok_or_else(|| anyhow!("no task named \"{id}\""))?;
     let path = PathBuf::from(&t.log);
     let mut f = std::fs::File::open(&path).map_err(|_| anyhow!("{} has no log yet ({})", t.label, paths::tilde(&path)))?;
-    let mut text = String::new();
-    f.read_to_string(&mut text)?;
-    let lines: Vec<&str> = text.lines().collect();
-    let start = n.map(|n| lines.len().saturating_sub(n)).unwrap_or(0);
+    // Bytes, not text: a build may print anything.
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
     let mut out = std::io::stdout().lock();
-    for l in &lines[start..] {
-        writeln!(out, "{l}")?;
+    out.write_all(last_lines(&bytes, n))?;
+    if !follow && !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        out.write_all(b"\n")?;
     }
+    out.flush()?;
     if !follow {
         return Ok(0);
     }
@@ -572,6 +573,18 @@ pub fn log(rest: &[String]) -> Result<i32> {
         pos += buf.len() as u64;
         out.write_all(&buf)?;
         out.flush()?;
+    }
+}
+
+/// The last `n` lines of a log (all of it without `n`), as they are.
+fn last_lines(bytes: &[u8], n: Option<usize>) -> &[u8] {
+    let Some(n) = n else { return bytes };
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let breaks: Vec<usize> = body.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1).collect();
+    match breaks.len() + 1 {
+        _ if n == 0 => &bytes[bytes.len()..],
+        have if have <= n => bytes,
+        have => &bytes[breaks[have - n - 1]..],
     }
 }
 
@@ -1014,6 +1027,15 @@ pub fn inspect(rest: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_is_bytes_not_text() {
+        assert_eq!(last_lines(b"a\n\xff\xfe\nc\n", Some(2)), b"\xff\xfe\nc\n");
+        assert_eq!(last_lines(b"a\nb", Some(1)), b"b");
+        assert_eq!(last_lines(b"a\nb\n", Some(9)), b"a\nb\n");
+        assert_eq!(last_lines(b"a\nb\n", Some(0)), b"");
+        assert_eq!(last_lines(b"a\xff", None), b"a\xff");
+    }
 
     #[test]
     fn scaffolds_godot_and_cargo() {
