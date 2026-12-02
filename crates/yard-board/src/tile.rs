@@ -8,8 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::rc::Rc;
 use yard_core::manifest::Confirm;
-use yard_core::model::{ago, clock, duration, Phase, TargetView, TaskView};
-use yard_core::size::human;
+use yard_core::model::{duration, Phase, TaskView};
+use yard_core::status;
 
 pub const PHASE_CLASSES: &[&str] = &["idle", "queued", "waiting", "building", "running", "ok", "failed", "seen"];
 
@@ -25,7 +25,7 @@ pub struct Tile {
     progress: gtk::DrawingArea,
     spark: gtk::DrawingArea,
     badges: gtk::Box,
-    /// The repo's targets as chips ("web ●", "deck 23▼").
+    /// The task's own target as a chip ("web ●", "deck 23▼").
     places: gtk::Box,
     pub view: RefCell<TaskView>,
     /// 0..1 while a hold-to-confirm press is in progress.
@@ -310,8 +310,8 @@ impl Tile {
             self.root.remove_css_class("stale");
         }
         self.name.set_text(&v.label);
-        self.sub.set_text(&self.subtitle(v));
-        self.status.set_text(&status_line(v, now));
+        self.sub.set_text(&status::subtitle(v));
+        self.status.set_text(&status::status_line(v, now));
         self.root.set_tooltip_text(Some(&tooltip(v)));
         let building = v.phase == Phase::Building;
         self.progress.set_visible(building);
@@ -324,13 +324,14 @@ impl Tile {
         self.update_places(v, now);
     }
 
-    /// One chip per target in the repo; the tile's edge takes the worst one
+    /// The place this task fills, as a chip; the tile's edge takes its state
     /// while the task itself has nothing louder to say.
     fn update_places(&self, v: &TaskView, now: f64) {
         while let Some(c) = self.places.first_child() {
             self.places.remove(&c);
         }
-        for t in &v.repo_targets {
+        let target = status::tile_target(v);
+        if let Some(t) = target {
             let l = gtk::Label::new(Some(&t.chip()));
             l.add_css_class("badge");
             l.add_css_class("place");
@@ -338,24 +339,14 @@ impl Tile {
             l.set_tooltip_text(Some(&t.detail(now)));
             self.places.append(&l);
         }
-        self.places.set_visible(!v.repo_targets.is_empty());
-        let worst = TargetView::worst(&v.repo_targets);
-        let quiet = matches!(v.phase, Phase::Idle | Phase::Ok);
+        self.places.set_visible(target.is_some());
+        let edge = status::target_edge(v);
         for c in ["target-behind", "target-failed"] {
             self.root.remove_css_class(c);
         }
-        if quiet && !worst.is_empty() {
-            self.root.add_css_class(&format!("target-{worst}"));
+        if !edge.is_empty() {
+            self.root.add_css_class(&format!("target-{edge}"));
         }
-    }
-
-    fn subtitle(&self, v: &TaskView) -> String {
-        if let Some(seed) = v.params.iter().find_map(|p| p.history.first().map(|h| (p.name.clone(), h.value.clone()))) {
-            if matches!(v.phase, Phase::Running | Phase::Ok | Phase::Idle) && v.last.is_some() {
-                return format!("{} {}", seed.0, seed.1);
-            }
-        }
-        v.description.clone()
     }
 
     fn update_badges(&self, v: &TaskView) {
@@ -402,70 +393,6 @@ impl Tile {
         }
         self.badges.set_visible(any);
     }
-}
-
-pub fn status_line(v: &TaskView, now: f64) -> String {
-    let elapsed = now - v.since;
-    match v.phase {
-        Phase::Building => {
-            let step = v
-                .step
-                .as_ref()
-                .filter(|s| s.total > 0)
-                .map(|s| {
-                    let attempt = if s.attempt > 1 { format!(" (try {})", s.attempt) } else { String::new() };
-                    if s.total > 1 {
-                        format!("{} {}/{}{attempt}", s.name, s.index, s.total)
-                    } else {
-                        format!("{}{attempt}", s.name)
-                    }
-                })
-                .unwrap_or_else(|| "starting".into());
-            format!("{step} · {}", clock(elapsed))
-        }
-        Phase::Running => match v.mem {
-            Some(m) => format!("running {} · {}", clock(elapsed), human(m)),
-            None => format!("running {}", clock(elapsed)),
-        },
-        Phase::Queued => format!("queued #{}{}", v.queue_pos.unwrap_or(0) + 1, if v.heavy { " · heavy" } else { "" }),
-        Phase::Waiting => "waiting for memory".into(),
-        Phase::Ok => match &v.last {
-            Some(l) if l.duration >= 1.0 => format!("ok · {}", duration(l.duration)),
-            _ => "ok".into(),
-        },
-        Phase::Failed | Phase::Seen => {
-            let what = v.error.as_ref().and_then(|e| error_code(&e.text)).or_else(|| v.message.clone()).unwrap_or_else(|| "failed".into());
-            format!("failed {} · {what}", ago(now - v.since).replace(" ago", ""))
-        }
-        Phase::Idle => match &v.last {
-            Some(l) => {
-                let o = match l.outcome {
-                    yard_core::model::Outcome::Ok => "ok",
-                    yard_core::model::Outcome::Failed => "failed",
-                    yard_core::model::Outcome::Stopped => "stopped",
-                };
-                if v.stale {
-                    format!("unused {} · Shelf?", ago(now - v.last_used.unwrap_or(l.at)))
-                } else if let Some(n) = &v.next_label {
-                    format!("{o} {} · next {n}", ago(now - l.at))
-                } else {
-                    format!("idle · {o} {}", ago(now - l.at))
-                }
-            }
-            None => match &v.next_label {
-                Some(n) => format!("idle · next {n}"),
-                None => "idle · never run".into(),
-            },
-        },
-    }
-}
-
-/// "CS0103", "TS2304", "E0425": the short code a build tool gives an error.
-pub fn error_code(text: &str) -> Option<String> {
-    use std::sync::OnceLock;
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"\b((?:CS|TS|MSB|NU|E)\d{3,5})\b").unwrap());
-    re.captures(text).map(|c| c[1].to_string())
 }
 
 fn tooltip(v: &TaskView) -> String {

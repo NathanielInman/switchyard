@@ -12,10 +12,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use yard_core::grid;
 use yard_core::manifest::Confirm;
 use yard_core::model::*;
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request};
-use yard_core::search::{floor, rank, ranked, score, shelf_hay, split_tags};
+use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
 
 pub enum Msg {
     /// Another app's drawer opened: close this one.
@@ -38,7 +39,6 @@ pub fn now_corrected() -> f64 {
     now() + CLOCK_SKEW.with(|c| c.get())
 }
 
-const HINTS: &str = "asdfghjklqwertyuiopzxcvbnm";
 const HOLD_MS: f64 = 1200.0;
 const LONG_PRESS_MS: u128 = 450;
 
@@ -839,34 +839,27 @@ impl Board {
         }
     }
 
-    fn in_tab(t: &TaskView, tab: &yard_core::config::TabConfig) -> bool {
-        !t.shelf && (tab.tags.is_empty() || t.tags.iter().any(|g| tab.tags.contains(g)))
-    }
-
     fn render_tabs(self: &Rc<Self>) {
         while let Some(c) = self.tabs_box.first_child() {
             self.tabs_box.remove(&c);
         }
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else { return };
-        let mut entries: Vec<(String, usize)> =
-            s.tabs.iter().map(|tab| (tab.name.clone(), s.tasks.iter().filter(|t| Self::in_tab(t, tab)).count())).collect();
-        let shelf_count =
-            s.tasks.iter().filter(|t| t.shelf || t.stale).count() + self.shelf.borrow().as_ref().map(|d| d.tools.len()).unwrap_or(0);
-        entries.push(("History".into(), 0));
-        if let Some(i) = &s.inspection {
-            entries.push(("Inspection".into(), i.act));
-        }
-        entries.push(("Shelf".into(), shelf_count));
+        let entries = grid::tab_labels(s, self.shelf.borrow().as_ref().map(|d| d.tools.len()).unwrap_or(0));
         drop(snap);
         let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-        for (i, (name, n)) in entries.into_iter().enumerate() {
+        for (i, t) in entries.into_iter().enumerate() {
             let b = gtk::Button::new();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            row.append(&gtk::Label::new(Some(&name)));
-            if n > 0 {
-                let c = gtk::Label::new(Some(&n.to_string()));
+            row.append(&gtk::Label::new(Some(&t.name)));
+            if t.count > 0 {
+                let c = gtk::Label::new(Some(&t.count.to_string()));
                 c.add_css_class("count");
+                row.append(&c);
+            }
+            if t.failed > 0 {
+                let c = gtk::Label::new(Some(&format!("✕{}", t.failed)));
+                c.add_css_class("failed");
                 row.append(&c);
             }
             b.set_child(Some(&row));
@@ -964,30 +957,8 @@ impl Board {
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else { return vec![] };
         let q = self.search.text().to_string();
-        if !q.is_empty() {
-            let hays: Vec<(String, &TaskView)> =
-                s.tasks.iter().map(|t| (format!("{} {} {} {}", t.label, t.id, t.tags.join(" "), t.description), t)).collect();
-            let min = floor(hays.iter().map(|h| &h.0), &q);
-            let mut scored: Vec<(i64, &TaskView)> =
-                hays.iter().filter_map(|(hay, t)| score(hay, &q).filter(|sc| *sc >= min).map(|sc| (sc, *t))).collect();
-            scored.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then(b.1.frecency.partial_cmp(&a.1.frecency).unwrap_or(std::cmp::Ordering::Equal))
-                    .then(a.1.label.cmp(&b.1.label))
-            });
-            return scored.into_iter().map(|(_, t)| t.clone()).collect();
-        }
-        let tabs = &s.tabs;
-        let tab = tabs.get(self.tab.get()).or_else(|| tabs.first());
-        let mut list: Vec<TaskView> = s.tasks.iter().filter(|t| tab.is_none_or(|tab| Self::in_tab(t, tab))).cloned().collect();
-        list.sort_by(|a, b| {
-            (a.pin.is_none(), a.pin.unwrap_or(0), a.label.to_lowercase()).cmp(&(
-                b.pin.is_none(),
-                b.pin.unwrap_or(0),
-                b.label.to_lowercase(),
-            ))
-        });
-        list
+        let list = if q.is_empty() { grid::tab_order(s, self.tab.get()) } else { grid::search_order(s, &q) };
+        list.into_iter().cloned().collect()
     }
 
     fn tile_for(self: &Rc<Self>, v: &TaskView) -> Rc<Tile> {
@@ -1078,7 +1049,7 @@ impl Board {
         for (i, v) in list.iter().enumerate() {
             let t = self.tile_for(v);
             t.update(v, now);
-            let h = HINTS.chars().nth(i);
+            let h = grid::HINTS.chars().nth(i);
             t.set_hint(h);
             if let Some(c) = h {
                 hints.push((c, v.id.clone()));
@@ -1116,10 +1087,7 @@ impl Board {
         }
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else { return };
-        let shown = self.order.borrow();
-        let mut recent: Vec<&TaskView> =
-            s.tasks.iter().filter(|t| t.last_used.is_some() && !(shown.contains(&t.id) && t.pin.is_some())).collect();
-        recent.sort_by(|a, b| b.last_used.partial_cmp(&a.last_used).unwrap_or(std::cmp::Ordering::Equal));
+        let recent = grid::recent(s, &self.order.borrow());
         if recent.is_empty() {
             self.recent.set_visible(false);
             return;
@@ -1127,7 +1095,7 @@ impl Board {
         self.recent.set_visible(true);
         let l = label("Recent", "dim");
         self.recent.append(&l);
-        for t in recent.into_iter().take(4) {
+        for t in recent {
             let b = gtk::Button::with_label(&t.label);
             b.set_focusable(false);
             let id = t.id.clone();
@@ -1249,7 +1217,7 @@ impl Board {
             rows.push(ShelfRow::Bind);
             headers += 1;
             for t in tasks {
-                item(&self.shelf_list, &t.label, &crate::tile::status_line(t, now), "");
+                item(&self.shelf_list, &t.label, &yard_core::status::status_line(t, now), "");
                 rows.push(ShelfRow::Task(t.id.clone()));
             }
         }

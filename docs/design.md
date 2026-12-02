@@ -546,10 +546,11 @@ where` counts fresh each time it runs. A target is then one of:
 | `unknown` | not counted yet, or the delivered commit is no longer in the repo |
 
 Each `TaskView` carries its own `target` and `repo_targets`, the targets of
-every task in the same directory. Both boards draw `repo_targets` as chips
-along the bottom of the tile ("web ●", "deck 23▼", "deck ✕", "steam –"),
-with a tooltip naming the commit and its age, and while the task itself is
-idle the tile's edge takes the worst one: amber for behind, red for failed.
+every task in the same directory. Both boards draw a task's own target as a
+chip along the bottom of its tile ("web ●", "deck 23▼", "deck ✕",
+"steam –"), with a tooltip naming the commit and its age, and while the task
+itself is idle the tile's edge takes its state: amber for behind, red for
+failed. A tile without a target shows none, whatever the rest of its repo has.
 `yard where` prints one row per repo and one column per target name;
 `--json` gives the same rows for scripts and agents.
 
@@ -921,6 +922,9 @@ resolve against the task directory.
 - Pinned tiles keep the position given by `pin` and never move.
 - Unpinned tiles follow in alphabetical order. Nothing in the grid reorders
   because of use.
+- A `yard exec` run's tile comes after every configured task's, so it takes no
+  other tile's letter while it is there.
+- A tab counts its tasks and, in red, the failed ones ("5 ✕1").
 - The recent strip shows the five most recently run tasks that are not pinned
   on the current tab.
 - Search ranks by frecency: each run adds weight that halves every 7 days.

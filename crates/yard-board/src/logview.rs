@@ -123,7 +123,7 @@ impl LogView {
         let now = crate::board::now_corrected();
         let msg = match v.phase {
             Phase::Failed | Phase::Seen => v.message.clone().unwrap_or_else(|| "failed".into()),
-            _ => crate::tile::status_line(v, now),
+            _ => yard_core::status::status_line(v, now),
         };
         self.message.set_text(&msg);
         if matches!(v.phase, Phase::Failed | Phase::Seen) {

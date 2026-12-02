@@ -5,14 +5,14 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Event as UiE
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+use yard_core::grid;
 use yard_core::logtail::{Change, LogTail};
 use yard_core::manifest::Confirm;
 use yard_core::model::*;
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request, SubKind};
-use yard_core::search::{floor, rank, ranked, score, shelf_hay, split_tags};
+use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
 
 pub const WIDTH: f32 = 680.0;
-const HINTS: &str = "asdfghjklqwertyuiopzxcvbnm";
 const HOLD_MS: f32 = 1200.0;
 const LONG_PRESS_MS: u128 = 450;
 const TILE_H: f32 = 98.0;
@@ -405,36 +405,10 @@ impl App {
         }
     }
 
-    fn tabs(&self) -> Vec<yard_core::config::TabConfig> {
-        self.snap.as_ref().map(|s| s.tabs.clone()).unwrap_or_default()
-    }
-
-    fn in_tab(t: &TaskView, tab: &yard_core::config::TabConfig) -> bool {
-        !t.shelf && (tab.tags.is_empty() || t.tags.iter().any(|g| tab.tags.contains(g)))
-    }
-
     fn visible_tasks(&self) -> Vec<TaskView> {
         let Some(s) = self.snap.as_ref() else { return vec![] };
-        if !self.filter.is_empty() {
-            let q = &self.filter;
-            let hays: Vec<(String, &TaskView)> =
-                s.tasks.iter().map(|t| (format!("{} {} {} {}", t.label, t.id, t.tags.join(" "), t.description), t)).collect();
-            let min = floor(hays.iter().map(|h| &h.0), q);
-            let mut scored: Vec<(i64, &TaskView)> =
-                hays.iter().filter_map(|(hay, t)| score(hay, q).filter(|sc| *sc >= min).map(|sc| (sc, *t))).collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.frecency.partial_cmp(&a.1.frecency).unwrap_or(std::cmp::Ordering::Equal)));
-            return scored.into_iter().map(|(_, t)| t.clone()).collect();
-        }
-        let tab = s.tabs.get(self.tab).or_else(|| s.tabs.first());
-        let mut list: Vec<TaskView> = s.tasks.iter().filter(|t| tab.is_none_or(|tab| Self::in_tab(t, tab))).cloned().collect();
-        list.sort_by(|a, b| {
-            (a.pin.is_none(), a.pin.unwrap_or(0), a.label.to_lowercase()).cmp(&(
-                b.pin.is_none(),
-                b.pin.unwrap_or(0),
-                b.label.to_lowercase(),
-            ))
-        });
-        list
+        let list = if self.filter.is_empty() { grid::tab_order(s, self.tab) } else { grid::search_order(s, &self.filter) };
+        list.into_iter().cloned().collect()
     }
 
     fn fetch_history(&self) {
@@ -1143,28 +1117,25 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let tabs = self.tabs();
-            let mut entries: Vec<(String, usize)> = tabs
-                .iter()
-                .map(|t| (t.name.clone(), self.snap.as_ref().map(|s| s.tasks.iter().filter(|x| Self::in_tab(x, t)).count()).unwrap_or(0)))
-                .collect();
-            let shelf_n = self.snap.as_ref().map(|s| s.tasks.iter().filter(|t| t.shelf || t.stale).count()).unwrap_or(0)
-                + self.shelf.as_ref().map(|d| d.tools.len()).unwrap_or(0);
-            entries.push(("History".into(), 0));
-            if let Some(i) = self.snap.as_ref().and_then(|s| s.inspection.as_ref()) {
-                entries.push(("Inspection".into(), i.act));
-            }
-            entries.push(("Shelf".into(), shelf_n));
+            let tools = self.shelf.as_ref().map(|d| d.tools.len()).unwrap_or(0);
+            let entries = self.snap.as_ref().map(|s| grid::tab_labels(s, tools)).unwrap_or_default();
             let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-            for (i, (name, n)) in entries.into_iter().enumerate() {
-                let text = if n > 0 { format!("{name} {n}") } else { name };
-                let galley = ui.painter().layout_no_wrap(text.clone(), mono(12.5), FG);
-                let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(20.0, 10.0), Sense::click());
+            for (i, t) in entries.into_iter().enumerate() {
+                let text = if t.count > 0 { format!("{} {}", t.name, t.count) } else { t.name.clone() };
+                let galley = ui.painter().layout_no_wrap(text, mono(12.5), FG);
+                let red = (t.failed > 0).then(|| ui.painter().layout_no_wrap(format!("✕{}", t.failed), mono(12.5), STOP));
+                let red_w = red.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
+                let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(20.0 + red_w, 10.0), Sense::click());
                 if i == active {
                     ui.painter().rect_filled(rect, CornerRadius::same(7), TILE_HOVER);
                 }
                 let col = if i == active || resp.hovered() { FG } else { DIM };
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, mono(12.5), col);
+                let at = rect.min + vec2(10.0, 5.0);
+                let w = galley.size().x;
+                ui.painter().galley_with_override_text_color(at, galley, col);
+                if let Some(g) = red {
+                    ui.painter().galley(at + vec2(w + 6.0, 0.0), g, STOP);
+                }
                 if resp.clicked() {
                     self.select_tab(i);
                 }
@@ -1208,7 +1179,7 @@ impl App {
         if ids != self.order {
             self.order = ids;
         }
-        self.hints = list.iter().zip(HINTS.chars()).map(|(t, c)| (c, t.id.clone())).collect();
+        self.hints = list.iter().zip(grid::HINTS.chars()).map(|(t, c)| (c, t.id.clone())).collect();
         if list.is_empty() {
             let msg = if !self.filter.is_empty() {
                 format!("Nothing matches \"{}\".", self.filter)
@@ -1304,7 +1275,7 @@ impl App {
             ui.label(egui::RichText::new(&v.label).font(mono(14.0)).color(FG).strong());
             let (msg, col) = match v.phase {
                 Phase::Failed | Phase::Seen => (v.message.clone().unwrap_or_else(|| "failed".into()), STOP),
-                _ => (draw::status_line(&v, now), DIM),
+                _ => (yard_core::status::status_line(&v, now), DIM),
             };
             ui.label(egui::RichText::new(msg).color(col));
         });
@@ -1405,7 +1376,7 @@ impl App {
         let tasks = rank(&shelved, &q, min, task_hay);
         if !tasks.is_empty() {
             rows.push(ShelfRow::Section("TASKS".into()));
-            rows.extend(tasks.into_iter().map(|t| ShelfRow::Task(t.id.clone(), t.label.clone(), draw::status_line(t, now))));
+            rows.extend(tasks.into_iter().map(|t| ShelfRow::Task(t.id.clone(), t.label.clone(), yard_core::status::status_line(t, now))));
         }
         match &self.shelf {
             None => rows.push(ShelfRow::Section("loading tools…".into())),
@@ -1475,13 +1446,11 @@ impl App {
             return;
         }
         let Some(s) = self.snap.as_ref() else { return };
-        let mut recent: Vec<&TaskView> =
-            s.tasks.iter().filter(|t| t.last_used.is_some() && !(self.order.contains(&t.id) && t.pin.is_some())).collect();
-        recent.sort_by(|a, b| b.last_used.partial_cmp(&a.last_used).unwrap_or(std::cmp::Ordering::Equal));
+        let recent = grid::recent(s, &self.order);
         if recent.is_empty() {
             return;
         }
-        let items: Vec<(String, String)> = recent.into_iter().take(4).map(|t| (t.id.clone(), t.label.clone())).collect();
+        let items: Vec<(String, String)> = recent.into_iter().map(|t| (t.id.clone(), t.label.clone())).collect();
         let mut run = None;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Recent").color(DIM).font(mono(11.5)));

@@ -2,8 +2,8 @@
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};
 use yard_core::manifest::Confirm;
-use yard_core::model::{ago, clock, duration, Outcome, Phase, TargetView, TaskView};
-use yard_core::size::human;
+use yard_core::model::{Phase, TaskView};
+use yard_core::status;
 
 pub const PANEL: Color32 = Color32::from_rgba_premultiplied(30, 32, 36, 245);
 pub const BORDER: Color32 = Color32::from_rgb(0x41, 0x46, 0x4e);
@@ -61,62 +61,6 @@ pub fn lamp(p: &egui::Painter, c: Pos2, phase: Phase, pulse: f32, hold: f32, opa
     }
 }
 
-pub fn status_line(v: &TaskView, now: f64) -> String {
-    let elapsed = now - v.since;
-    match v.phase {
-        Phase::Building => {
-            let step = v
-                .step
-                .as_ref()
-                .filter(|s| s.total > 0)
-                .map(|s| if s.total > 1 { format!("{} {}/{}", s.name, s.index, s.total) } else { s.name.clone() })
-                .unwrap_or_else(|| "starting".into());
-            format!("{step} · {}", clock(elapsed))
-        }
-        Phase::Running => match v.mem {
-            Some(m) => format!("running {} · {}", clock(elapsed), human(m)),
-            None => format!("running {}", clock(elapsed)),
-        },
-        Phase::Queued => format!("queued #{}{}", v.queue_pos.unwrap_or(0) + 1, if v.heavy { " · heavy" } else { "" }),
-        Phase::Waiting => "waiting for memory".into(),
-        Phase::Ok => match &v.last {
-            Some(l) if l.duration >= 1.0 => format!("ok · {}", duration(l.duration)),
-            _ => "ok".into(),
-        },
-        Phase::Failed | Phase::Seen => {
-            let what = v.error.as_ref().and_then(|e| error_code(&e.text)).or_else(|| v.message.clone()).unwrap_or_else(|| "failed".into());
-            format!("failed {} · {what}", ago(now - v.since).replace(" ago", ""))
-        }
-        Phase::Idle => match &v.last {
-            Some(l) => {
-                let o = match l.outcome {
-                    Outcome::Ok => "ok",
-                    Outcome::Failed => "failed",
-                    Outcome::Stopped => "stopped",
-                };
-                if v.stale {
-                    format!("unused {} · Shelf?", ago(now - v.last_used.unwrap_or(l.at)))
-                } else if let Some(n) = &v.next_label {
-                    format!("{o} {} · next {n}", ago(now - l.at))
-                } else {
-                    format!("idle · {o} {}", ago(now - l.at))
-                }
-            }
-            None => match &v.next_label {
-                Some(n) => format!("idle · next {n}"),
-                None => "idle · never run".into(),
-            },
-        },
-    }
-}
-
-pub fn error_code(text: &str) -> Option<String> {
-    use std::sync::OnceLock;
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"\b((?:CS|TS|MSB|NU|E)\d{3,5})\b").unwrap());
-    re.captures(text).map(|c| c[1].to_string())
-}
-
 pub fn ellipsize(p: &egui::Painter, text: &str, font: &FontId, max: f32) -> String {
     let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), FG).size().x;
     if width(text) <= max {
@@ -149,11 +93,11 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     }
     p.rect_filled(rect, CornerRadius::same(11), bg.gamma_multiply(o));
     // A target behind or failed takes the edge while the task itself is quiet.
-    let worst = TargetView::worst(&v.repo_targets);
+    let edge = status::target_edge(v);
     let border = if look.selected {
         ACCENT
-    } else if matches!(v.phase, Phase::Idle | Phase::Ok) && !worst.is_empty() {
-        place_color(worst).gamma_multiply(0.7)
+    } else if !edge.is_empty() {
+        place_color(edge).gamma_multiply(0.7)
     } else {
         match v.phase {
             Phase::Idle => Color32::TRANSPARENT,
@@ -178,7 +122,7 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     }
     y += 17.0;
     let sub_font = mono(10.5);
-    let sub = subtitle(v);
+    let sub = status::subtitle(v);
     p.text(pos2(inner.left(), y), Align2::LEFT_CENTER, ellipsize(p, &sub, &sub_font, inner.width()), sub_font, DIM.gamma_multiply(o));
     y += 16.0;
     let st_color = if v.phase == Phase::Idle { DIM } else { pc };
@@ -186,7 +130,7 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     p.text(
         pos2(inner.left(), y),
         Align2::LEFT_CENTER,
-        ellipsize(p, &status_line(v, look.now), &st_font, inner.width()),
+        ellipsize(p, &status::status_line(v, look.now), &st_font, inner.width()),
         st_font,
         st_color.gamma_multiply(o),
     );
@@ -226,7 +170,7 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
         p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, CAUTION.gamma_multiply(0.5 * o)), StrokeKind::Inside);
         p.text(r.center(), Align2::CENTER_CENTER, label, f, CAUTION.gamma_multiply(o));
     }
-    places(p, inner, v, o);
+    place(p, inner, v, o);
 }
 
 fn place_color(state: &str) -> Color32 {
@@ -238,31 +182,16 @@ fn place_color(state: &str) -> Color32 {
     }
 }
 
-/// The repo's targets as chips along the tile's bottom right ("web ●", "deck 23▼").
-fn places(p: &egui::Painter, inner: Rect, v: &TaskView, o: f32) {
+/// The task's own target as a chip at the tile's bottom right ("web ●").
+fn place(p: &egui::Painter, inner: Rect, v: &TaskView, o: f32) {
+    let Some(t) = status::tile_target(v) else { return };
     let f = mono(10.0);
-    let mut x = inner.right();
-    for t in v.repo_targets.iter().rev() {
-        let text = t.chip();
-        let w = p.layout_no_wrap(text.clone(), f.clone(), FG).size().x + 10.0;
-        if x - w < inner.left() + inner.width() * 0.35 {
-            break;
-        }
-        let c = place_color(t.state());
-        let r = Rect::from_min_size(pos2(x - w, inner.bottom() - 15.0), vec2(w, 15.0));
-        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, c.gamma_multiply(0.5 * o)), StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, text, f.clone(), c.gamma_multiply(o));
-        x -= w + 4.0;
-    }
-}
-
-fn subtitle(v: &TaskView) -> String {
-    if v.last.is_some() && matches!(v.phase, Phase::Running | Phase::Ok | Phase::Idle) {
-        if let Some((n, h)) = v.params.iter().find_map(|p| p.history.first().map(|h| (p.name.clone(), h.value.clone()))) {
-            return format!("{n} {h}");
-        }
-    }
-    v.description.clone()
+    let text = ellipsize(p, &t.chip(), &f, inner.width() * 0.65 - 10.0);
+    let w = p.layout_no_wrap(text.clone(), f.clone(), FG).size().x + 10.0;
+    let c = place_color(t.state());
+    let r = Rect::from_min_size(pos2(inner.right() - w, inner.bottom() - 15.0), vec2(w, 15.0));
+    p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, c.gamma_multiply(0.5 * o)), StrokeKind::Inside);
+    p.text(r.center(), Align2::CENTER_CENTER, text, f, c.gamma_multiply(o));
 }
 
 pub fn spark(p: &egui::Painter, area: Rect, data: &[u64], color: Color32, o: f32) {
