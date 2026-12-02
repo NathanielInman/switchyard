@@ -1,9 +1,9 @@
 //! The History tab and run strips for the egui board.
 
 use crate::draw::*;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo};
 use std::collections::BTreeSet;
-use yard_core::history::{Episode, Lamp, RunRecord, Trigger};
+use yard_core::history::{marks_spoken, Episode, Lamp, RunRecord, Trigger};
 use yard_core::model::{duration, Outcome};
 use yard_core::protocol::HistoryData;
 use yard_core::size::human;
@@ -37,35 +37,14 @@ fn mark_color(m: &str) -> Color32 {
 }
 
 pub fn lamp(p: &egui::Painter, c: egui::Pos2, l: &Lamp) {
-    let r = 4.6;
-    match l {
-        Lamp::Fix => {
-            for (i, k) in [2.2f32, 1.7, 1.3].iter().enumerate() {
-                p.circle_filled(c, r * k, GO.gamma_multiply(0.06 * (i as f32 + 1.0)));
-            }
-            p.circle_filled(c, r, GO);
-            // Left half red: a filled half disc.
-            let n = 16;
-            let mut pts = vec![c];
-            for i in 0..=n {
-                let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / n as f32);
-                pts.push(c + vec2(a.cos(), a.sin()) * r);
-            }
-            p.add(egui::Shape::convex_polygon(pts, STOP, Stroke::NONE));
-        }
-        other => {
-            let col = match other {
-                Lamp::Go => GO,
-                Lamp::Stop => STOP,
-                Lamp::Caution => CAUTION,
-                _ => FROST,
-            };
-            for (i, k) in [2.2f32, 1.7, 1.3].iter().enumerate() {
-                p.circle_filled(c, r * k, col.gamma_multiply(0.06 * (i as f32 + 1.0)));
-            }
-            p.circle_filled(c, r, col);
-        }
-    }
+    let (col, shape) = match l {
+        Lamp::Go => (GO, Shape::Dot),
+        Lamp::Stop => (STOP, Shape::Cross),
+        Lamp::Fix => (GO, Shape::Halves),
+        Lamp::Caution => (CAUTION, Shape::Triangle),
+        Lamp::Frost => (FROST, Shape::Ring),
+    };
+    state_lamp(p, c, col, shape, true);
 }
 
 impl HistState {
@@ -197,6 +176,9 @@ impl HistState {
                     let open = self.expanded.contains(&e.key());
                     let h = if open { 104.0 } else { 42.0 };
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                    let spoken = format!("{}, {}, {}, {}, {}", e.who, e.lamp.word(), e.what, marks_spoken(&e.marks), e.when);
+                    let picked = idx == pos;
+                    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, picked, &spoken));
                     if reveal && idx == pos {
                         resp.scroll_to_me(None);
                     }
@@ -207,7 +189,7 @@ impl HistState {
                     let y = r.top() + 13.0;
                     lamp(p, pos2(r.left() + 12.0, y + 3.0), &e.lamp);
                     let who = elide(p, &e.who, mono(12.5), 110.0);
-                    p.text(pos2(r.left() + 26.0, y + 3.0), Align2::LEFT_CENTER, who, mono(12.5), Color32::from_rgb(0xec, 0xee, 0xed));
+                    p.text(pos2(r.left() + 26.0, y + 3.0), Align2::LEFT_CENTER, who, mono(12.5), BRIGHT);
                     let tx = r.left() + 146.0;
                     let when_r = p.text(pos2(r.right() - 8.0, y), Align2::RIGHT_CENTER, &e.when, mono(11.0), DIM);
                     let room = when_r.left() - tx - 10.0;
@@ -229,8 +211,17 @@ impl HistState {
                     if open {
                         let my = r.top() + 50.0;
                         for (i, m) in e.marks.iter().enumerate() {
-                            let mr = Rect::from_min_size(pos2(tx + i as f32 * 10.0, my), vec2(7.0, 14.0));
+                            // The worse it went, the taller.
+                            let tall = match m.as_str() {
+                                "stop" => 14.0,
+                                "retry" => 10.5,
+                                _ => 7.0,
+                            };
+                            let mr = Rect::from_min_size(pos2(tx + i as f32 * 10.0, my + 14.0 - tall), vec2(7.0, tall));
                             p.rect_filled(mr, CornerRadius::same(2), mark_color(m));
+                            if m == "stop" {
+                                cross(p, mr.center(), 1.8, Stroke::new(1.4, INK));
+                            }
                         }
                         p.text(
                             pos2(tx, my + 26.0),
@@ -326,12 +317,23 @@ impl HistState {
             let bw = (step * 0.64).max(2.0);
             let br = Rect::from_min_max(pos2(x + (step - bw) / 2.0, y(r.work_secs())), pos2(x + (step + bw) / 2.0, base));
             p.rect_filled(br, CornerRadius::same(2), mark_color(r.mark()));
+            // Not by color alone: a cross over a failure, a dot over a retry.
+            let at = pos2(x + step / 2.0, (y(r.work_secs()) - 6.0).max(top));
+            match r.mark() {
+                "stop" => cross(p, at, 2.2, Stroke::new(1.6, STOP)),
+                "retry" => {
+                    p.circle_filled(at, 2.0, CAUTION);
+                }
+                _ => {}
+            }
         }
         p.line_segment([pos2(left, base), pos2(right, base)], Stroke::new(1.0, Color32::from_white_alpha(46)));
         if let Some(i) = self.strip_sel.and_then(|s| runs.iter().position(|r| r.run == s)) {
             let sr = Rect::from_min_size(pos2(left + i as f32 * step, top - 2.0), vec2(step, base - top + 4.0));
             p.rect_stroke(sr, CornerRadius::same(3), Stroke::new(1.5, FROST), StrokeKind::Outside);
         }
+        let marks: Vec<String> = runs.iter().map(|r| r.mark().to_string()).collect();
+        resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("{label}: {}", marks_spoken(&marks))));
         if resp.clicked() {
             if let Some(pt) = resp.interact_pointer_pos() {
                 let i = (((pt.x - left) / step).floor() as i64).clamp(0, runs.len() as i64 - 1) as usize;
@@ -380,7 +382,7 @@ impl HistState {
                 let total: f64 = r.steps.iter().map(|s| s.secs.max(0.5)).sum();
                 let n = r.steps.len();
                 let mut x = br.left();
-                let palette = [FROST, GO, Color32::from_rgb(0xb4, 0x8e, 0xad), Color32::from_rgb(0x81, 0xa1, 0xc1)];
+                let palette = [FROST, GO, VIOLET, Color32::from_rgb(0x81, 0xa1, 0xc1)];
                 for (i, s) in r.steps.iter().enumerate() {
                     let w = ((s.secs.max(0.5) / total) as f32) * (br.width() - 2.0 * (n as f32 - 1.0));
                     let c = if r.outcome == Outcome::Failed && i == n - 1 {
@@ -397,9 +399,9 @@ impl HistState {
                     } else {
                         format!("{} {}", s.name, duration(s.secs))
                     };
-                    let g = p.layout_no_wrap(text, mono(11.0), Color32::from_rgb(0x1b, 0x1d, 0x20));
+                    let g = p.layout_no_wrap(text, mono(11.0), INK);
                     if g.size().x + 12.0 < w {
-                        p.galley(pos2(sr.left() + 7.0, sr.center().y - g.size().y / 2.0), g, Color32::from_rgb(0x1b, 0x1d, 0x20));
+                        p.galley(pos2(sr.left() + 7.0, sr.center().y - g.size().y / 2.0), g, INK);
                     }
                     x += w + 2.0;
                 }
@@ -471,14 +473,10 @@ impl HistState {
             ui.horizontal(|ui| {
                 let btn = |ui: &mut egui::Ui, text: &str, primary: bool| {
                     ui.add(
-                        egui::Button::new(egui::RichText::new(text).font(mono(11.5)).color(if primary {
-                            Color32::from_rgb(0x1b, 0x1d, 0x20)
-                        } else {
-                            FG
-                        }))
-                        .fill(if primary { FROST } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0, if primary { FROST } else { BORDER }))
-                        .corner_radius(CornerRadius::same(7)),
+                        egui::Button::new(egui::RichText::new(text).font(mono(11.5)).color(if primary { INK } else { FG }))
+                            .fill(if primary { FROST } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(1.0, if primary { FROST } else { BORDER }))
+                            .corner_radius(CornerRadius::same(7)),
                     )
                     .clicked()
                 };

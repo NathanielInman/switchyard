@@ -16,6 +16,8 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu", "defa
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.26"
+# Screen readers. The Linux window is for development only.
+eframe = { version = "0.37", default-features = false, features = ["accesskit"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"

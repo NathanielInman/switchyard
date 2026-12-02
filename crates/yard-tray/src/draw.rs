@@ -3,21 +3,83 @@
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};
 use yard_core::manifest::Confirm;
 use yard_core::model::{Phase, TaskView};
+use yard_core::palette;
 use yard_core::status;
 
 pub const PANEL: Color32 = Color32::from_rgba_premultiplied(30, 32, 36, 245);
-pub const BORDER: Color32 = Color32::from_rgb(0x41, 0x46, 0x4e);
-pub const FG: Color32 = Color32::from_rgb(0xc5, 0xc8, 0xc6);
-pub const DIM: Color32 = Color32::from_rgb(0x7c, 0x83, 0x8e);
-pub const TILE: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x32);
-pub const TILE_HOVER: Color32 = Color32::from_rgb(0x33, 0x37, 0x3d);
-pub const WELL: Color32 = Color32::from_rgb(0x0f, 0x10, 0x12);
-pub const ACCENT: Color32 = Color32::from_rgb(0x88, 0xc0, 0xd0);
-pub const GO: Color32 = Color32::from_rgb(0xa3, 0xbe, 0x8c);
-pub const CAUTION: Color32 = Color32::from_rgb(0xeb, 0xcb, 0x8b);
-pub const STOP: Color32 = Color32::from_rgb(0xbf, 0x61, 0x6a);
-pub const FROST: Color32 = Color32::from_rgb(0x88, 0xc0, 0xd0);
-pub const IDLE: Color32 = Color32::from_rgb(0x55, 0x5b, 0x64);
+const fn color(c: palette::Rgb) -> Color32 {
+    Color32::from_rgb(c.0, c.1, c.2)
+}
+
+pub const BORDER: Color32 = color(palette::BORDER);
+pub const FG: Color32 = color(palette::FG);
+pub const BRIGHT: Color32 = color(palette::BRIGHT);
+pub const DIM: Color32 = color(palette::DIM);
+pub const TILE: Color32 = color(palette::TILE);
+pub const TILE_HOVER: Color32 = color(palette::TILE_HOVER);
+pub const MENU: Color32 = color(palette::MENU);
+pub const WELL: Color32 = color(palette::WELL);
+pub const INK: Color32 = color(palette::INK);
+pub const ACCENT: Color32 = color(palette::ACCENT);
+pub const GO: Color32 = color(palette::GO);
+pub const CAUTION: Color32 = color(palette::CAUTION);
+pub const STOP: Color32 = color(palette::STOP);
+pub const FROST: Color32 = color(palette::FROST);
+pub const VIOLET: Color32 = color(palette::VIOLET);
+pub const IDLE: Color32 = color(palette::IDLE);
+pub const HINT: Color32 = color(palette::HINT);
+
+/// The shape a state has besides its color.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shape {
+    Dot,
+    /// A dot with a cross cut out of it: something failed.
+    Cross,
+    /// Worth a look.
+    Triangle,
+    /// Half failed, half ok: broken, then fixed.
+    Halves,
+    Ring,
+}
+
+/// A lamp whose state shows by shape as well as by color.
+pub fn state_lamp(p: &egui::Painter, c: Pos2, col: Color32, shape: Shape, glow: bool) {
+    let r = 4.6;
+    if glow {
+        for (i, k) in [2.2f32, 1.7, 1.3].iter().enumerate() {
+            p.circle_filled(c, r * k, col.gamma_multiply(0.06 * (i as f32 + 1.0)));
+        }
+    }
+    match shape {
+        Shape::Dot | Shape::Cross | Shape::Halves => {
+            p.circle_filled(c, r, col);
+        }
+        Shape::Triangle => {
+            let pts = vec![c + vec2(0.0, -r - 0.4), c + vec2(r + 0.6, r - 0.4), c + vec2(-r - 0.6, r - 0.4)];
+            p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+        Shape::Ring => {
+            p.circle_stroke(c, r - 1.0, Stroke::new(2.0, col));
+        }
+    }
+    if shape == Shape::Halves {
+        let n = 16;
+        let mut pts = vec![c];
+        for i in 0..=n {
+            let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / n as f32);
+            pts.push(c + vec2(a.cos(), a.sin()) * r);
+        }
+        p.add(egui::Shape::convex_polygon(pts, STOP, Stroke::NONE));
+    }
+    if shape == Shape::Cross {
+        cross(p, c, 2.0, Stroke::new(1.6, INK));
+    }
+}
+
+pub fn cross(p: &egui::Painter, c: Pos2, d: f32, s: Stroke) {
+    p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], s);
+    p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], s);
+}
 
 pub fn phase_color(p: Phase) -> Color32 {
     match p {
@@ -87,10 +149,13 @@ pub struct TileLook {
 pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     let o = look.opacity;
     let pc = phase_color(v.phase);
-    let mut bg = if look.hover { TILE_HOVER } else { TILE };
-    if matches!(v.phase, Phase::Failed | Phase::Seen) {
-        bg = lerp(bg, STOP, 0.12);
-    }
+    let bg = if matches!(v.phase, Phase::Failed | Phase::Seen) {
+        lerp(TILE, STOP, palette::FAILED_TINT as f32)
+    } else if look.hover {
+        TILE_HOVER
+    } else {
+        TILE
+    };
     p.rect_filled(rect, CornerRadius::same(11), bg.gamma_multiply(o));
     // A target behind or failed takes the edge while the task itself is quiet.
     let edge = status::target_edge(v);
@@ -106,7 +171,12 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
         }
     };
     if border != Color32::TRANSPARENT {
-        p.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0, border.gamma_multiply(o)), StrokeKind::Inside);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(11),
+            Stroke::new(if look.selected { 2.0 } else { 1.0 }, border.gamma_multiply(o)),
+            StrokeKind::Inside,
+        );
     }
     let inner = rect.shrink2(vec2(10.0, 9.0));
     let mut y = inner.top() + 8.0;
@@ -117,8 +187,9 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     p.text(pos2(inner.left() + 16.0, y), Align2::LEFT_CENTER, name, name_font, FG.gamma_multiply(o));
     if let Some(h) = look.hint {
         let r = Rect::from_center_size(pos2(inner.right() - 7.0, y), vec2(15.0, 16.0));
-        p.rect_filled(r, CornerRadius::same(4), CAUTION.gamma_multiply(o));
-        p.text(r.center(), Align2::CENTER_CENTER, h.to_string(), mono(10.5), Color32::from_rgb(0x1b, 0x1d, 0x20).gamma_multiply(o));
+        // Neutral: amber is for building.
+        p.rect_filled(r, CornerRadius::same(4), HINT.gamma_multiply(o));
+        p.text(r.center(), Align2::CENTER_CENTER, h.to_string(), mono(10.5), BRIGHT.gamma_multiply(o));
     }
     y += 17.0;
     let sub_font = mono(10.5);
@@ -186,7 +257,8 @@ fn place_color(state: &str) -> Color32 {
 fn place(p: &egui::Painter, inner: Rect, v: &TaskView, o: f32) {
     let Some(t) = status::tile_target(v) else { return };
     let f = mono(10.0);
-    let text = ellipsize(p, &t.chip(), &f, inner.width() * 0.65 - 10.0);
+    // egui's fonts lack the heavier cross.
+    let text = ellipsize(p, &t.chip().replace('✕', "×"), &f, inner.width() * 0.65 - 10.0);
     let w = p.layout_no_wrap(text.clone(), f.clone(), FG).size().x + 10.0;
     let c = place_color(t.state());
     let r = Rect::from_min_size(pos2(inner.right() - w, inner.bottom() - 15.0), vec2(w, 15.0));

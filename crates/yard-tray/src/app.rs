@@ -1,11 +1,13 @@
 //! The board as an egui app: state, daemon messages, input and layout.
 
 use crate::draw::{self, *};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Event as UiEvent, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, Event as UiEvent, Id, Key, Pos2, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo,
+};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use yard_core::grid;
-use yard_core::keys::{self, Act, Ctx, Focus, Guard, MenuKind, Mods, Page};
+use yard_core::keys::{self, Act, Ctx, Focus, Guard, Held, MenuKind, Mods, Page};
 use yard_core::logtail::{Change, LogTail};
 use yard_core::manifest::Confirm;
 use yard_core::model::*;
@@ -14,6 +16,7 @@ use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request, SubKind};
 use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
 
 pub const WIDTH: f32 = 680.0;
+const FILTER_W: f32 = 150.0;
 const TILE_H: f32 = 98.0;
 
 pub enum Msg {
@@ -138,6 +141,10 @@ pub struct App {
     hold: Option<Hold<Key>>,
     press: Option<Press>,
     log_guard: Guard,
+    /// Key events, taken before egui sees them.
+    key_events: Vec<UiEvent>,
+    /// The keys that are down.
+    held: Held<Key>,
     toast: Option<(String, bool, Instant)>,
     log: Option<LogState>,
     shelf: Option<ShelfData>,
@@ -152,7 +159,15 @@ pub struct App {
     hints: Vec<(char, String)>,
     /// The main line shows its timeline rather than the train.
     line_detail: bool,
+    /// Has had the focus since it was shown.
     was_focused: bool,
+    focused: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    outside: crate::outside::Outside,
+    /// The daemon answers. Until then the board shows what it last said.
+    connected: bool,
+    /// The active tab as last drawn, to scroll to a new one.
+    tab_shown: Option<usize>,
     started: bool,
     show_now: bool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -237,6 +252,7 @@ impl App {
         ctx.global_style_mut(|s| {
             s.override_font_id = Some(mono(13.0));
             s.visuals = egui::Visuals::dark();
+            s.visuals.weak_text_color = Some(DIM);
             s.visuals.panel_fill = Color32::TRANSPARENT;
             s.visuals.window_fill = PANEL;
             s.visuals.extreme_bg_color = WELL;
@@ -274,6 +290,8 @@ impl App {
             hold: None,
             press: None,
             log_guard: Guard::default(),
+            key_events: vec![],
+            held: Held::default(),
             toast: None,
             log: None,
             shelf: None,
@@ -287,6 +305,11 @@ impl App {
             hints: vec![],
             line_detail: false,
             was_focused: false,
+            focused: false,
+            #[cfg(any(windows, target_os = "macos"))]
+            outside: Default::default(),
+            connected: false,
+            tab_shown: None,
             started: false,
             show_now,
             #[cfg(any(windows, target_os = "macos"))]
@@ -304,7 +327,20 @@ impl App {
         self.snap.as_ref()?.tasks.iter().find(|t| t.id == id).cloned()
     }
 
-    fn send(&self, req: Request) {
+    /// Whether a request can be made now. Says so when it can't: what the
+    /// board shows may be long out of date.
+    fn online(&mut self) -> bool {
+        if !self.connected {
+            self.toast("Not connected to the daemon. Nothing ran.", true);
+        }
+        self.connected
+    }
+
+    /// Returns false when there is nobody to send it to.
+    fn send(&mut self, req: Request) -> bool {
+        if !self.online() {
+            return false;
+        }
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -314,6 +350,7 @@ impl App {
                 ctx.request_repaint();
             }
         });
+        true
     }
 
     fn send_quiet(&self, req: Request) {
@@ -353,6 +390,7 @@ impl App {
         });
         self.menu = None;
         self.let_go();
+        self.held.clear();
         self.filter.clear();
         self.selected = None;
         match failed {
@@ -371,6 +409,8 @@ impl App {
         self.hide_at = None;
         self.shown_at = Instant::now();
         self.was_focused = false;
+        #[cfg(any(windows, target_os = "macos"))]
+        self.outside.opened();
         self.reposition();
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -419,8 +459,11 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Connected => {}
-            Msg::Disconnected => self.toast("lost the daemon; reconnecting", true),
+            Msg::Connected => self.connected = true,
+            Msg::Disconnected => {
+                self.connected = false;
+                self.let_go();
+            }
             Msg::Reply(r) => {
                 if let Some(e) = r.error {
                     self.toast(e, true);
@@ -501,16 +544,19 @@ impl App {
         use crate::insp::Action;
         match a {
             Action::Act(dir, action) => {
-                self.toast("Working…", false);
-                self.send(Request::InspectAct { dir, action });
+                if self.send(Request::InspectAct { dir, action }) {
+                    self.toast("Working…", false);
+                }
             }
             Action::Terminal(dir) => {
-                self.send(Request::Open { what: OpenWhat::Terminal, id: None, file: None, line: None, tool: None, dir: Some(dir) });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Terminal, id: None, file: None, line: None, tool: None, dir: Some(dir) }) {
+                    self.hide();
+                }
             }
             Action::Editor(dir) => {
-                self.send(Request::Open { what: OpenWhat::Editor, id: None, file: None, line: None, tool: None, dir: Some(dir) });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Editor, id: None, file: None, line: None, tool: None, dir: Some(dir) }) {
+                    self.hide();
+                }
             }
         }
     }
@@ -550,15 +596,16 @@ impl App {
                 self.run_with(&r.task, run, confirm);
             }
             Action::OpenLog(r) => {
-                self.send(Request::Open {
+                if self.send(Request::Open {
                     what: OpenWhat::Log,
                     id: Some(r.task.clone()),
                     file: r.log.clone(),
                     line: None,
                     tool: None,
                     dir: None,
-                });
-                self.hide();
+                }) {
+                    self.hide();
+                }
             }
             Action::CopyError(r) => {
                 if let Some(e) = &r.error {
@@ -627,6 +674,10 @@ impl App {
             Mode::Strip(_) => Page::Strip,
             Mode::Inspection => Page::Inspection,
         }
+    }
+
+    fn filter_focused(&self) -> bool {
+        self.ctx.memory(|m| m.has_focus(Id::unique("filter")))
     }
 
     fn leave_filter(&self) {
@@ -712,10 +763,14 @@ impl App {
             }
             'e' => {
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
-                self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file, line, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file, line, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             'r' => {
+                if !self.online() {
+                    return;
+                }
                 self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) });
                 self.set_mode(Mode::Grid);
                 self.run_with(&id, RunArgs::default(), v.confirm);
@@ -729,12 +784,15 @@ impl App {
                 }
             }
             'a' => {
-                self.send(Request::Ack { phase: AckPhase::All, id: Some(id) });
+                if !self.send(Request::Ack { phase: AckPhase::All, id: Some(id) }) {
+                    return;
+                }
                 self.set_mode(Mode::Grid);
             }
             't' => {
-                self.send(Request::Open { what: OpenWhat::Log, id: Some(id), file: None, line: None, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Log, id: Some(id), file: None, line: None, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             '\u{1b}' => self.set_mode(Mode::Grid),
             _ => {}
@@ -901,13 +959,15 @@ impl App {
             Action::Log => self.open_log(&id),
             Action::Editor => {
                 self.menu = None;
-                self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file: None, line: None, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file: None, line: None, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             Action::Terminal => {
                 self.menu = None;
-                self.send(Request::Open { what: OpenWhat::Terminal, id: Some(id), file: None, line: None, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Terminal, id: Some(id), file: None, line: None, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             Action::CopyCommand => {
                 self.menu = None;
@@ -918,6 +978,9 @@ impl App {
             }
             Action::Shelve(on) => {
                 self.menu = None;
+                if !self.online() {
+                    return;
+                }
                 self.send_quiet(Request::Shelve { id, shelved: on });
                 self.toast(if on { "Moved to the Shelf" } else { "Back on the board" }, false);
             }
@@ -951,6 +1014,9 @@ impl App {
 
     fn start_hold(&mut self, id: &str, run: RunArgs, key: Option<Key>, row: Option<usize>) {
         self.let_go();
+        if !self.online() {
+            return;
+        }
         self.hold = Some(Hold::new(id, run, key, row, Instant::now()));
     }
 
@@ -987,10 +1053,11 @@ impl App {
                 }
                 continue;
             }
-            let UiEvent::Key { key, physical_key, pressed, repeat, modifiers } = e else { continue };
+            let UiEvent::Key { key, physical_key, pressed, modifiers, .. } = e else { continue };
             // A hold is matched by the key itself, whatever it types by now.
             let code = physical_key.unwrap_or(*key);
             if !pressed {
+                self.held.up(&code);
                 if self.insp.key_up(code) {
                     self.toast("Released early. Nothing changed.", false);
                 }
@@ -999,6 +1066,7 @@ impl App {
                 }
                 continue;
             }
+            let fresh = self.held.down(code);
             let mods = Mods { shift: modifiers.shift, ctrl: modifiers.ctrl, alt: modifiers.alt, logo: modifiers.mac_cmd };
             let focus = match &self.menu {
                 Some(m) if m.entry.is_some() => Focus::Entry,
@@ -1007,7 +1075,10 @@ impl App {
                 None => Focus::Page,
             };
             let ctx = Ctx { page: self.page(), focus, line: self.line_visible(), log_ready: self.log_guard.ready(Instant::now()) };
-            let act = keys::act(ctx, translate(*key, modifiers.shift), mods, !repeat);
+            let act = keys::act(ctx, translate(*key, modifiers.shift), mods, fresh);
+            if std::env::var_os("SWITCHYARD_DEBUG").is_some() {
+                eprintln!("key {key:?} fresh {fresh} {:?} {:?} -> {act:?}", ctx.page, ctx.focus);
+            }
             match (act, focus) {
                 (Act::Submit, Focus::Entry) => self.menu_entry_done(),
                 (Act::Submit, _) => self.perform(keys::enter(self.page(), false), Some(code)),
@@ -1049,7 +1120,7 @@ impl App {
             }
             Act::MenuStar => {
                 let star = self.menu.as_ref().and_then(|m| m.items.get(m.selected).and_then(|i| i.star.clone()).map(|s| (m.id.clone(), s)));
-                if let Some((id, (param, value, starred))) = star {
+                if let Some((id, (param, value, starred))) = star.filter(|_| self.online()) {
                     self.send_quiet(Request::Star { id, param, value, starred: !starred });
                     self.menu = None;
                     self.toast(if starred { "Unstarred" } else { "Starred: it stays in the list" }, false);
@@ -1146,7 +1217,7 @@ impl App {
                 }
             }
             Act::InspectHold(c) => {
-                if let Some(code) = key {
+                if let Some(code) = key.filter(|_| self.online()) {
                     self.insp.key_down(code, c);
                 }
             }
@@ -1156,7 +1227,9 @@ impl App {
                     self.insp_action(if c == 't' { Action::Terminal(dir) } else { Action::Editor(dir) });
                 }
             }
-            Act::InspectRefresh => self.send(Request::InspectRefresh),
+            Act::InspectRefresh => {
+                self.send(Request::InspectRefresh);
+            }
             Act::LogScroll(p) => {
                 if let Some(l) = self.log.as_mut() {
                     l.scroll_by += p as f32;
@@ -1218,8 +1291,9 @@ impl App {
             Some(ShelfRow::Task(id, _, _)) if !man => self.activate(&id, None),
             Some(ShelfRow::Tool(name, _)) => {
                 let what = if man { OpenWhat::Man } else { OpenWhat::Tool };
-                self.send(Request::Open { what, id: None, file: None, line: None, tool: Some(name), dir: None });
-                self.hide();
+                if self.send(Request::Open { what, id: None, file: None, line: None, tool: Some(name), dir: None }) {
+                    self.hide();
+                }
             }
             _ => {}
         }
@@ -1228,47 +1302,75 @@ impl App {
     // ------------------------------------------------------------- drawing
 
     fn header(&mut self, ui: &mut egui::Ui) {
+        let tools = self.shelf.as_ref().map(|d| d.tools.len()).unwrap_or(0);
+        let entries = self.snap.as_ref().map(|s| grid::tab_labels(s, tools)).unwrap_or_default();
+        let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
+        let reveal = self.tab_shown.replace(active) != Some(active);
+        let mut picked = None;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let tools = self.shelf.as_ref().map(|d| d.tools.len()).unwrap_or(0);
-            let entries = self.snap.as_ref().map(|s| grid::tab_labels(s, tools)).unwrap_or_default();
-            let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-            for (i, t) in entries.into_iter().enumerate() {
-                let text = if t.count > 0 { format!("{} {}", t.name, t.count) } else { t.name.clone() };
-                let galley = ui.painter().layout_no_wrap(text, mono(12.5), FG);
-                let red = (t.failed > 0).then(|| ui.painter().layout_no_wrap(format!("✕{}", t.failed), mono(12.5), STOP));
-                let red_w = red.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
-                let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(20.0 + red_w, 10.0), Sense::click());
-                if i == active {
-                    ui.painter().rect_filled(rect, CornerRadius::same(7), TILE_HOVER);
-                }
-                let col = if i == active || resp.hovered() { FG } else { DIM };
-                let at = rect.min + vec2(10.0, 5.0);
-                let w = galley.size().x;
-                ui.painter().galley_with_override_text_color(at, galley, col);
-                if let Some(g) = red {
-                    ui.painter().galley(at + vec2(w + 6.0, 0.0), g, STOP);
-                }
-                if resp.clicked() {
-                    self.select_tab(i);
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let te = egui::TextEdit::singleline(&mut self.filter)
-                    .id(Id::unique("filter"))
-                    .hint_text("/  to filter")
-                    .desired_width(150.0)
-                    .font(mono(12.5));
-                let r = ui.add(te);
-                if self.focus_filter {
-                    r.request_focus();
-                    self.focus_filter = false;
-                }
-                if r.changed() {
-                    self.filter_changed();
-                }
+            // The filter keeps its width; more tabs than fit the rest scroll.
+            let h = 25.0;
+            let tabs_w = (ui.available_width() - FILTER_W - 8.0).max(80.0);
+            ui.allocate_ui(vec2(tabs_w, h), |ui| {
+                let scroll = egui::ScrollArea::horizontal()
+                    .id_salt("tabs")
+                    .max_width(tabs_w)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                scroll.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (i, t) in entries.iter().enumerate() {
+                            let text = if t.count > 0 { format!("{} {}", t.name, t.count) } else { t.name.clone() };
+                            let galley = ui.painter().layout_no_wrap(text, mono(12.5), FG);
+                            let red = (t.failed > 0).then(|| ui.painter().layout_no_wrap(format!("×{}", t.failed), mono(12.5), STOP));
+                            let red_w = red.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
+                            let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(20.0 + red_w, 10.0), Sense::click());
+                            resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, i == active, t.spoken()));
+                            if i == active {
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), TILE_HOVER);
+                                if reveal {
+                                    resp.scroll_to_me(None);
+                                }
+                            }
+                            let col = if i == active || resp.hovered() { FG } else { DIM };
+                            let at = rect.min + vec2(10.0, 5.0);
+                            let w = galley.size().x;
+                            ui.painter().galley_with_override_text_color(at, galley, col);
+                            if let Some(g) = red {
+                                ui.painter().galley(at + vec2(w + 6.0, 0.0), g, STOP);
+                            }
+                            if resp.clicked() {
+                                picked = Some(i);
+                            }
+                        }
+                    });
+                });
             });
+            let te = egui::TextEdit::singleline(&mut self.filter)
+                .id(Id::unique("filter"))
+                .hint_text("/  to filter")
+                .align(Align2::LEFT_CENTER)
+                .desired_width(FILTER_W - 8.0)
+                .font(mono(12.5));
+            let r = ui.add_sized([FILTER_W, h], te);
+            r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Filter"));
+            if self.focus_filter {
+                // After what a key may have put there already.
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), r.id).unwrap_or_default();
+                let end = egui::text::CCursor::new(self.filter.chars().count());
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                st.store(ui.ctx(), r.id);
+                r.request_focus();
+                self.focus_filter = false;
+            }
+            if r.changed() {
+                self.filter_changed();
+            }
         });
+        if let Some(i) = picked {
+            self.select_tab(i);
+        }
     }
 
     fn mainline(&mut self, ui: &mut egui::Ui) {
@@ -1320,6 +1422,7 @@ impl App {
         let mut on_tile = false;
         let want = (rows * (TILE_H + 8.0)).min(max_h);
         egui::ScrollArea::vertical().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
             for (row, chunk) in list.chunks(cols).enumerate() {
                 ui.horizontal(|ui| {
@@ -1346,6 +1449,8 @@ impl App {
                             opacity: e,
                             now,
                         };
+                        let spoken = yard_core::status::spoken(v, now);
+                        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, look.selected, &spoken));
                         draw::tile(ui.painter(), r, v, &look);
                         if reveal && look.selected {
                             resp.scroll_to_me(None);
@@ -1445,7 +1550,7 @@ impl App {
         ui.horizontal(|ui| {
             let btn = |ui: &mut egui::Ui, label: &str, primary: bool, active: bool| {
                 let b = egui::Button::new(egui::RichText::new(label).font(mono(11.5)).color(if primary {
-                    Color32::from_rgb(0x1b, 0x1d, 0x20)
+                    INK
                 } else if active {
                     FROST
                 } else {
@@ -1539,6 +1644,7 @@ impl App {
                     ShelfRow::Task(_, name, desc) | ShelfRow::Tool(name, desc) | ShelfRow::Bind(name, desc) => {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
                         let selected = r.key() == self.shelf_sel;
+                        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, format!("{name}, {desc}")));
                         if selected && reveal {
                             resp.scroll_to_me(None);
                         }
@@ -1553,7 +1659,7 @@ impl App {
                         let (desc, tags) = if matches!(r, ShelfRow::Bind(..)) { split_tags(desc) } else { (desc.as_str(), "") };
                         let d = ui.painter().text(pos2(rect.left() + 200.0, y), Align2::LEFT_CENTER, desc, mono(12.0), DIM);
                         if !tags.is_empty() {
-                            let g = ui.painter().layout_no_wrap(tags.to_string(), mono(11.0), DIM.gamma_multiply(0.7));
+                            let g = ui.painter().layout_no_wrap(tags.to_string(), mono(10.5), DIM);
                             let left = rect.right() - 8.0 - g.size().x;
                             if left > d.right() + 16.0 {
                                 ui.painter().galley(pos2(left, y - g.size().y / 2.0), g, DIM);
@@ -1634,7 +1740,7 @@ impl App {
             ctx,
             |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(0x1f, 0x22, 0x26))
+                    .fill(MENU)
                     .stroke(Stroke::new(1.0, BORDER))
                     .corner_radius(CornerRadius::same(11))
                     .inner_margin(egui::Margin::same(8))
@@ -1649,6 +1755,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             for (i, it) in m.items.iter().enumerate() {
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                                resp.widget_info(|| WidgetInfo::selected(Role::Button, true, i == m.selected, &it.label));
                                 if resp.hovered() && moved && held.is_none() {
                                     m.selected = i;
                                 }
@@ -1741,6 +1848,21 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    /// egui moves its own focus on Tab and the arrows and clicks what has it
+    /// on Enter and Space. The board has its own keys, so egui gets only what
+    /// a text box needs.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !self.visible {
+            return;
+        }
+        let typing = self.filter_focused() || self.menu.as_ref().is_some_and(|m| m.entry.is_some());
+        self.key_events.extend(raw.events.iter().filter(|e| matches!(e, UiEvent::Key { .. })).cloned());
+        raw.events.retain(|e| match e {
+            UiEvent::Key { key, .. } => typing && !matches!(key, Key::Tab | Key::Enter | Key::Escape),
+            _ => true,
+        });
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.started {
             self.started = true;
@@ -1770,7 +1892,9 @@ impl eframe::App for App {
                 match m {
                     crate::tray::TrayMsg::Toggle(a) => self.toggle(Some(a)),
                     crate::tray::TrayMsg::Open => self.show(None),
-                    crate::tray::TrayMsg::Ack => self.send(Request::Ack { phase: AckPhase::All, id: None }),
+                    crate::tray::TrayMsg::Ack => {
+                        self.send(Request::Ack { phase: AckPhase::All, id: None });
+                    }
                     crate::tray::TrayMsg::Quit => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -1790,13 +1914,15 @@ impl eframe::App for App {
         }
         if self.visible {
             let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-            if !focused {
+            if !focused && self.focused {
                 // Without the keyboard a release is never heard of.
                 self.let_go();
+                self.held.clear();
             }
+            self.focused = focused;
             if focused {
                 self.was_focused = true;
-            } else if self.was_focused && self.show_now_is_tray() {
+            } else if self.show_now_is_tray() && (self.was_focused || self.pressed_outside(ctx)) {
                 self.hide();
             }
             self.check_hold();
@@ -1811,7 +1937,12 @@ impl eframe::App for App {
                 || self.insp.holding()
                 || self.press.is_some()
                 || self.snap.as_ref().is_some_and(|s| s.tasks.iter().any(|t| matches!(t.phase, Phase::Building | Phase::Waiting)));
-            ctx.request_repaint_after(Duration::from_millis(if busy { 16 } else { 250 }));
+            let watching = self.show_now_is_tray() && !self.was_focused;
+            ctx.request_repaint_after(Duration::from_millis(match (busy, watching) {
+                (true, _) => 16,
+                (false, true) => 40,
+                (false, false) => 250,
+            }));
         }
         if let Some((_, _, until)) = &self.toast {
             if Instant::now() >= *until {
@@ -1822,9 +1953,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let events = ctx.input(|i| i.events.clone());
-        let filter_focused = ctx.memory(|m| m.has_focus(Id::unique("filter")));
+        let mut events = std::mem::take(&mut self.key_events);
+        events.extend(ctx.input(|i| i.events.iter().filter(|e| matches!(e, UiEvent::Text(_))).cloned().collect::<Vec<_>>()));
         if self.visible {
+            let filter_focused = self.filter_focused();
             self.keys(&events, filter_focused);
         }
         let mon = self.monitor();
@@ -1847,12 +1979,36 @@ impl eframe::App for App {
                     ui.set_width(WIDTH - 26.0);
                     ui.spacing_mut().item_spacing.y = 10.0;
                     self.header(ui);
+                    if !self.connected {
+                        egui::Frame::new()
+                            .fill(CAUTION)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new("Not connected to the Switchyard daemon. This is the last it said; reconnecting.")
+                                        .font(mono(12.0))
+                                        .color(INK),
+                                );
+                            });
+                    }
                     if let Some(p) = self.snap.as_ref().and_then(|s| s.problems.first().cloned()) {
                         ui.label(egui::RichText::new(format!("⚠ {}: {}", p.file, p.message)).color(CAUTION).font(mono(11.5)));
                     }
-                    self.mainline(ui);
+                    // What the board last heard, while it hears nothing.
+                    let dim = if self.connected { 1.0 } else { 0.45 };
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(dim);
+                        self.mainline(ui);
+                    });
                     match self.mode.clone() {
-                        Mode::Grid => self.grid(ui, max_h),
+                        Mode::Grid => {
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(dim);
+                                self.grid(ui, max_h);
+                            });
+                        }
                         Mode::Log(_) => self.log_view(ui, max_h),
                         Mode::Shelf => self.shelf_view(ui, max_h),
                         Mode::History => {
@@ -1898,6 +2054,22 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// A press elsewhere while the window has never had the keyboard, and so
+    /// has none to lose.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn pressed_outside(&mut self, ctx: &egui::Context) -> bool {
+        let Some((down, (x, y))) = crate::outside::pointer() else { return false };
+        let Some(r) = ctx.input(|i| i.viewport().outer_rect) else { return false };
+        let k = if cfg!(windows) { ctx.pixels_per_point() as f64 } else { 1.0 };
+        let rect = (r.left() as f64 * k, r.top() as f64 * k, r.width() as f64 * k, r.height() as f64 * k);
+        self.outside.poll(down, (x, y), rect)
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn pressed_outside(&mut self, _ctx: &egui::Context) -> bool {
+        false
+    }
+
     /// The dev window on Linux stays open; the tray board hides on blur.
     fn show_now_is_tray(&self) -> bool {
         cfg!(any(windows, target_os = "macos"))

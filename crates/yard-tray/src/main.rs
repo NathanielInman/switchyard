@@ -10,6 +10,8 @@ mod draw;
 mod hist;
 mod insp;
 mod lineview;
+#[cfg(any(windows, target_os = "macos", test))]
+mod outside;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
 

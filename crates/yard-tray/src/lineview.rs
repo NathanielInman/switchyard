@@ -12,6 +12,8 @@ const ROW_H: f32 = 16.0;
 const AXIS_H: f32 = 16.0;
 const LABEL_W: f32 = 220.0;
 const RIGHT_PAD: f32 = 40.0;
+/// The widest title that has to fit.
+const MAIN_LINE: &str = "Main line idle";
 const CAR_W: f32 = 150.0;
 const CAR_H: f32 = 56.0;
 
@@ -61,7 +63,7 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
     let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
     let head = plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
     let (title, right, frac) = if plan.idle() {
-        ("Main line idle".to_string(), plan.idle_summary(), None)
+        (MAIN_LINE.to_string(), plan.idle_summary(), None)
     } else if m.current.is_some() {
         let used = m.current_mem.unwrap_or(0);
         ("Main line".to_string(), join(format!("{} of {}", human(used), human(m.cap))), Some(used as f32 / m.cap.max(1) as f32))
@@ -90,6 +92,7 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
         let resp =
             ui.interact(r, egui::Id::unique(("line-view", name)), Sense::click()).on_hover_text("ctrl+l switches the main line view");
         let active = *detail == on;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, name));
         if active {
             p.rect_filled(r.shrink(1.0), CornerRadius::same(5), tint.gamma_multiply(0.18));
         }
@@ -107,15 +110,22 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
             *detail = on;
         }
     }
-    let rg = p.text(pos2(seg_rect.left() - 10.0, rect.center().y), Align2::RIGHT_CENTER, right, mono(11.5), DIM);
+    // The stats give way first: the title keeps its words.
+    let left = rect.left() + 16.0;
+    let end = seg_rect.left() - 10.0;
+    let width = |t: &str| p.layout_no_wrap(t.to_string(), mono(12.0), FG).size().x;
+    let gauge_w = if frac.is_some() { 100.0 } else { 0.0 };
+    let title_w = width(&title).min(width(MAIN_LINE).max((end - left) * 0.5));
+    let stats = draw::ellipsize(&p, &right, &mono(11.5), (end - left - title_w - gauge_w - 10.0).max(0.0));
+    let rg = p.text(pos2(end, rect.center().y), Align2::RIGHT_CENTER, stats, mono(11.5), DIM);
     let mut title_end = rg.left() - 10.0;
     if let Some(f) = frac {
         let g = Rect::from_min_size(pos2(rg.left() - 100.0, rect.center().y - 3.0), vec2(88.0, 6.0));
         draw::gauge(&p, g, f, tint);
         title_end = g.left() - 10.0;
     }
-    let title = draw::ellipsize(&p, &title, &mono(12.0), (title_end - rect.left() - 16.0).max(40.0));
-    p.text(pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, title, mono(12.0), FG);
+    let title = draw::ellipsize(&p, &title, &mono(12.0), (title_end - left).max(title_w));
+    p.text(pos2(left, rect.center().y), Align2::LEFT_CENTER, title, mono(12.0), FG);
 }
 
 fn train(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
@@ -130,6 +140,7 @@ fn train(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(CAR_W, CAR_H), Sense::click());
                 car(ui.painter(), r, c, resp.hovered());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, c.detail()));
                 if resp.on_hover_text(format!("{}\nclick for its log", c.detail())).clicked() {
                     open = Some(c.id.clone());
                 }

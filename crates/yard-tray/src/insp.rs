@@ -3,7 +3,7 @@
 
 use crate::draw::*;
 use crate::hist::elide;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Key, Rect, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Key, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo};
 use std::time::Instant;
 use yard_core::inspect::{span, ActionKind, InspectionData, Lamp, Repo, Severity};
 use yard_core::model::ago;
@@ -37,23 +37,23 @@ pub struct InspState {
     filter: String,
 }
 
-fn lamp_color(l: Lamp) -> Color32 {
+fn lamp_word(l: Lamp) -> &'static str {
     match l {
-        Lamp::Act => STOP,
-        Lamp::Tidy => CAUTION,
-        Lamp::Clear => GO,
-        Lamp::Quiet => IDLE,
+        Lamp::Act => "act on this",
+        Lamp::Tidy => "tidy this",
+        Lamp::Clear => "clear",
+        Lamp::Quiet => "quiet",
     }
 }
 
 fn lamp(p: &egui::Painter, c: egui::Pos2, l: Lamp) {
-    let col = lamp_color(l);
-    if l != Lamp::Quiet {
-        for (i, k) in [2.2f32, 1.7, 1.3].iter().enumerate() {
-            p.circle_filled(c, 4.6 * k, col.gamma_multiply(0.06 * (i as f32 + 1.0)));
-        }
-    }
-    p.circle_filled(c, 4.6, col);
+    let (col, shape) = match l {
+        Lamp::Act => (STOP, Shape::Cross),
+        Lamp::Tidy => (CAUTION, Shape::Triangle),
+        Lamp::Clear => (GO, Shape::Dot),
+        Lamp::Quiet => (IDLE, Shape::Ring),
+    };
+    state_lamp(p, c, col, shape, l != Lamp::Quiet);
 }
 
 fn sparkline(p: &egui::Painter, r: Rect, values: &[u32], labels: &[String]) {
@@ -237,6 +237,7 @@ impl InspState {
                 }
                 p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, if on { ACCENT } else { BORDER }), StrokeKind::Inside);
                 p.galley(r.min + vec2(8.0, 2.0), g, if on || resp.hovered() { FG } else { DIM });
+                resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, &t));
                 if resp.clicked() {
                     self.tag = (t != "all").then_some(t);
                     self.selected = 0;
@@ -286,6 +287,8 @@ impl InspState {
                 let resp = frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let (line, line_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                    let spoken = format!("{}, {}, {}", r.name, lamp_word(r.lamp), r.headline);
+                    line_resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &spoken));
                     let p = ui.painter();
                     let y = line.top() + 9.0;
                     lamp(p, pos2(line.left() + 6.0, y + 4.0), r.lamp);
@@ -294,7 +297,7 @@ impl InspState {
                         Align2::LEFT_CENTER,
                         elide(p, &r.name, mono(12.5), 150.0),
                         mono(12.5),
-                        Color32::from_rgb(0xec, 0xee, 0xed),
+                        BRIGHT,
                     );
                     let tx = line.left() + 180.0;
                     let when = r.status.last_commit.map(|t| span(now - t)).unwrap_or_default();
@@ -445,6 +448,7 @@ impl InspState {
                     let text = format!("{}  {} · hold", a.key, a.label);
                     let g = ui.painter().layout_no_wrap(text, mono(11.5), CAUTION);
                     let (br, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 10.0), Sense::click_and_drag());
+                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, hold", a.label)));
                     let p = ui.painter();
                     if resp.hovered() {
                         p.rect_filled(br, CornerRadius::same(7), CAUTION.gamma_multiply(0.08));
@@ -471,6 +475,7 @@ impl InspState {
                     for (label, which) in [("t  terminal", 0), ("e  editor", 1)] {
                         let g = ui.painter().layout_no_wrap(label.to_string(), mono(11.5), FG);
                         let (br, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 10.0), Sense::click());
+                        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
                         let p = ui.painter();
                         p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, BORDER), StrokeKind::Inside);
                         p.galley(br.min + vec2(9.0, 4.0), g, FG);
