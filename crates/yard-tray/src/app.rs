@@ -2,19 +2,18 @@
 
 use crate::draw::{self, *};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Event as UiEvent, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind};
-use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use yard_core::grid;
+use yard_core::keys::{self, Act, Ctx, Focus, Guard, MenuKind, Mods, Page};
 use yard_core::logtail::{Change, LogTail};
 use yard_core::manifest::Confirm;
 use yard_core::model::*;
+use yard_core::press::{needs_hold, Hold, Press, RunArgs};
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request, SubKind};
 use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
 
 pub const WIDTH: f32 = 680.0;
-const HOLD_MS: f32 = 1200.0;
-const LONG_PRESS_MS: u128 = 450;
 const TILE_H: f32 = 98.0;
 
 pub enum Msg {
@@ -48,7 +47,7 @@ enum TabKind {
 
 #[derive(Clone)]
 enum Action {
-    Run { variant: Option<String>, params: BTreeMap<String, String>, clean: bool, confirm: Confirm },
+    Run { run: RunArgs, confirm: Confirm },
     Custom(String),
     Stop,
     Log,
@@ -74,21 +73,39 @@ struct MenuState {
     selected: usize,
     /// Text entry: (text, Some(param) for a custom value, None for type-to-confirm).
     entry: Option<(String, Option<String>)>,
-    pending: Option<(Option<String>, BTreeMap<String, String>)>,
+    /// What a typed name runs.
+    pending: RunArgs,
+    /// Scroll the selected row into view.
+    reveal: bool,
 }
 
-struct Hold {
-    id: String,
-    started: Instant,
-    key: Option<Key>,
-    params: BTreeMap<String, String>,
-    variant: Option<String>,
+impl MenuItem {
+    /// Runs only after being held.
+    fn guarded(&self) -> bool {
+        matches!(self.action, Action::Run { confirm: Confirm::Hold, .. })
+    }
+}
+
+impl MenuState {
+    fn kind(&self) -> MenuKind {
+        match &self.entry {
+            Some((_, Some(_))) => MenuKind::Value,
+            Some((_, None)) => MenuKind::TypeName,
+            None => MenuKind::Choices {
+                digits: self.items.iter().any(|i| i.key.is_some_and(|k| k.is_ascii_digit())),
+                stars: self.items.iter().any(|i| i.star.is_some()),
+                hold: self.items.get(self.selected).is_some_and(MenuItem::guarded),
+            },
+        }
+    }
 }
 
 struct LogState {
     tail: LogTail,
     follow: bool,
     scroll_to: Option<usize>,
+    /// Pages to scroll by.
+    scroll_by: f32,
     polled: Instant,
 }
 
@@ -111,15 +128,21 @@ pub struct App {
     tab: usize,
     filter: String,
     focus_filter: bool,
-    selected: Option<usize>,
+    /// The selected tile's task.
+    selected: Option<String>,
+    /// Scroll the selected tile or row into view.
+    reveal: bool,
+    /// Tiles in a row, as last drawn.
+    cols: usize,
     menu: Option<MenuState>,
-    hold: Option<Hold>,
-    spent_key: Option<Key>,
-    press: Option<(String, Instant, bool)>,
+    hold: Option<Hold<Key>>,
+    press: Option<Press>,
+    log_guard: Guard,
     toast: Option<(String, bool, Instant)>,
     log: Option<LogState>,
     shelf: Option<ShelfData>,
-    shelf_sel: usize,
+    /// The selected row, by [`ShelfRow::key`].
+    shelf_sel: Option<String>,
     shelf_rows: Vec<ShelfRow>,
     hist: crate::hist::HistState,
     history_rev: u64,
@@ -146,6 +169,18 @@ enum ShelfRow {
     Bind(String, String),
 }
 
+impl ShelfRow {
+    /// Names the row while the list around it changes; none for a title.
+    fn key(&self) -> Option<String> {
+        match self {
+            ShelfRow::Section(_) => None,
+            ShelfRow::Task(id, ..) => Some(format!("task {id}")),
+            ShelfRow::Tool(name, _) => Some(format!("tool {name}")),
+            ShelfRow::Bind(name, _) => Some(format!("bind {name}")),
+        }
+    }
+}
+
 fn connection(tx: Sender<Msg>, ctx: egui::Context) {
     loop {
         if let Ok(events) = yard_core::protocol::subscribe(SubKind::Board) {
@@ -169,14 +204,31 @@ fn connection(tx: Sender<Msg>, ctx: egui::Context) {
     }
 }
 
-fn letter(k: Key) -> Option<char> {
-    let name = k.name();
-    (name.len() == 1).then(|| name.chars().next().unwrap().to_ascii_lowercase()).filter(|c| c.is_ascii_alphabetic())
-}
-
-fn digit(k: Key) -> Option<usize> {
-    let name = k.name();
-    (name.len() == 1).then(|| name.chars().next().unwrap()).and_then(|c| c.to_digit(10)).map(|d| d as usize)
+fn translate(k: Key, shift: bool) -> keys::Key {
+    match k {
+        Key::ArrowUp => keys::Key::Up,
+        Key::ArrowDown => keys::Key::Down,
+        Key::ArrowLeft => keys::Key::Left,
+        Key::ArrowRight => keys::Key::Right,
+        Key::PageUp => keys::Key::PageUp,
+        Key::PageDown => keys::Key::PageDown,
+        Key::Enter => keys::Key::Enter,
+        Key::Escape => keys::Key::Escape,
+        Key::Tab => keys::Key::Tab,
+        Key::Space => keys::Key::Space,
+        Key::Backspace => keys::Key::Backspace,
+        Key::Slash => keys::Key::Char('/'),
+        Key::Colon => keys::Key::Char(':'),
+        Key::Semicolon if shift => keys::Key::Char(':'),
+        k => {
+            let mut name = k.name().chars();
+            match (name.next(), name.next()) {
+                (Some(c), None) if c.is_ascii_alphabetic() => keys::Key::Char(c.to_ascii_lowercase()),
+                (Some(c), None) if c.is_ascii_digit() && !shift => keys::Key::Char(c),
+                _ => keys::Key::Other,
+            }
+        }
+    }
 }
 
 impl App {
@@ -216,14 +268,16 @@ impl App {
             filter: String::new(),
             focus_filter: false,
             selected: None,
+            reveal: false,
+            cols: 4,
             menu: None,
             hold: None,
-            spent_key: None,
             press: None,
+            log_guard: Guard::default(),
             toast: None,
             log: None,
             shelf: None,
-            shelf_sel: 0,
+            shelf_sel: None,
             shelf_rows: vec![],
             hist: Default::default(),
             history_rev: u64::MAX,
@@ -298,14 +352,17 @@ impl App {
             s.tasks.iter().filter(|t| t.phase == Phase::Failed).max_by(|a, b| a.since.partial_cmp(&b.since).unwrap()).map(|t| t.id.clone())
         });
         self.menu = None;
-        self.hold = None;
+        self.let_go();
         self.filter.clear();
         self.selected = None;
         match failed {
-            Some(id) => self.open_log(&id),
+            Some(id) => {
+                self.open_log(&id);
+                self.log_guard.arm(Instant::now());
+            }
             None => {
                 if let Mode::Log(_) = self.mode {
-                    self.mode = Mode::Grid;
+                    self.set_mode(Mode::Grid);
                 }
             }
         }
@@ -351,8 +408,7 @@ impl App {
         }
         self.visible = false;
         self.menu = None;
-        self.hold = None;
-        self.press = None;
+        self.let_go();
         self.hide_at = Some(Instant::now() + Duration::from_millis(130));
         self.last_hidden = Some(Instant::now());
         self.send_quiet(Request::BoardVisible { visible: false });
@@ -383,9 +439,13 @@ impl App {
                     let rev = s.history_rev;
                     let irev = s.inspection.as_ref().map(|i| i.rev);
                     if s.inspection.is_none() && self.mode == Mode::Inspection {
-                        self.mode = Mode::Grid;
+                        self.set_mode(Mode::Grid);
                     }
                     self.snap = Some(*s);
+                    // What a finger is holding may have failed, or gone, meanwhile.
+                    if self.hold.as_ref().is_some_and(|h| h.row.is_none() && !self.task(&h.id).is_some_and(|v| needs_hold(&v))) {
+                        self.let_go();
+                    }
                     if let Some(irev) = irev {
                         if irev != self.insp_rev && self.mode == Mode::Inspection {
                             self.insp_rev = irev;
@@ -482,11 +542,12 @@ impl App {
         match a {
             Action::OpenStrip(t) => {
                 self.hist.open_strip(&t);
-                self.mode = Mode::Strip(t);
+                self.set_mode(Mode::Strip(t));
             }
             Action::Replay(r) => {
-                let confirm = self.task(&r.task).map(|v| v.confirm).unwrap_or_default();
-                self.run_with(&r.task, r.params.clone(), r.variant.clone(), false, confirm);
+                let confirm = self.task(&r.task).map(|v| yard_core::status::confirm_for(&v, r.variant.as_deref())).unwrap_or_default();
+                let run = RunArgs { variant: r.variant.clone(), params: r.params.clone(), clean: false };
+                self.run_with(&r.task, run, confirm);
             }
             Action::OpenLog(r) => {
                 self.send(Request::Open {
@@ -511,18 +572,19 @@ impl App {
     fn select_tab(&mut self, i: usize) {
         let Some(kind) = self.tab_kinds().get(i).copied() else { return };
         self.menu = None;
+        self.let_go();
         self.selected = None;
         if kind == TabKind::History {
-            self.mode = Mode::History;
+            self.set_mode(Mode::History);
             self.history_rev = self.snap.as_ref().map(|s| s.history_rev).unwrap_or(0);
             self.fetch_history();
         } else if kind == TabKind::Inspection {
-            self.mode = Mode::Inspection;
+            self.set_mode(Mode::Inspection);
             self.insp_rev = self.snap.as_ref().and_then(|s| s.inspection.as_ref()).map(|i| i.rev).unwrap_or(0);
             self.fetch_inspection();
         } else if kind == TabKind::Shelf {
-            self.mode = Mode::Shelf;
-            self.shelf_sel = 0;
+            self.set_mode(Mode::Shelf);
+            self.shelf_sel = None;
             // Refetch on every open so edited key binds show; the last copy
             // draws until the reply lands.
             let tx = self.tx.clone();
@@ -537,45 +599,90 @@ impl App {
             });
         } else if let TabKind::Grid(i) = kind {
             self.tab = i;
-            self.mode = Mode::Grid;
+            self.set_mode(Mode::Grid);
             self.shown_at = Instant::now() - Duration::from_millis(60);
         }
     }
 
     // ------------------------------------------------------------- actions
 
-    fn activate(&mut self, id: &str) {
-        let Some(v) = self.task(id) else { return };
-        if matches!(v.phase, Phase::Failed | Phase::Seen) {
-            self.open_log(id);
-            return;
+    fn set_mode(&mut self, m: Mode) {
+        if self.mode != m {
+            self.let_go();
+            // The filter belongs to the page it was typed on; a log or a
+            // strip has its own keys.
+            if matches!(m, Mode::Log(_) | Mode::Strip(_)) {
+                self.leave_filter();
+            }
         }
-        match v.confirm {
-            Confirm::Hold => self.toast(format!("Hold {} for a moment to run it", v.label), false),
-            Confirm::Type => self.open_type_confirm(id, BTreeMap::new(), None),
-            Confirm::None => self.send(Request::Run { id: id.to_string(), params: BTreeMap::new(), variant: None, clean: false }),
+        self.mode = m;
+    }
+
+    fn page(&self) -> Page {
+        match self.mode {
+            Mode::Grid => Page::Grid,
+            Mode::Log(_) => Page::Log,
+            Mode::Shelf => Page::Shelf,
+            Mode::History => Page::History,
+            Mode::Strip(_) => Page::Strip,
+            Mode::Inspection => Page::Inspection,
         }
     }
 
-    fn run_with(&mut self, id: &str, params: BTreeMap<String, String>, variant: Option<String>, clean: bool, confirm: Confirm) {
+    fn leave_filter(&self) {
+        self.ctx.memory_mut(|m| m.surrender_focus(Id::unique("filter")));
+    }
+
+    /// What a click, a letter or Enter does to a task; `key` is the one that
+    /// is down, which a guarded task's hold waits on.
+    fn activate(&mut self, id: &str, key: Option<Key>) {
+        let Some(v) = self.task(id) else { return };
+        if matches!(v.phase, Phase::Failed | Phase::Seen) {
+            self.open_log(id);
+            // It failed as the finger came down: the next key is not for it.
+            if self.now() - v.since < keys::FRESH_FAILURE {
+                self.log_guard.arm(Instant::now());
+            }
+            return;
+        }
+        match key {
+            Some(_) if needs_hold(&v) => self.start_hold(id, RunArgs::default(), key, None),
+            _ => self.run_with(id, RunArgs::default(), v.confirm),
+        }
+    }
+
+    fn run(&mut self, id: &str, run: RunArgs) {
+        let RunArgs { variant, params, clean } = run;
+        self.send(Request::Run { id: id.to_string(), params, variant, clean });
+    }
+
+    /// Runs, after whatever confirmation it needs.
+    fn run_with(&mut self, id: &str, run: RunArgs, confirm: Confirm) {
         match confirm {
-            Confirm::None => self.send(Request::Run { id: id.to_string(), params, variant, clean }),
-            Confirm::Type => self.open_type_confirm(id, params, variant),
-            Confirm::Hold => self.toast("Guarded: hold the tile (or its letter) to run it", false),
+            Confirm::None => self.run(id, run),
+            Confirm::Type => self.open_type_confirm(id, run),
+            Confirm::Hold => self.open_hold_confirm(id, run),
         }
     }
 
     fn open_log(&mut self, id: &str) {
         let Some(v) = self.task(id) else { return };
         self.menu = None;
+        self.log_guard.disarm();
         let path = std::path::Path::new(&v.log);
         let mut tail = LogTail::open(path).unwrap_or_else(|| {
             LogTail::placeholder(path, &format!("No log yet for {}.\nIt will appear at {} on the first run.", v.label, v.log))
         });
         tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
         let scroll_to = Some(tail.error().unwrap_or(tail.lines().len().saturating_sub(1)));
-        self.log = Some(LogState { tail, follow: matches!(v.phase, Phase::Building | Phase::Running), scroll_to, polled: Instant::now() });
-        self.mode = Mode::Log(id.to_string());
+        self.log = Some(LogState {
+            tail,
+            follow: matches!(v.phase, Phase::Building | Phase::Running),
+            scroll_to,
+            scroll_by: 0.0,
+            polled: Instant::now(),
+        });
+        self.set_mode(Mode::Log(id.to_string()));
     }
 
     fn poll_log(&mut self) {
@@ -610,12 +717,8 @@ impl App {
             }
             'r' => {
                 self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) });
-                self.mode = Mode::Grid;
-                if v.confirm == Confirm::None {
-                    self.send(Request::Run { id, params: BTreeMap::new(), variant: None, clean: false });
-                } else {
-                    self.activate(&id);
-                }
+                self.set_mode(Mode::Grid);
+                self.run_with(&id, RunArgs::default(), v.confirm);
             }
             'f' => {
                 if let Some(l) = self.log.as_mut() {
@@ -627,13 +730,13 @@ impl App {
             }
             'a' => {
                 self.send(Request::Ack { phase: AckPhase::All, id: Some(id) });
-                self.mode = Mode::Grid;
+                self.set_mode(Mode::Grid);
             }
             't' => {
                 self.send(Request::Open { what: OpenWhat::Log, id: Some(id), file: None, line: None, tool: None, dir: None });
                 self.hide();
             }
-            '\u{1b}' => self.mode = Mode::Grid,
+            '\u{1b}' => self.set_mode(Mode::Grid),
             _ => {}
         }
     }
@@ -657,7 +760,7 @@ impl App {
             label: format!("{run_label}{}", guard(v.confirm)),
             detail: String::new(),
             key: Some('\n'),
-            action: Action::Run { variant: None, params: BTreeMap::new(), clean: false, confirm: v.confirm },
+            action: Action::Run { run: RunArgs::default(), confirm: v.confirm },
             star: None,
             color: color(v.confirm),
         });
@@ -672,7 +775,7 @@ impl App {
                 label: format!("{}{}", var.label, guard(var.confirm)),
                 detail: String::new(),
                 key: next(),
-                action: Action::Run { variant: Some(var.name.clone()), params: BTreeMap::new(), clean: false, confirm: var.confirm },
+                action: Action::Run { run: RunArgs { variant: Some(var.name.clone()), ..Default::default() }, confirm: var.confirm },
                 star: None,
                 color: color(var.confirm),
             });
@@ -684,9 +787,7 @@ impl App {
                     detail: ago(now - h.at),
                     key: next(),
                     action: Action::Run {
-                        variant: None,
-                        params: [(p.name.clone(), h.value.clone())].into(),
-                        clean: false,
+                        run: RunArgs { params: [(p.name.clone(), h.value.clone())].into(), ..Default::default() },
                         confirm: v.confirm,
                     },
                     star: Some((p.name.clone(), h.value.clone(), h.starred)),
@@ -716,10 +817,10 @@ impl App {
         };
         if v.has_clean {
             items.push(plain(
-                "Clean build",
+                &format!("Clean build{}", guard(v.confirm)),
                 'c',
-                Action::Run { variant: None, params: BTreeMap::new(), clean: true, confirm: v.confirm },
-                FG,
+                Action::Run { run: RunArgs { clean: true, ..Default::default() }, confirm: v.confirm },
+                color(v.confirm),
             ));
         }
         if v.phase.active() {
@@ -730,29 +831,61 @@ impl App {
         items.push(plain("Terminal here", 't', Action::Terminal, FG));
         items.push(plain("Copy command", 'y', Action::CopyCommand, FG));
         items.push(plain(if v.shelf { "Back to the board" } else { "Move to the Shelf" }, 'm', Action::Shelve(!v.shelf), FG));
-        self.menu = Some(MenuState { id: id.to_string(), title: v.label.clone(), items, selected: 0, entry: None, pending: None });
+        self.show_menu(id, v.label.clone(), items);
     }
 
-    fn open_type_confirm(&mut self, id: &str, params: BTreeMap<String, String>, variant: Option<String>) {
+    fn show_menu(&mut self, id: &str, title: String, items: Vec<MenuItem>) {
+        self.let_go();
+        self.menu =
+            Some(MenuState { id: id.to_string(), title, items, selected: 0, entry: None, pending: RunArgs::default(), reveal: false });
+    }
+
+    fn open_type_confirm(&mut self, id: &str, run: RunArgs) {
         let Some(v) = self.task(id) else { return };
-        self.menu = Some(MenuState {
-            id: id.to_string(),
-            title: format!("Type \"{}\" to run {}", v.id, v.label),
-            items: vec![],
-            selected: 0,
-            entry: Some((String::new(), None)),
-            pending: Some((variant, params)),
-        });
+        self.show_menu(id, format!("Type \"{}\" to run {}", v.id, v.label), vec![]);
+        if let Some(m) = self.menu.as_mut() {
+            m.entry = Some((String::new(), None));
+            m.pending = run;
+        }
     }
 
-    fn menu_activate(&mut self, idx: usize) {
+    /// A guarded run asked for from somewhere that can't be held down: one
+    /// row that can.
+    fn open_hold_confirm(&mut self, id: &str, run: RunArgs) {
+        let Some(v) = self.task(id) else { return };
+        let variant = run.variant.as_ref().and_then(|n| v.variants.iter().find(|x| x.name == *n)).map(|x| x.label.clone());
+        let mut what = variant.unwrap_or_else(|| if run.clean { "Clean build".into() } else { "Run".into() });
+        for (k, val) in &run.params {
+            what.push_str(&format!(" {k} {val}"));
+        }
+        let item = MenuItem {
+            label: format!("{what} (hold)"),
+            detail: String::new(),
+            key: Some('\n'),
+            action: Action::Run { run, confirm: Confirm::Hold },
+            star: None,
+            color: STOP,
+        };
+        self.show_menu(id, v.label.clone(), vec![item]);
+    }
+
+    /// Picks a menu row; `key` is the one that is down.
+    fn menu_activate(&mut self, idx: usize, key: Option<Key>) {
         let Some(m) = self.menu.as_ref() else { return };
         let Some(item) = m.items.get(idx) else { return };
         let (id, action) = (m.id.clone(), item.action.clone());
         match action {
-            Action::Run { variant, params, clean, confirm } => {
+            Action::Run { run, confirm: Confirm::Hold } => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.selected = idx;
+                }
+                if key.is_some() {
+                    self.start_hold(&id, run, key, Some(idx));
+                }
+            }
+            Action::Run { run, confirm } => {
                 self.menu = None;
-                self.run_with(&id, params, variant, clean, confirm);
+                self.run_with(&id, run, confirm);
             }
             Action::Custom(name) => {
                 if let Some(m) = self.menu.as_mut() {
@@ -792,47 +925,54 @@ impl App {
     }
 
     fn menu_entry_done(&mut self) {
-        let Some(m) = self.menu.take() else { return };
-        let Some((text, param)) = m.entry else { return };
+        let Some(m) = self.menu.as_ref() else { return };
+        let Some((text, param)) = m.entry.clone() else { return };
+        let id = m.id.clone();
         match param {
             Some(name) => {
                 if text.trim().is_empty() {
                     return;
                 }
-                let confirm = self.task(&m.id).map(|v| v.confirm).unwrap_or_default();
-                self.run_with(&m.id, [(name, text.trim().to_string())].into(), None, false, confirm);
+                self.menu = None;
+                let confirm = self.task(&id).map(|v| v.confirm).unwrap_or_default();
+                self.run_with(&id, RunArgs { params: [(name, text.trim().to_string())].into(), ..Default::default() }, confirm);
             }
             None => {
-                if text.trim() != m.id {
+                if text.trim() != id {
                     self.toast("That does not match. Nothing ran.", true);
                     return;
                 }
-                let (variant, params) = m.pending.unwrap_or_default();
-                self.send(Request::Run { id: m.id, params, variant, clean: false });
+                let run = m.pending.clone();
+                self.menu = None;
+                self.run(&id, run);
             }
         }
     }
 
-    fn start_hold(&mut self, id: &str, key: Option<Key>) {
-        self.hold = Some(Hold { id: id.to_string(), started: Instant::now(), key, params: BTreeMap::new(), variant: None });
+    fn start_hold(&mut self, id: &str, run: RunArgs, key: Option<Key>, row: Option<usize>) {
+        self.let_go();
+        self.hold = Some(Hold::new(id, run, key, row, Instant::now()));
     }
 
-    fn cancel_hold(&mut self, id: &str) -> bool {
-        if self.hold.as_ref().is_some_and(|h| h.id == id) {
-            self.hold = None;
-            self.toast("Released early. Nothing ran.", false);
-            return true;
-        }
-        false
+    /// Ends whatever is being pressed or held, without running it.
+    fn let_go(&mut self) {
+        self.hold = None;
+        self.press = None;
+        self.insp.cancel_hold();
+    }
+
+    /// The key or button of a hold came up early.
+    fn released_early(&mut self) {
+        self.hold = None;
+        self.toast("Released early. Nothing ran.", false);
     }
 
     fn check_hold(&mut self) {
-        let fire = self.hold.as_ref().is_some_and(|h| h.started.elapsed().as_secs_f32() * 1000.0 >= HOLD_MS);
-        if fire {
-            let h = self.hold.take().unwrap();
-            self.spent_key = h.key;
-            self.menu = None;
-            self.send(Request::Run { id: h.id, params: h.params, variant: h.variant, clean: false });
+        if self.hold.as_ref().is_some_and(|h| h.done(Instant::now())) {
+            if let Some(h) = self.hold.take() {
+                self.menu = None;
+                self.run(&h.id, h.run);
+            }
         }
     }
 
@@ -840,269 +980,242 @@ impl App {
 
     fn keys(&mut self, events: &[UiEvent], filter_focused: bool) {
         for e in events {
-            let UiEvent::Key { key, pressed, repeat, modifiers, .. } = e else { continue };
-            let (key, pressed, repeat, shift) = (*key, *pressed, *repeat, modifiers.shift);
+            if let UiEvent::Text(t) = e {
+                // "#" is Shift and a digit on some layouts: only its text tells.
+                if t == "#" && self.mode == Mode::Inspection && self.menu.is_none() && !filter_focused {
+                    self.perform(Act::FilterWith('#'), None);
+                }
+                continue;
+            }
+            let UiEvent::Key { key, physical_key, pressed, repeat, modifiers } = e else { continue };
+            // A hold is matched by the key itself, whatever it types by now.
+            let code = physical_key.unwrap_or(*key);
             if !pressed {
-                if self.mode == Mode::Inspection {
-                    if self.insp.key_up(key) {
-                        self.toast("Released early. Nothing changed.", false);
-                    }
-                    continue;
+                if self.insp.key_up(code) {
+                    self.toast("Released early. Nothing changed.", false);
                 }
-                if self.spent_key == Some(key) {
-                    self.spent_key = None;
-                } else if let Some(h) = self.hold.as_ref().filter(|h| h.key == Some(key)) {
-                    let id = h.id.clone();
-                    self.cancel_hold(&id);
+                if self.hold.as_ref().is_some_and(|h| h.held_by(&code)) {
+                    self.released_early();
                 }
                 continue;
             }
-            if repeat && (self.hold.is_some() || self.spent_key == Some(key) || self.insp.holding()) {
-                continue;
-            }
-            if key == Key::L && modifiers.ctrl && self.line_visible() {
-                self.line_detail = !self.line_detail;
-                continue;
-            }
-            // Menus.
-            if let Some(m) = self.menu.as_mut() {
-                if key == Key::Escape {
-                    self.menu = None;
-                    continue;
-                }
-                if m.entry.is_some() {
-                    if key == Key::Enter {
-                        self.menu_entry_done();
-                    }
-                    continue;
-                }
-                match key {
-                    Key::ArrowDown | Key::J => m.selected = (m.selected + 1).min(m.items.len().saturating_sub(1)),
-                    Key::ArrowUp | Key::K => m.selected = m.selected.saturating_sub(1),
-                    Key::Enter => {
-                        let i = m.selected;
-                        self.menu_activate(i);
-                    }
-                    Key::S => {
-                        if let Some((param, value, starred)) = m.items.get(m.selected).and_then(|i| i.star.clone()) {
-                            let id = m.id.clone();
-                            self.send_quiet(Request::Star { id, param, value, starred: !starred });
-                            self.menu = None;
-                            self.toast(if starred { "Unstarred" } else { "Starred: it stays in the list" }, false);
-                        }
-                    }
-                    _ => {
-                        let c = letter(key).or_else(|| digit(key).and_then(|d| char::from_digit(d as u32, 10)));
-                        let c = if key == Key::Colon || (key == Key::Semicolon && shift) { Some(':') } else { c };
-                        if let Some(c) = c {
-                            if let Some(p) = m.items.iter().position(|i| i.key == Some(c)) {
-                                self.menu_activate(p);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if filter_focused {
-                match key {
-                    Key::Escape => {
-                        if self.filter.is_empty() {
-                            self.ctx.memory_mut(|m| m.surrender_focus(Id::unique("filter")));
-                        } else {
-                            self.filter.clear();
-                        }
-                    }
-                    Key::Enter => {
-                        let i = self.selected.unwrap_or(0);
-                        if let Some(id) = self.order.get(i).cloned() {
-                            self.activate(&id);
-                        }
-                    }
-                    Key::ArrowDown => {
-                        self.ctx.memory_mut(|m| m.surrender_focus(Id::unique("filter")));
-                        self.selected = Some(0);
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if let Mode::Strip(_) = self.mode {
-                match key {
-                    Key::Escape | Key::Backspace => self.mode = Mode::History,
-                    Key::ArrowLeft => self.hist.step_run(-1),
-                    Key::ArrowRight => self.hist.step_run(1),
-                    _ => {
-                        if let Some(r) = self.hist.selected_run() {
-                            use crate::hist::Action;
-                            match letter(key) {
-                                Some('r') => self.history_action(Action::Replay(r)),
-                                Some('l') => self.history_action(Action::OpenLog(r)),
-                                Some('y') => self.history_action(Action::CopyError(r)),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if self.mode == Mode::History && !matches!(key, Key::Escape | Key::Tab) {
-                match key {
-                    Key::ArrowDown | Key::J => self.hist.move_sel(1),
-                    Key::ArrowUp | Key::K => self.hist.move_sel(-1),
-                    Key::Enter | Key::Space => {
-                        let i = self.hist.selected;
-                        self.hist.toggle(i);
-                    }
-                    Key::O | Key::ArrowRight => {
-                        if let Some(t) = self.hist.selected_task() {
-                            self.history_action(crate::hist::Action::OpenStrip(t));
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.mode == Mode::Inspection && !matches!(key, Key::Tab | Key::Slash) {
-                match key {
-                    Key::Escape => {
-                        if !self.filter.is_empty() {
-                            self.filter.clear();
-                        } else if !self.insp.clear_tag() && !self.insp.cancel_hold() {
-                            self.hide();
-                        }
-                    }
-                    Key::ArrowDown | Key::J => self.insp.move_sel(1),
-                    Key::ArrowUp | Key::K => self.insp.move_sel(-1),
-                    Key::PageDown => self.insp.move_sel(8),
-                    Key::PageUp => self.insp.move_sel(-8),
-                    Key::Enter | Key::Space => self.insp.toggle(),
-                    _ => match letter(key) {
-                        Some(c @ ('t' | 'e')) => {
-                            if let Some(dir) = self.insp.selected_dir() {
-                                use crate::insp::Action;
-                                self.insp_action(if c == 't' { Action::Terminal(dir) } else { Action::Editor(dir) });
-                            }
-                        }
-                        Some('r') => self.send(Request::InspectRefresh),
-                        Some(c) => {
-                            self.insp.key_down(key, c);
-                        }
-                        None => {
-                            if let Some(d) = digit(key).filter(|d| *d >= 1) {
-                                self.select_tab(d - 1);
-                            }
-                        }
-                    },
-                }
-                continue;
-            }
-            if let Mode::Log(_) = self.mode {
-                if key == Key::Escape {
-                    self.log_key('\u{1b}');
-                } else if let Some(c) = letter(key) {
-                    if "yerfat".contains(c) {
-                        self.log_key(c);
-                    }
-                }
-                continue;
-            }
-            match key {
-                Key::Escape => {
-                    if !self.filter.is_empty() {
-                        self.filter.clear();
-                    } else {
-                        self.hide();
-                    }
-                    continue;
-                }
-                Key::Tab => {
-                    let kinds = self.tab_kinds();
-                    let n = kinds.len().max(1);
-                    let cur = kinds.iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-                    self.select_tab(if shift { (cur + n - 1) % n } else { (cur + 1) % n });
-                    continue;
-                }
-                Key::Slash => {
-                    self.focus_filter = true;
-                    continue;
-                }
-                _ => {}
-            }
-            if self.mode == Mode::Shelf {
-                match key {
-                    Key::ArrowDown => self.shelf_move(1),
-                    Key::ArrowUp => self.shelf_move(-1),
-                    Key::Enter => self.shelf_activate(self.shelf_sel, false),
-                    Key::M => self.shelf_activate(self.shelf_sel, true),
-                    _ => {}
-                }
-                continue;
-            }
-            let cols = 4i64;
-            let n = self.order.len() as i64;
-            let mv = |s: Option<usize>, d: i64| -> Option<usize> {
-                if n == 0 {
-                    return None;
-                }
-                Some(match s {
-                    None => 0,
-                    Some(c) => (c as i64 + d).clamp(0, n - 1) as usize,
-                })
+            let mods = Mods { shift: modifiers.shift, ctrl: modifiers.ctrl, alt: modifiers.alt, logo: modifiers.mac_cmd };
+            let focus = match &self.menu {
+                Some(m) if m.entry.is_some() => Focus::Entry,
+                Some(_) => Focus::Menu,
+                None if filter_focused => Focus::Filter,
+                None => Focus::Page,
             };
-            match key {
-                Key::ArrowRight => self.selected = mv(self.selected, 1),
-                Key::ArrowLeft => self.selected = mv(self.selected, -1),
-                Key::ArrowDown => self.selected = mv(self.selected, cols),
-                Key::ArrowUp => self.selected = mv(self.selected, -cols),
-                Key::Enter => {
-                    if let Some(id) = self.order.get(self.selected.unwrap_or(0)).cloned() {
-                        self.activate(&id);
-                    }
-                }
-                Key::Space => {
-                    if let Some(id) = self.order.get(self.selected.unwrap_or(0)).cloned() {
-                        self.open_menu(&id);
-                    }
-                }
-                _ => {
-                    if let Some(d) = digit(key).filter(|d| *d >= 1) {
-                        self.select_tab(d - 1);
-                    } else if let Some(c) = letter(key) {
-                        if let Some(id) = self.hints.iter().find(|(h, _)| *h == c).map(|(_, id)| id.clone()) {
-                            if shift {
-                                self.open_menu(&id);
-                            } else if let Some(v) = self.task(&id) {
-                                if v.confirm == Confirm::Hold && !matches!(v.phase, Phase::Failed | Phase::Seen) {
-                                    self.start_hold(&id, Some(key));
-                                } else {
-                                    self.activate(&id);
-                                }
-                            }
-                        }
-                    }
-                }
+            let ctx = Ctx { page: self.page(), focus, line: self.line_visible(), log_ready: self.log_guard.ready(Instant::now()) };
+            let act = keys::act(ctx, translate(*key, modifiers.shift), mods, !repeat);
+            match (act, focus) {
+                (Act::Submit, Focus::Entry) => self.menu_entry_done(),
+                (Act::Submit, _) => self.perform(keys::enter(self.page(), false), Some(code)),
+                _ => self.perform(act, Some(code)),
             }
         }
     }
 
-    fn shelf_move(&mut self, d: i64) {
-        let n = self.shelf_rows.len() as i64;
-        let mut i = self.shelf_sel as i64;
-        loop {
-            i += d;
-            if i < 0 || i >= n {
-                return;
+    /// Carries out what a key asked for; `key` is the one that is down.
+    fn perform(&mut self, act: Act, key: Option<Key>) {
+        match act {
+            // egui copies the selected text itself.
+            Act::Nothing | Act::Text | Act::Submit | Act::CopySelection => {}
+            Act::ToggleLine => self.line_detail = !self.line_detail,
+            Act::MenuClose => {
+                self.menu = None;
+                self.let_go();
             }
-            if !matches!(self.shelf_rows[i as usize], ShelfRow::Section(_)) {
-                self.shelf_sel = i as usize;
-                return;
+            Act::MenuMove(d) => {
+                // A row stops being held when it stops being the selected one.
+                if self.hold.is_some() {
+                    self.released_early();
+                }
+                if let Some(m) = self.menu.as_mut() {
+                    let last = m.items.len().saturating_sub(1) as i32;
+                    m.selected = (m.selected as i32 + d).clamp(0, last) as usize;
+                    m.reveal = true;
+                }
             }
+            Act::MenuPick => {
+                if let Some(i) = self.menu.as_ref().map(|m| m.selected) {
+                    self.menu_activate(i, key);
+                }
+            }
+            Act::MenuKey(c) => {
+                if let Some(i) = self.menu.as_ref().and_then(|m| m.items.iter().position(|i| i.key == Some(c))) {
+                    self.menu_activate(i, key);
+                }
+            }
+            Act::MenuStar => {
+                let star = self.menu.as_ref().and_then(|m| m.items.get(m.selected).and_then(|i| i.star.clone()).map(|s| (m.id.clone(), s)));
+                if let Some((id, (param, value, starred))) = star {
+                    self.send_quiet(Request::Star { id, param, value, starred: !starred });
+                    self.menu = None;
+                    self.toast(if starred { "Unstarred" } else { "Starred: it stays in the list" }, false);
+                }
+            }
+            Act::FocusFilter => self.focus_filter = true,
+            Act::FilterWith(c) => {
+                self.filter = c.to_string();
+                self.focus_filter = true;
+                self.filter_changed();
+            }
+            Act::FilterBack => {
+                if self.filter.is_empty() {
+                    self.leave_filter();
+                } else {
+                    self.filter.clear();
+                    self.filter_changed();
+                }
+            }
+            Act::FilterDown => {
+                self.leave_filter();
+                if self.page() == Page::Grid && self.selected_pos().is_none() {
+                    self.select(0);
+                }
+            }
+            Act::Back => self.back(),
+            Act::NextTab | Act::PrevTab => {
+                let kinds = self.tab_kinds();
+                let n = kinds.len().max(1);
+                let cur = kinds.iter().position(|k| *k == self.current_tab()).unwrap_or(0);
+                self.select_tab(if act == Act::PrevTab { (cur + n - 1) % n } else { (cur + 1) % n });
+            }
+            Act::Tab(i) => self.select_tab(i),
+            Act::Move(m) => {
+                if let Some(i) = grid::step(self.selected_pos(), self.order.len(), self.cols, m) {
+                    self.select(i);
+                }
+            }
+            // Nothing selected, nothing to run.
+            Act::RunSelected => {
+                if let Some(id) = self.selected.clone() {
+                    self.activate(&id, key);
+                }
+            }
+            Act::MenuSelected => {
+                if let Some(id) = self.selected.clone() {
+                    self.open_menu(&id);
+                }
+            }
+            Act::Hint(c) | Act::HintMenu(c) => {
+                let id = self.hints.iter().find(|(h, _)| *h == c).map(|(_, id)| id.clone());
+                match id {
+                    Some(id) if matches!(act, Act::HintMenu(_)) => self.open_menu(&id),
+                    Some(id) => self.activate(&id, key),
+                    None => {}
+                }
+            }
+            Act::ListMove(d) => match self.page() {
+                Page::Shelf => self.shelf_move(d as i64),
+                Page::History => self.hist.move_sel(d as i64),
+                Page::Inspection => {
+                    self.insp.cancel_hold();
+                    self.insp.move_sel(d as i64);
+                }
+                _ => {}
+            },
+            Act::Toggle => {
+                self.leave_filter();
+                match self.page() {
+                    Page::History => self.hist.toggle_selected(),
+                    Page::Inspection => self.insp.toggle(),
+                    _ => {}
+                }
+            }
+            Act::OpenRuns => {
+                if let Some(t) = self.hist.selected_task() {
+                    self.history_action(crate::hist::Action::OpenStrip(t));
+                }
+            }
+            Act::StepRun(d) => self.hist.step_run(d as i64),
+            Act::RunKey(c) => {
+                use crate::hist::Action;
+                if let Some(r) = self.hist.selected_run() {
+                    self.history_action(match c {
+                        'r' => Action::Replay(r),
+                        'l' => Action::OpenLog(r),
+                        _ => Action::CopyError(r),
+                    });
+                }
+            }
+            Act::ShelfRun | Act::ShelfMan => {
+                if let Some(i) = self.shelf_pos() {
+                    self.shelf_activate(i, act == Act::ShelfMan);
+                }
+            }
+            Act::InspectHold(c) => {
+                if let Some(code) = key {
+                    self.insp.key_down(code, c);
+                }
+            }
+            Act::InspectOpen(c) => {
+                use crate::insp::Action;
+                if let Some(dir) = self.insp.selected_dir() {
+                    self.insp_action(if c == 't' { Action::Terminal(dir) } else { Action::Editor(dir) });
+                }
+            }
+            Act::InspectRefresh => self.send(Request::InspectRefresh),
+            Act::LogScroll(p) => {
+                if let Some(l) = self.log.as_mut() {
+                    l.scroll_by += p as f32;
+                }
+            }
+            Act::LogKey(c) => self.log_key(c),
         }
+    }
+
+    /// Escape on the page: one step out.
+    fn back(&mut self) {
+        match self.page() {
+            Page::Log => self.log_key('\u{1b}'),
+            Page::Strip => self.set_mode(Mode::History),
+            _ if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.filter_changed();
+            }
+            Page::Inspection if self.insp.cancel_hold() || self.insp.clear_tag() => {}
+            _ => self.hide(),
+        }
+    }
+
+    fn filter_changed(&mut self) {
+        self.selected = None;
+        self.shelf_sel = None;
+        if self.mode != Mode::Shelf && self.mode != Mode::Inspection {
+            self.set_mode(Mode::Grid);
+        }
+    }
+
+    fn selected_pos(&self) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        self.order.iter().position(|o| o == id)
+    }
+
+    /// Selects a tile and scrolls it into view.
+    fn select(&mut self, i: usize) {
+        if let Some(id) = self.order.get(i) {
+            self.selected = Some(id.clone());
+            self.reveal = true;
+        }
+    }
+
+    fn shelf_pos(&self) -> Option<usize> {
+        self.shelf_sel.as_ref().and_then(|k| self.shelf_rows.iter().position(|r| r.key().as_ref() == Some(k)))
+    }
+
+    fn shelf_move(&mut self, d: i64) {
+        let real: Vec<String> = self.shelf_rows.iter().filter_map(ShelfRow::key).collect();
+        let cur = self.shelf_sel.as_ref().and_then(|k| real.iter().position(|r| r == k));
+        let at = cur.map(|c| c as i64 + d).unwrap_or(0).clamp(0, real.len().saturating_sub(1) as i64);
+        self.shelf_sel = real.get(at as usize).cloned();
+        self.reveal = true;
     }
 
     fn shelf_activate(&mut self, i: usize, man: bool) {
         match self.shelf_rows.get(i).cloned() {
-            Some(ShelfRow::Task(id, _, _)) if !man => self.activate(&id),
+            Some(ShelfRow::Task(id, _, _)) if !man => self.activate(&id, None),
             Some(ShelfRow::Tool(name, _)) => {
                 let what = if man { OpenWhat::Man } else { OpenWhat::Tool };
                 self.send(Request::Open { what, id: None, file: None, line: None, tool: Some(name), dir: None });
@@ -1152,10 +1265,7 @@ impl App {
                     self.focus_filter = false;
                 }
                 if r.changed() {
-                    self.selected = if self.filter.is_empty() { None } else { Some(0) };
-                    if self.mode != Mode::Shelf && self.mode != Mode::Inspection {
-                        self.mode = Mode::Grid;
-                    }
+                    self.filter_changed();
                 }
             });
         });
@@ -1176,9 +1286,12 @@ impl App {
     fn grid(&mut self, ui: &mut egui::Ui, max_h: f32) {
         let list = self.visible_tasks();
         let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
-        if ids != self.order {
-            self.order = ids;
+        // The selection follows its task. A filter always has one, so Enter
+        // runs what is outlined.
+        if self.selected.as_ref().is_none_or(|s| !ids.contains(s)) {
+            self.selected = if self.filter.is_empty() { None } else { ids.first().cloned() };
         }
+        self.order = ids;
         self.hints = list.iter().zip(grid::HINTS.chars()).map(|(t, c)| (c, t.id.clone())).collect();
         if list.is_empty() {
             let msg = if !self.filter.is_empty() {
@@ -1196,12 +1309,17 @@ impl App {
         let now = self.now();
         let pulse = ((now * std::f64::consts::TAU / 1.4).sin() as f32) * 0.5 + 0.5;
         let since_show = self.shown_at.elapsed().as_secs_f32() * 1000.0;
-        let pointer_down = ui.input(|i| i.pointer.primary_down());
-        let rows = list.len().div_ceil(4) as f32;
+        let (pressed, pointer_down, pointer) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos()));
+        let gap = 8.0;
+        let cols = (((ui.available_width() + gap) / (140.0 + gap)) as usize).clamp(2, 4);
+        self.cols = cols;
+        let rows = list.len().div_ceil(cols) as f32;
+        let reveal = std::mem::take(&mut self.reveal);
+        // Whether the pointer is still on the tile it pressed.
+        let mut on_tile = false;
         let want = (rows * (TILE_H + 8.0)).min(max_h);
         egui::ScrollArea::vertical().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
-            let gap = 8.0;
-            let cols = 4usize;
             let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
             for (row, chunk) in list.chunks(cols).enumerate() {
                 ui.horizontal(|ui| {
@@ -1216,12 +1334,12 @@ impl App {
                         let hold = self
                             .hold
                             .as_ref()
-                            .filter(|h| h.id == v.id)
-                            .map(|h| (h.started.elapsed().as_secs_f32() * 1000.0 / HOLD_MS).min(1.0))
+                            .filter(|h| h.id == v.id && h.row.is_none())
+                            .map(|h| h.progress(Instant::now()) as f32)
                             .unwrap_or(0.0);
                         let look = draw::TileLook {
                             hover: resp.hovered(),
-                            selected: self.selected == Some(i),
+                            selected: self.selected.as_ref() == Some(&v.id),
                             hint: self.hints.get(i).map(|h| h.0),
                             pulse,
                             hold,
@@ -1229,15 +1347,22 @@ impl App {
                             now,
                         };
                         draw::tile(ui.painter(), r, v, &look);
+                        if reveal && look.selected {
+                            resp.scroll_to_me(None);
+                        }
+                        let mine = self.press.as_ref().is_some_and(|p| p.id == v.id)
+                            || self.hold.as_ref().is_some_and(|h| h.id == v.id && h.key.is_none() && h.row.is_none());
+                        on_tile |= mine && pointer.is_some_and(|p| rect.contains(p));
                         if resp.secondary_clicked() {
                             self.open_menu(&v.id);
-                        } else if resp.is_pointer_button_down_on() && pointer_down && self.press.is_none() && self.hold.is_none() {
+                        } else if pressed && resp.is_pointer_button_down_on() {
+                            on_tile = true;
                             if self.menu.is_some() {
                                 self.menu = None;
-                            } else if v.confirm == Confirm::Hold && !matches!(v.phase, Phase::Failed | Phase::Seen) {
-                                self.start_hold(&v.id, None);
+                            } else if needs_hold(v) {
+                                self.start_hold(&v.id, RunArgs::default(), None, None);
                             } else {
-                                self.press = Some((v.id.clone(), Instant::now(), false));
+                                self.press = Some(Press::new(&v.id, Instant::now()));
                             }
                         }
                     }
@@ -1246,20 +1371,17 @@ impl App {
             }
         });
         // Releases and long presses are judged after layout, once per frame.
-        if !pointer_down {
-            if let Some(h) = self.hold.as_ref().filter(|h| h.key.is_none()) {
-                let id = h.id.clone();
-                self.cancel_hold(&id);
-            }
-            if let Some((id, _, consumed)) = self.press.take() {
-                if !consumed {
-                    self.activate(&id);
+        if self.hold.as_ref().is_some_and(|h| h.key.is_none() && h.row.is_none()) && !(pointer_down && on_tile) {
+            self.released_early();
+        }
+        if let Some(p) = self.press.as_mut() {
+            p.moved(on_tile);
+            if !pointer_down {
+                if let Some(id) = self.press.take().and_then(Press::release) {
+                    self.activate(&id, None);
                 }
-            }
-        } else if let Some((id, at, consumed)) = self.press.as_mut() {
-            if !*consumed && at.elapsed().as_millis() >= LONG_PRESS_MS {
-                *consumed = true;
-                let id = id.clone();
+            } else if p.long(Instant::now()) {
+                let id = p.id.clone();
                 self.open_menu(&id);
             }
         }
@@ -1282,9 +1404,13 @@ impl App {
         ui.add_space(4.0);
         let Some(l) = self.log.as_mut() else { return };
         let scroll_to = l.scroll_to.take();
+        let scroll_by = std::mem::take(&mut l.scroll_by);
         egui::Frame::new().fill(WELL).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             let want = (l.tail.lines().len() as f32 * 17.0 + 8.0).clamp(160.0, max_h - 70.0);
             egui::ScrollArea::both().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
+                if scroll_by != 0.0 {
+                    ui.scroll_with_delta(vec2(0.0, -scroll_by * want));
+                }
                 let block = l.tail.error_block().unwrap_or(0..0);
                 for (i, line) in l.tail.lines().iter().enumerate() {
                     let err = block.contains(&i);
@@ -1301,9 +1427,9 @@ impl App {
                     };
                     let text = egui::RichText::new(line).font(mono(11.5)).color(color);
                     let resp = if err {
-                        egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x2a, 0x2f)).show(ui, |ui| ui.label(text)).response
+                        egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x2a, 0x2f)).show(ui, |ui| ui.add(line_label(text))).response
                     } else {
-                        ui.label(text)
+                        ui.add(line_label(text))
                     };
                     if scroll_to == Some(i) {
                         resp.scroll_to_me(Some(if l.follow { egui::Align::BOTTOM } else { egui::Align::Center }));
@@ -1396,9 +1522,11 @@ impl App {
                 }
             }
         }
-        if matches!(rows.get(self.shelf_sel), Some(ShelfRow::Section(_)) | None) {
-            self.shelf_sel = rows.iter().position(|r| !matches!(r, ShelfRow::Section(_))).unwrap_or(0);
+        // The same row as before, else the first real one.
+        if self.shelf_sel.as_ref().is_none_or(|k| !rows.iter().any(|r| r.key().as_ref() == Some(k))) {
+            self.shelf_sel = rows.iter().find_map(ShelfRow::key);
         }
+        let reveal = std::mem::take(&mut self.reveal);
         let mut activate = None;
         let want = (rows.len() as f32 * 24.0 + 8.0).clamp(120.0, max_h);
         egui::ScrollArea::vertical().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
@@ -1410,7 +1538,11 @@ impl App {
                     }
                     ShelfRow::Task(_, name, desc) | ShelfRow::Tool(name, desc) | ShelfRow::Bind(name, desc) => {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-                        if i == self.shelf_sel || resp.hovered() {
+                        let selected = r.key() == self.shelf_sel;
+                        if selected && reveal {
+                            resp.scroll_to_me(None);
+                        }
+                        if selected || resp.hovered() {
                             ui.painter().rect_filled(rect, CornerRadius::same(6), TILE_HOVER);
                         }
                         let y = rect.center().y;
@@ -1436,7 +1568,7 @@ impl App {
         });
         self.shelf_rows = rows;
         if let Some(i) = activate {
-            self.shelf_sel = i;
+            self.shelf_sel = self.shelf_rows[i].key();
             self.shelf_activate(i, false);
         }
     }
@@ -1465,7 +1597,7 @@ impl App {
             }
         });
         if let Some(id) = run {
-            self.activate(&id);
+            self.activate(&id, None);
         }
     }
 
@@ -1479,28 +1611,25 @@ impl App {
                 return;
             }
         }
-        let text = if self.menu.is_some() {
-            "↵ choose   1-9 pick   s star   esc back".to_string()
-        } else {
-            match &self.mode {
-                Mode::Grid if self.line_visible() => "a-z run   ⇧ variants   / filter   ^l line view   tab next   esc close".into(),
-                Mode::Grid => "a-z run   ⇧ variants   / filter   tab next   esc close".into(),
-                Mode::Log(_) => {
-                    self.log.as_ref().map(|l| format!("{}   t tail in a terminal", l.tail.path().display())).unwrap_or_default()
-                }
-                Mode::Shelf => "↵ run   m man page   / filter   tab next   esc close".into(),
-                Mode::History => "↑↓ move   ↵ expand   o open runs   tab next   esc close".into(),
-                Mode::Strip(_) => "←→ runs   r replay   l log   y copy error   esc back".into(),
-                Mode::Inspection => "↑↓ move   ↵ open   w b hold to clear   t terminal   e editor   / filter   esc close".into(),
-            }
+        let text = match (&self.menu, &self.log, self.page()) {
+            (Some(m), ..) => keys::menu_footer(m.kind()),
+            (None, Some(l), Page::Log) => format!("{}   t tail in a terminal", l.tail.path().display()),
+            (None, _, page) => keys::footer(page, self.line_visible()).to_string(),
         };
         p.text(pos2(rect.left() + 4.0, rect.center().y + 2.0), Align2::LEFT_CENTER, text, mono(11.0), DIM);
     }
 
     fn menu_overlay(&mut self, ctx: &egui::Context, panel: Rect) {
+        let now = Instant::now();
+        let held = self.hold.as_ref().and_then(|h| h.row.map(|r| (r, h.progress(now) as f32, h.key.is_none())));
         let Some(m) = self.menu.as_mut() else { return };
         let mut activate = None;
-        let mut entry_done = false;
+        let mut hold = None;
+        let mut on_row = false;
+        let (pressed, pointer_down, pointer) =
+            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos()));
+        let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+        let reveal = std::mem::take(&mut m.reveal);
         egui::Area::new(Id::unique("menu")).order(egui::Order::Foreground).pivot(Align2::CENTER_CENTER).fixed_pos(panel.center()).show(
             ctx,
             |ui| {
@@ -1514,40 +1643,64 @@ impl App {
                         ui.set_width(360.0);
                         ui.label(egui::RichText::new(&m.title).font(mono(13.0)).color(FG).strong());
                         ui.add_space(4.0);
-                        for (i, it) in m.items.iter().enumerate() {
-                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                            if resp.hovered() {
-                                m.selected = i;
-                            }
-                            if i == m.selected {
-                                ui.painter().rect_filled(rect, CornerRadius::same(7), TILE_HOVER);
-                            }
-                            ui.painter().text(
-                                pos2(rect.left() + 8.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                &it.label,
-                                mono(12.5),
-                                it.color,
-                            );
-                            let mut x = rect.right() - 8.0;
-                            if let Some(k) = it.key {
-                                let s = if k == '\n' { "↵".to_string() } else { k.to_string() };
-                                let r = ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, s, mono(10.5), DIM);
-                                ui.painter().rect_stroke(
-                                    r.expand2(vec2(4.0, 1.0)),
-                                    CornerRadius::same(4),
-                                    Stroke::new(1.0, BORDER),
-                                    StrokeKind::Outside,
+                        // A long menu scrolls inside the panel.
+                        let room = (panel.height() - 70.0).max(60.0);
+                        egui::ScrollArea::vertical().id_salt("menu-rows").max_height(room).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (i, it) in m.items.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                                if resp.hovered() && moved && held.is_none() {
+                                    m.selected = i;
+                                }
+                                if i == m.selected {
+                                    ui.painter().rect_filled(rect, CornerRadius::same(7), TILE_HOVER);
+                                    if reveal {
+                                        resp.scroll_to_me(None);
+                                    }
+                                }
+                                ui.painter().text(
+                                    pos2(rect.left() + 8.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &it.label,
+                                    mono(12.5),
+                                    it.color,
                                 );
-                                x = r.left() - 12.0;
+                                let mut x = rect.right() - 8.0;
+                                if let Some(k) = it.key {
+                                    let s = if k == '\n' { "↵".to_string() } else { k.to_string() };
+                                    let r = ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, s, mono(10.5), DIM);
+                                    ui.painter().rect_stroke(
+                                        r.expand2(vec2(4.0, 1.0)),
+                                        CornerRadius::same(4),
+                                        Stroke::new(1.0, BORDER),
+                                        StrokeKind::Outside,
+                                    );
+                                    x = r.left() - 12.0;
+                                }
+                                if !it.detail.is_empty() {
+                                    ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, &it.detail, mono(11.5), DIM);
+                                }
+                                if !it.guarded() {
+                                    if resp.clicked() {
+                                        activate = Some(i);
+                                    }
+                                    continue;
+                                }
+                                // A guarded row runs after being held down.
+                                if let Some((_, p, _)) = held.filter(|(r, ..)| *r == i) {
+                                    let bar = Rect::from_min_size(
+                                        pos2(rect.left() + 8.0, rect.bottom() - 3.0),
+                                        vec2((rect.width() - 16.0) * p, 2.0),
+                                    );
+                                    ui.painter().rect_filled(bar, CornerRadius::same(1), CAUTION);
+                                    on_row = pointer.is_some_and(|p| rect.contains(p));
+                                }
+                                if pressed && resp.is_pointer_button_down_on() {
+                                    m.selected = i;
+                                    hold = Some(i);
+                                }
                             }
-                            if !it.detail.is_empty() {
-                                ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, &it.detail, mono(11.5), DIM);
-                            }
-                            if resp.clicked() {
-                                activate = Some(i);
-                            }
-                        }
+                        });
                         if let Some((text, param)) = m.entry.as_mut() {
                             let hint = match param {
                                 Some(p) => format!("a value for {p}"),
@@ -1555,19 +1708,32 @@ impl App {
                             };
                             let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).font(mono(12.5)).desired_width(f32::INFINITY));
                             r.request_focus();
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                entry_done = true;
-                            }
                         }
                     });
             },
         );
-        if entry_done {
-            self.menu_entry_done();
+        if let Some((_, _, true)) = held {
+            if !(pointer_down && on_row) {
+                self.released_early();
+            }
+        }
+        if let Some(i) = hold {
+            let run = self.menu.as_ref().and_then(|m| match m.items.get(i).map(|it| &it.action) {
+                Some(Action::Run { run, .. }) => Some((m.id.clone(), run.clone())),
+                _ => None,
+            });
+            if let Some((id, run)) = run {
+                self.start_hold(&id, run, None, Some(i));
+            }
         } else if let Some(i) = activate {
-            self.menu_activate(i);
+            self.menu_activate(i, None);
         }
     }
+}
+
+/// A log line, which the mouse can select text in.
+fn line_label(text: egui::RichText) -> egui::Label {
+    egui::Label::new(text).selectable(true)
 }
 
 impl eframe::App for App {
@@ -1624,6 +1790,10 @@ impl eframe::App for App {
         }
         if self.visible {
             let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+            if !focused {
+                // Without the keyboard a release is never heard of.
+                self.let_go();
+            }
             if focused {
                 self.was_focused = true;
             } else if self.was_focused && self.show_now_is_tray() {

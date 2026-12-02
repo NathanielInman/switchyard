@@ -18,11 +18,14 @@ pub enum Action {
 #[derive(Default)]
 pub struct HistState {
     pub data: Option<HistoryData>,
-    pub expanded: BTreeSet<usize>,
-    pub selected: usize,
+    /// Episodes by their key, since a new run shifts every place in the feed.
+    expanded: BTreeSet<String>,
+    selected: Option<String>,
+    /// Scroll the selected episode into view.
+    reveal: bool,
     pub strip_task: Option<String>,
-    pub strip_sel: Option<usize>,
-    pub rows: usize,
+    /// The selected run's number.
+    strip_sel: Option<u64>,
 }
 
 fn mark_color(m: &str) -> Color32 {
@@ -70,8 +73,8 @@ impl HistState {
         yard_core::history::set_local_offset(d.offset);
         self.data = Some(d);
         if self.strip_task.is_some() {
-            let n = self.strip_runs().len();
-            self.strip_sel = self.strip_sel.filter(|s| *s < n).or(n.checked_sub(1));
+            let runs = self.strip_runs();
+            self.strip_sel = self.strip_sel.filter(|s| runs.iter().any(|r| r.run == *s)).or(runs.last().map(|r| r.run));
         }
     }
 
@@ -79,21 +82,40 @@ impl HistState {
         self.data.as_ref().map(|d| d.days.iter().map(|day| (day.label.clone(), day.episodes.clone())).collect()).unwrap_or_default()
     }
 
+    fn list(&self) -> Vec<Episode> {
+        self.episodes().into_iter().flat_map(|(_, e)| e).collect()
+    }
+
+    /// The selected episode's place; the first when there is none.
+    fn pos(&self, list: &[Episode]) -> usize {
+        list.iter().position(|e| Some(e.key()) == self.selected).unwrap_or(0)
+    }
+
     pub fn selected_task(&self) -> Option<String> {
-        self.episodes().into_iter().flat_map(|(_, e)| e).nth(self.selected).map(|e| e.task)
+        let list = self.list();
+        list.get(self.pos(&list)).map(|e| e.task.clone())
     }
 
     pub fn move_sel(&mut self, d: i64) {
-        if self.rows == 0 {
-            return;
-        }
-        self.selected = (self.selected as i64 + d).clamp(0, self.rows as i64 - 1) as usize;
+        let list = self.list();
+        let i = (self.pos(&list) as i64 + d).clamp(0, list.len().saturating_sub(1) as i64) as usize;
+        self.selected = list.get(i).map(Episode::key);
+        self.reveal = true;
     }
 
-    pub fn toggle(&mut self, i: usize) {
-        if !self.expanded.remove(&i) {
-            self.expanded.insert(i);
+    pub fn toggle_selected(&mut self) {
+        let list = self.list();
+        if let Some(e) = list.get(self.pos(&list)) {
+            self.toggle(e.key());
         }
+    }
+
+    fn toggle(&mut self, key: String) {
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key.clone());
+        }
+        self.selected = Some(key);
+        self.reveal = true;
     }
 
     pub fn strip_runs(&self) -> Vec<RunRecord> {
@@ -105,21 +127,19 @@ impl HistState {
 
     pub fn open_strip(&mut self, task: &str) {
         self.strip_task = Some(task.to_string());
-        self.strip_sel = self.strip_runs().len().checked_sub(1);
+        self.strip_sel = self.strip_runs().last().map(|r| r.run);
     }
 
     pub fn step_run(&mut self, d: i64) {
-        let n = self.strip_runs().len() as i64;
-        if n == 0 {
-            return;
-        }
-        let cur = self.strip_sel.map(|s| s as i64).unwrap_or(n - 1);
-        self.strip_sel = Some((cur + d).clamp(0, n - 1) as usize);
+        let runs = self.strip_runs();
+        let cur = self.strip_sel.and_then(|s| runs.iter().position(|r| r.run == s)).unwrap_or(runs.len().saturating_sub(1));
+        let i = (cur as i64 + d).clamp(0, runs.len().saturating_sub(1) as i64);
+        self.strip_sel = runs.get(i as usize).map(|r| r.run);
     }
 
     pub fn selected_run(&self) -> Option<RunRecord> {
-        let runs = self.strip_runs();
-        self.strip_sel.and_then(|i| runs.get(i).cloned())
+        let run = self.strip_sel?;
+        self.strip_runs().into_iter().find(|r| r.run == run)
     }
 
     /// The feed: the week's numbers, then episodes by day.
@@ -164,20 +184,24 @@ impl HistState {
         let mut toggle = None;
         let eps = self.episodes();
         let rows: usize = eps.iter().map(|(_, e)| e.len()).sum();
-        self.rows = rows;
         let est: f32 = eps.len() as f32 * 26.0 + rows as f32 * 46.0 + self.expanded.len() as f32 * 60.0;
         let h = est.min(max_h - 60.0);
+        let pos = self.pos(&self.list());
+        let reveal = std::mem::take(&mut self.reveal);
         egui::ScrollArea::vertical().min_scrolled_height(h).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
             let mut idx = 0usize;
             for (day, list) in eps {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(day).font(mono(10.5)).color(DIM));
                 for e in list {
-                    let open = self.expanded.contains(&idx);
+                    let open = self.expanded.contains(&e.key());
                     let h = if open { 104.0 } else { 42.0 };
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                    if reveal && idx == pos {
+                        resp.scroll_to_me(None);
+                    }
                     let p = ui.painter();
-                    if resp.hovered() || idx == self.selected || open {
+                    if resp.hovered() || idx == pos || open {
                         p.rect_filled(r, CornerRadius::same(8), TILE);
                     }
                     let y = r.top() + 13.0;
@@ -223,18 +247,17 @@ impl HistState {
                         if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pt| br.contains(pt)) {
                             act = Some(Action::OpenStrip(e.task.clone()));
                         } else if resp.clicked() {
-                            toggle = Some(idx);
+                            toggle = Some(e.key());
                         }
                     } else if resp.clicked() {
-                        toggle = Some(idx);
+                        toggle = Some(e.key());
                     }
                     idx += 1;
                 }
             }
         });
-        if let Some(i) = toggle {
-            self.selected = i;
-            self.toggle(i);
+        if let Some(k) = toggle {
+            self.toggle(k);
         }
         act
     }
@@ -305,14 +328,14 @@ impl HistState {
             p.rect_filled(br, CornerRadius::same(2), mark_color(r.mark()));
         }
         p.line_segment([pos2(left, base), pos2(right, base)], Stroke::new(1.0, Color32::from_white_alpha(46)));
-        if let Some(i) = self.strip_sel {
+        if let Some(i) = self.strip_sel.and_then(|s| runs.iter().position(|r| r.run == s)) {
             let sr = Rect::from_min_size(pos2(left + i as f32 * step, top - 2.0), vec2(step, base - top + 4.0));
             p.rect_stroke(sr, CornerRadius::same(3), Stroke::new(1.5, FROST), StrokeKind::Outside);
         }
         if resp.clicked() {
             if let Some(pt) = resp.interact_pointer_pos() {
                 let i = (((pt.x - left) / step).floor() as i64).clamp(0, runs.len() as i64 - 1) as usize;
-                self.strip_sel = Some(i);
+                self.strip_sel = Some(runs[i].run);
             }
         }
         self.card(ui, &runs, now)

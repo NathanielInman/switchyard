@@ -33,7 +33,6 @@ pub struct InspState {
     /// The visible repos' dirs, in order, as last drawn.
     rows: Vec<String>,
     hold: Option<Hold>,
-    spent: Option<Key>,
     scroll_to_selected: bool,
     filter: String,
 }
@@ -104,7 +103,12 @@ fn chip(ui: &mut egui::Ui, text: &str, col: Color32) {
 
 impl InspState {
     pub fn set(&mut self, d: InspectionData) {
+        // The selection follows its repo, wherever the list puts it now.
+        let dir = self.selected_dir();
         self.data = Some(d);
+        if let Some(i) = self.visible().iter().position(|r| Some(&r.dir) == dir.as_ref()) {
+            self.selected = i;
+        }
     }
 
     fn visible(&self) -> Vec<Repo> {
@@ -146,34 +150,24 @@ impl InspState {
         self.hold.is_some()
     }
 
-    /// An action key went down on the open card. True when it started a hold.
-    pub fn key_down(&mut self, key: Key, c: char) -> bool {
-        if self.spent == Some(key) || self.hold.as_ref().is_some_and(|h| h.key == Some(key)) {
-            return true;
-        }
-        let Some(dir) = self.selected_dir().filter(|d| self.expanded.as_ref() == Some(d)) else { return false };
+    /// An action key went down: starts the hold for the open card's action.
+    pub fn key_down(&mut self, key: Key, c: char) {
+        let Some(dir) = self.selected_dir().filter(|d| self.expanded.as_ref() == Some(d)) else { return };
         let kind = self
             .data
             .as_ref()
             .and_then(|d| d.repos.iter().find(|r| r.dir == dir))
             .and_then(|r| r.actions.iter().find(|a| a.key == c))
             .map(|a| a.kind);
-        let Some(kind) = kind else { return false };
-        self.hold = Some(Hold { dir, kind, started: Instant::now(), key: Some(key) });
-        true
+        if let Some(kind) = kind {
+            self.hold = Some(Hold { dir, kind, started: Instant::now(), key: Some(key) });
+        }
     }
 
     /// A key came up. True when it ended a hold early.
     pub fn key_up(&mut self, key: Key) -> bool {
-        if self.spent == Some(key) {
-            self.spent = None;
-            return false;
-        }
-        if self.hold.as_ref().is_some_and(|h| h.key == Some(key)) {
-            self.hold = None;
-            return true;
-        }
-        false
+        let mine = self.hold.as_ref().is_some_and(|h| h.key == Some(key));
+        mine && self.cancel_hold()
     }
 
     pub fn cancel_hold(&mut self) -> bool {
@@ -187,7 +181,6 @@ impl InspState {
             return None;
         }
         let h = self.hold.take()?;
-        self.spent = h.key;
         Some(Action::Act(h.dir, h.kind))
     }
 
@@ -465,8 +458,9 @@ impl InspState {
                     }
                     // Mouse: press and hold on the button.
                     let mine = self.hold.as_ref().is_some_and(|h| h.dir == r.dir && h.kind == a.kind && h.key.is_none());
-                    if resp.is_pointer_button_down_on() {
-                        if !mine {
+                    let (pressed, down) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+                    if resp.is_pointer_button_down_on() && down && resp.contains_pointer() {
+                        if pressed {
                             self.hold = Some(Hold { dir: r.dir.clone(), kind: a.kind, started: Instant::now(), key: None });
                         }
                     } else if mine {
