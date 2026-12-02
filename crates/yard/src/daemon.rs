@@ -492,7 +492,13 @@ fn run_hook_command(h: &Hook) -> Option<String> {
     }
 }
 
-/// Where a watched timer's last run's journal is written.
+/// Memory that has to be available before a build may start beside others:
+/// what is always kept free, its own cap, and what the ones running (cap, use
+/// now) may still grow by.
+fn share_needs(min_free: u64, cap: u64, running: &[(u64, u64)]) -> u64 {
+    running.iter().fold(min_free.saturating_add(cap), |sum, (cap, used)| sum.saturating_add(cap.saturating_sub(*used)))
+}
+
 /// A finished run as the main line saw it: a task that launches something
 /// after its build gives the line back when the build ends.
 fn line_run(r: &RunRecord) -> LineRun {
@@ -760,6 +766,11 @@ impl Daemon {
 
     fn def(&self, id: &str) -> Option<&TaskDef> {
         self.tasks.iter().find(|t| t.id == id)
+    }
+
+    /// What a task's durations, CPU use and last result are kept under.
+    fn stats_of(&self, id: &str) -> String {
+        self.def(id).map(|d| d.stats_id()).unwrap_or(id).to_string()
     }
 
     fn rt(&mut self, id: &str) -> &mut TaskRt {
@@ -1278,8 +1289,8 @@ impl Daemon {
                 if !self.can_share(&head) {
                     break;
                 }
-                // Room for the newcomer to grow to its cap as well.
-                min_free += def.mem.unwrap_or(self.cfg.mainline.mem_bytes());
+                let running: Vec<(u64, u64)> = self.mainline.iter().map(|id| self.line_mem(id)).collect();
+                min_free = share_needs(min_free, def.mem.unwrap_or(self.cfg.mainline.mem_bytes()), &running);
             }
             let mem = sys::meminfo();
             if mem.available < min_free {
@@ -1333,7 +1344,14 @@ impl Daemon {
                 None => return false,
             }
         }
-        load + self.history.busiest(head).unwrap_or(0.0) <= cfg.share_cores
+        load + self.history.busiest(&self.stats_of(head)).unwrap_or(0.0) <= cfg.share_cores
+    }
+
+    /// A main line build's memory cap and what it uses of it now.
+    fn line_mem(&self, id: &str) -> (u64, u64) {
+        let r = self.rt.get(id);
+        let cap = r.and_then(|r| r.meta.as_ref()?.mem_cap).unwrap_or(self.cfg.mainline.mem_bytes());
+        (cap, r.and_then(|r| r.mem).unwrap_or(0))
     }
 
     /// Cores a build on the main line uses, as far as anyone can tell: the
@@ -1343,7 +1361,7 @@ impl Daemon {
         let r = self.rt.get(id)?;
         let m = r.meta.as_ref()?;
         let seen = m.busiest.unwrap_or(0.0);
-        match self.history.busiest(id) {
+        match self.history.busiest(&self.stats_of(id)) {
             Some(known) => Some(known.max(seen)),
             None if now() - m.started >= SETTLE_SECS => Some(seen),
             None => None,
@@ -1381,7 +1399,7 @@ impl Daemon {
         let steps: Vec<Step> = self.steps_for(def, &p).into_iter().map(|s| Step { cmd: substitute(&s.cmd, &params), ..s }).collect();
         let run_cmd = variant.as_ref().and_then(|v| v.run.clone()).or_else(|| def.run.clone()).map(|r| substitute(&r, &params));
 
-        self.history.record_start(&def.id, at);
+        self.history.record_start(def.stats_id(), at);
         for pd in &def.params {
             if let Some(v) = params.get(&pd.name) {
                 self.history.record_param(&def.id, &pd.name, v, at, pd.history);
@@ -1691,9 +1709,9 @@ impl Daemon {
             return;
         }
         if code == 0 {
-            self.history.record_duration(&def.id, secs);
+            self.history.record_duration(def.stats_id(), secs);
             if let Some(b) = self.rt(&def.id).meta.as_ref().and_then(|m| m.busiest) {
-                self.history.record_cpu(&def.id, b);
+                self.history.record_cpu(def.stats_id(), b);
             }
             if rec.run_cmd.is_some() {
                 if let Some(m) = self.rt(&def.id).meta.as_mut() {
@@ -1744,7 +1762,7 @@ impl Daemon {
             r.set(Phase::Idle);
             r.message = None;
         }
-        self.history.task(&def.id).last = Some(LastRun { outcome: Outcome::Stopped, at: now(), duration: 0.0, message: None });
+        self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Stopped, at: now(), duration: 0.0, message: None });
         self.history_dirty = true;
         self.write_record(&def.id, Outcome::Stopped, 0, None, None);
         if let Some(p) = restart {
@@ -1763,7 +1781,7 @@ impl Daemon {
             r.message = None;
             r.error = None;
         }
-        self.history.task(&def.id).last = Some(LastRun { outcome: Outcome::Ok, at: now(), duration: secs, message: None });
+        self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Ok, at: now(), duration: secs, message: None });
         self.history_dirty = true;
         self.write_record(&def.id, Outcome::Ok, 0, None, None);
         let notify = match def.notify {
@@ -1793,7 +1811,9 @@ impl Daemon {
             r.message = Some(message.clone());
             r.error = None;
         }
-        self.history.task(id).last = Some(LastRun { outcome: Outcome::Failed, at: now(), duration: 0.0, message: Some(message.clone()) });
+        let stats = self.stats_of(id);
+        self.history.task(&stats).last =
+            Some(LastRun { outcome: Outcome::Failed, at: now(), duration: 0.0, message: Some(message.clone()) });
         self.history_dirty = true;
         self.dirty = true;
         self.write_record(id, Outcome::Failed, -1, Some(message.clone()), None);
@@ -1853,7 +1873,7 @@ impl Daemon {
             r.error = hit;
         }
         self.write_record(&def.id, Outcome::Failed, code, Some(message.clone()), hit_for_record);
-        self.history.task(&def.id).last =
+        self.history.task(def.stats_id()).last =
             Some(LastRun { outcome: Outcome::Failed, at: now(), duration: secs, message: Some(message.clone()) });
         self.history_dirty = true;
         if def.notify != NotifyMode::Never {
@@ -2615,8 +2635,8 @@ impl Daemon {
             .map(|def| {
                 let empty = TaskRt::default();
                 let r = self.rt.get(&def.id).unwrap_or(&empty);
-                let hist = self.history.tasks.get(&def.id);
-                let last_used = self.history.last_used(&def.id);
+                let hist = self.history.tasks.get(def.stats_id());
+                let last_used = self.history.last_used(def.stats_id());
                 // The sooner of the schedule and a one-off run, and whether it is the one-off.
                 let once = self.history.later.get(&def.id).map(|l| (l.at, true));
                 let next = match (r.next_due.map(|n| (n, false)), once) {
@@ -2642,7 +2662,7 @@ impl Daemon {
                     cpu: r.cpu,
                     mem_history: r.mem_hist.iter().copied().collect(),
                     last: hist.and_then(|h| h.last.clone()),
-                    typical: self.history.typical(&def.id),
+                    typical: self.history.typical(def.stats_id()),
                     params: def
                         .params
                         .iter()
@@ -2664,7 +2684,7 @@ impl Daemon {
                     dir: def.dir.to_string_lossy().to_string(),
                     git: self.git.get(&def.dir).cloned(),
                     last_used,
-                    frecency: self.history.frecency(&def.id, t),
+                    frecency: self.history.frecency(def.stats_id(), t),
                     queue_pos: self.queue.iter().position(|q| *q == def.id),
                     command: def.command_preview(),
                     schedule: def.schedule.as_ref().map(|s| s.text().to_string()),
@@ -2718,12 +2738,7 @@ impl Daemon {
             cap: if self.mainline.is_empty() {
                 self.cfg.mainline.mem_bytes()
             } else {
-                self.mainline
-                    .iter()
-                    .map(|id| {
-                        self.rt.get(id).and_then(|r| r.meta.as_ref()).and_then(|m| m.mem_cap).unwrap_or(self.cfg.mainline.mem_bytes())
-                    })
-                    .sum()
+                self.mainline.iter().map(|id| self.line_mem(id).0).sum()
             },
             current_mem: (!self.mainline.is_empty())
                 .then(|| self.mainline.iter().filter_map(|id| self.rt.get(id).and_then(|r| r.mem)).sum()),
@@ -3280,6 +3295,17 @@ mod tests {
         });
         assert!(gone, "the hook's child outlived it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharing_leaves_room_for_what_runs_to_grow() {
+        const G: u64 = 1 << 30;
+        // 16G kept free, a 8G newcomer, beside one at 2G of 16G and one at its cap.
+        assert_eq!(share_needs(16 * G, 8 * G, &[(16 * G, 2 * G), (4 * G, 4 * G)]), 38 * G);
+        assert_eq!(share_needs(16 * G, 8 * G, &[]), 24 * G);
+        // Past its cap (a soft one, between two looks) counts as nothing left.
+        assert_eq!(share_needs(0, G, &[(G, 2 * G)]), G);
+        assert_eq!(share_needs(u64::MAX, G, &[(G, 0)]), u64::MAX);
     }
 
     #[test]

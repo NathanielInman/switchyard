@@ -96,10 +96,12 @@ steps = ["{s2}"]
 
 [task.light-a]
 heavy = true
+mem = "200M"
 steps = ["{s6}"]
 
 [task.light-b]
 heavy = true
+mem = "200M"
 steps = ["{s2}"]
 
 [task.server]

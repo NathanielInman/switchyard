@@ -201,7 +201,8 @@ running when all of these hold:
   the most this run has used, whichever is higher;
 - those loads, plus the most cores the head used on its recent good builds
   (none on record counts as nothing), come to at most `mainline.share_cores`;
-- `MemAvailable` covers `min_free` plus the head's memory cap.
+- `MemAvailable` covers `min_free`, plus the head's memory cap, plus what each
+  build on the line may still grow by (its cap less what it uses now).
 
 A newcomer is too new to judge, so jobs join one at a time. A single-threaded
 test suite no longer holds a four-second test and a release script behind
@@ -492,8 +493,9 @@ Each exec is a task of its own while it is queued or building: heavy, tagged
 `exec`, with the main line's memory cap or `--mem`, `notify = "never"`, and
 the id `exec.<repo>.<what>`, where `<repo>` is the git repository's folder
 (the directory's name outside one) and `<what>` the program and its first
-argument that isn't a flag ("make test", "cargo build"; a shell's `-c` script
-is named by its own first words). It shows on the board while it waits or
+argument that isn't a flag ("make test", "cargo build"), and the next one too
+when that first one only leads to it ("npm run lint"); a shell's `-c` script
+is named by its own first words. It shows on the board while it waits or
 runs, leaves when it ends, and its runs share one History strip, log copies
 included. Every `yard exec` gets a run of its own, with its own log, output
 and exit code: the same command asked for while one is still queued or

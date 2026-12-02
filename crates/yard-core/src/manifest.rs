@@ -156,9 +156,18 @@ pub struct TaskDef {
     pub target: Option<String>,
     pub source: PathBuf,
     pub origin: Origin,
+    /// What its durations and CPU use are kept under, when that is not its id:
+    /// see [`exec_stats`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<String>,
 }
 
 impl TaskDef {
+    /// The name its durations, CPU use and last result are kept under.
+    pub fn stats_id(&self) -> &str {
+        self.stats.as_deref().unwrap_or(&self.id)
+    }
+
     /// A task known only from a run it left going: what a restarted daemon
     /// makes of one whose definition is nowhere to be found.
     pub fn adopted(id: &str, label: &str, dir: &Path, log: PathBuf, heavy: bool) -> TaskDef {
@@ -194,6 +203,7 @@ impl TaskDef {
             target: None,
             source: dir.to_path_buf(),
             origin: Origin::Overlay,
+            stats: None,
         }
     }
 
@@ -248,6 +258,18 @@ pub fn exec_id(argv: &[String], repo: &str, copy: u32) -> String {
     }
 }
 
+/// What an exec's durations and CPU use are kept under: its repo and name, and
+/// a hash of every argument. Copies queued side by side share it, and two
+/// commands that merely read alike ("make test" with other flags) do not.
+pub fn exec_stats(argv: &[String], repo: &str) -> String {
+    // FNV-1a: the same on every machine and in every version.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in argv.iter().flat_map(|a| a.bytes().chain(std::iter::once(0))) {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{}~{h:016x}", exec_id(argv, repo, 1))
+}
+
 /// A command handed over with `yard exec`.
 #[derive(Debug, Clone)]
 pub struct Exec {
@@ -273,6 +295,7 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
     let Exec { dir, argv, repo, copy, run, mem, env } = x;
     let what = exec_name(&argv);
     let id = exec_id(&argv, &repo, copy);
+    let stats = Some(exec_stats(&argv, &repo));
     let label = if copy > 1 { format!("{repo} · {what} ({copy})") } else { format!("{repo} · {what}") };
     let log = exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(&id)));
     TaskDef {
@@ -284,13 +307,17 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
         // Whoever ran it is watching its output; a failing test run is not news.
         notify: NotifyMode::Never,
         origin: Origin::Exec,
+        stats,
         ..TaskDef::adopted(&id, &label, &dir, log, true)
     }
 }
 
+/// Arguments that only say "run the next one": the next one names the command.
+const RUN_WORDS: [&str; 7] = ["run", "run-script", "exec", "dlx", "x", "compose", "tool"];
+
 /// What a command runs, in two words: the program and its first argument
-/// that isn't a flag ("make test", "cargo build", "godot run_tests.gd"). A
-/// shell's script (`sh -c`, `cmd /C`) is named by its own first words.
+/// that isn't a flag ("make test", "cargo build", "godot run_tests.gd"), or
+/// three when the second only leads to it ("npm run lint"). A shell's script (`sh -c`, `cmd /C`) is named by its own first words.
 pub fn exec_name(argv: &[String]) -> String {
     let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).trim_end_matches([';', '&', '|']).to_string();
     let Some(prog) = argv.first() else { return "command".into() };
@@ -309,8 +336,12 @@ pub fn exec_name(argv: &[String]) -> String {
         }
     }
     let mut name = base(prog);
-    if let Some(arg) = argv[1..].iter().find(|a| !a.starts_with('-') && !a.contains('=')) {
+    let mut words = argv[1..].iter().filter(|a| !a.starts_with('-') && !a.contains('='));
+    if let Some(arg) = words.next() {
         name = format!("{name} {}", base(arg));
+        if let Some(next) = words.next().filter(|_| RUN_WORDS.contains(&arg.as_str())) {
+            name = format!("{name} {}", base(next));
+        }
     }
     name
 }
@@ -675,6 +706,7 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         target,
         source: ctx.source.to_path_buf(),
         origin: ctx.origin,
+        stats: None,
     })
 }
 
@@ -905,6 +937,10 @@ mod tests {
         assert_eq!(exec_name(&v(&["/scratch/godot/Godot_v4", "--headless", "--script", "tests/run_tests.gd"])), "Godot_v4 run_tests.gd");
         assert_eq!(exec_name(&v(&["bash", "-c", "make deploy; echo done"])), "make deploy");
         assert_eq!(exec_name(&v(&["sh", "-c", "echo hi"])), "echo hi");
+        assert_eq!(exec_name(&v(&["npm", "run", "lint"])), "npm run lint");
+        assert_eq!(exec_name(&v(&["npm", "run", "build", "--", "--x"])), "npm run build");
+        assert_eq!(exec_name(&v(&["cargo", "run", "--release"])), "cargo run");
+        assert_eq!(exec_name(&v(&["docker", "compose", "up"])), "docker compose up");
         assert_eq!(exec_name(&v(&["cmd", "/C", "echo hi& exit /b 3"])), "echo hi");
         assert_eq!(exec_name(&v(&["C:\\Windows\\System32\\cmd.exe", "/c", "npm test"])), "npm test");
         assert_eq!(exec_name(&v(&["pwsh", "-NoProfile", "-Command", "make deploy"])), "make deploy");
@@ -919,6 +955,15 @@ mod tests {
         assert!(d.heavy && d.origin == Origin::Exec);
         assert_eq!(d.steps[0].cmd, "make test");
         assert_eq!(d.steps[0].argv, Some(v(&["make", "test"])));
+        // What its stats are kept under: by the whole command, not the copy.
+        let stats = |argv: &[&str]| exec_stats(&v(argv), "Kepler452b");
+        assert_eq!(d.stats_id(), stats(&["make", "test"]));
+        assert!(d.stats_id().starts_with("exec.kepler452b.make-test~"));
+        assert_eq!(exec("/code/kepler-wt", 2, 8).stats_id(), d.stats_id());
+        assert_ne!(stats(&["make", "test", "-j1"]), stats(&["make", "test"]));
+        assert_ne!(stats(&["make", "ab", "c"]), stats(&["make", "a", "bc"]));
+        assert_ne!(exec_stats(&v(&["npm", "run", "lint"]), "r"), exec_stats(&v(&["npm", "run", "build"]), "r"));
+        assert_eq!(exec_stats(&v(&["make", "test"]), "r"), "exec.r.make-test~4b05be35306a0f67");
         // A second copy queued beside the first is a job of its own, with its own log.
         let d2 = exec("/code/kepler-wt", 2, 8);
         assert_eq!(d2.id, "exec.kepler452b.make-test-2");
