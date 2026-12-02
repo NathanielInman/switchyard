@@ -428,21 +428,35 @@ pub fn local_time(secs: f64) -> String {
     }
 }
 
-/// Runs one hook command with a minute to finish, appending its output to
-/// `hooks.log`. Returns why it failed, if it did.
-fn run_hook_command(shell: &[String], cmd: &str, env: &BTreeMap<String, String>, dir: &Path, head: &str) -> Option<String> {
-    let log_path = paths::state_dir().join("hooks.log");
-    let open = || std::fs::OpenOptions::new().create(true).append(true).open(&log_path);
+/// How a hook is run.
+struct Hook {
+    shell: Vec<String>,
+    cmd: String,
+    env: BTreeMap<String, String>,
+    dir: PathBuf,
+    /// Where its output is appended, under a `head` line.
+    log: PathBuf,
+    head: String,
+    /// How long it may take.
+    limit: Duration,
+}
+
+/// Runs a hook to its end. Returns why it failed, if it did.
+fn run_hook_command(h: &Hook) -> Option<String> {
+    let open = || std::fs::OpenOptions::new().create(true).append(true).open(&h.log);
     let mut log = open().ok()?;
-    let _ = log.write_all(head.as_bytes());
+    let _ = log.write_all(h.head.as_bytes());
     let (Ok(out), Ok(err)) = (open(), open()) else { return None };
-    let mut c = crate::spec::shell_command(shell, cmd);
-    c.envs(env).current_dir(dir).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+    let mut c = crate::spec::shell_command(&h.shell, &h.cmd);
+    c.envs(&h.env).current_dir(&h.dir).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    // A group of its own, so that what the shell started ends with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return Some(format!("hooks.on_finish could not start: {e}")),
@@ -451,15 +465,26 @@ fn run_hook_command(shell: &[String], cmd: &str, env: &BTreeMap<String, String>,
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if start.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) if start.elapsed() < h.limit => std::thread::sleep(Duration::from_millis(100)),
             _ => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                #[cfg(windows)]
+                {
+                    let mut k = Command::new("taskkill");
+                    k.args(["/T", "/F", "/PID", &child.id().to_string()]);
+                    k.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                    let _ = k.status();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
             }
         }
     };
-    let log = paths::tilde(&log_path);
+    let log = paths::tilde(&h.log);
     match status {
         Some(s) if s.success() => None,
         Some(s) => Some(format!("hooks.on_finish failed ({s}); see {log}")),
@@ -2043,12 +2068,18 @@ impl Daemon {
         ] {
             env.insert(k.to_string(), v);
         }
-        let shell = self.shell.clone();
-        let dir = if dir.is_dir() { dir.to_path_buf() } else { paths::home() };
-        let head = format!("===== {} · {} {} ({trigger}) =====\n", local_time(now()), rec.task, outcome);
+        let hook = Hook {
+            shell: self.shell.clone(),
+            cmd,
+            env,
+            dir: if dir.is_dir() { dir.to_path_buf() } else { paths::home() },
+            log: paths::state_dir().join("hooks.log"),
+            head: format!("===== {} · {} {} ({trigger}) =====\n", local_time(now()), rec.task, outcome),
+            limit: Duration::from_secs(60),
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let problem = run_hook_command(&shell, &cmd, &env, &dir, &head);
+            let problem = run_hook_command(&hook);
             let _ = tx.send(Msg::Hook(problem));
             let _ = tx.send(Msg::Wake);
         });
@@ -3226,6 +3257,30 @@ fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hook_past_its_time_ends_with_all_it_started() {
+        let dir = std::env::temp_dir().join(format!("yard-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = Hook {
+            shell: vec!["sh".into(), "-c".into()],
+            cmd: "sleep 60 & echo $! > pid; wait".into(),
+            env: BTreeMap::new(),
+            dir: dir.clone(),
+            log: dir.join("hooks.log"),
+            head: "head\n".into(),
+            limit: Duration::from_millis(700),
+        };
+        assert!(run_hook_command(&hook).unwrap().contains("was stopped"));
+        let pid: i32 = std::fs::read_to_string(dir.join("pid")).unwrap().trim().parse().unwrap();
+        let gone = (0..30).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            unsafe { libc::kill(pid, 0) != 0 }
+        });
+        assert!(gone, "the hook's child outlived it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn run_ids_grow_past_2027_and_past_the_old_ones() {

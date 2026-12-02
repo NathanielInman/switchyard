@@ -338,8 +338,9 @@ The command gets the daemon's environment plus:
 | `YARD_RUN`, `YARD_STARTED`, `YARD_ENDED` | the run id and its times in unix seconds |
 | `YARD_TAGS`, `YARD_DIR` | the task's tags (space-separated) and directory |
 
-It runs off the event loop with a minute to finish, in the task's directory,
-and its output goes to `~/.local/state/switchyard/hooks.log`. A hook that
+It runs off the event loop with a minute to finish (past it, the command and
+everything it started are killed), in the task's directory, and its output
+goes to `~/.local/state/switchyard/hooks.log`. A hook that
 exits non-zero or runs past the minute is a problem on the board until a
 later one passes, so a broken hook does not fail quietly.
 
