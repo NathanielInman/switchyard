@@ -47,8 +47,14 @@ pub fn daemon_alive() -> bool {
 }
 
 pub struct Listener {
+    /// Held for as long as this daemon lives; the OS drops it however the
+    /// daemon exits.
+    _lock: std::fs::File,
     #[cfg(unix)]
     inner: std::os::unix::net::UnixListener,
+    /// The socket file as bound, so cleanup never removes another's.
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
     #[cfg(windows)]
     inner: std::net::TcpListener,
     #[cfg(windows)]
@@ -60,6 +66,10 @@ impl Listener {
         let dir = crate::paths::runtime_dir();
         std::fs::create_dir_all(&dir)?;
         let path = endpoint();
+        // The lock makes "is one running, clear its leftovers, bind" one step:
+        // two daemons started at once cannot both get through. Asking the
+        // socket as well catches a daemon from before there was a lock.
+        let lock = lock(&dir)?;
         if daemon_alive() {
             return Err(anyhow!("a Switchyard daemon is already running ({})", path.display()));
         }
@@ -70,7 +80,8 @@ impl Listener {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             let inner = std::os::unix::net::UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            Ok(Listener { inner })
+            let id = file_id(&path);
+            Ok(Listener { _lock: lock, inner, id })
         }
         #[cfg(windows)]
         {
@@ -78,7 +89,7 @@ impl Listener {
             let port = inner.local_addr()?.port();
             let token = random_token();
             std::fs::write(&path, format!("{port} {token}\n"))?;
-            Ok(Listener { inner, token })
+            Ok(Listener { _lock: lock, inner, token })
         }
     }
 
@@ -105,9 +116,47 @@ impl Listener {
         }
     }
 
+    /// Removes the endpoint on the way out, when it is still this listener's.
     pub fn cleanup(&self) {
-        let _ = std::fs::remove_file(endpoint());
+        let path = endpoint();
+        #[cfg(unix)]
+        let ours = self.id.is_some() && file_id(&path) == self.id;
+        #[cfg(windows)]
+        let ours = std::fs::read_to_string(&path).is_ok_and(|t| t.split_whitespace().nth(1) == Some(self.token.as_str()));
+        if ours {
+            let _ = std::fs::remove_file(path);
+        }
     }
+}
+
+/// Takes the runtime directory's daemon lock. A daemon on its way out holds
+/// it a moment longer than its socket, so a restart waits a little for it.
+fn lock(dir: &std::path::Path) -> Result<std::fs::File> {
+    let path = dir.join("daemon.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+        }
+        if daemon_alive() || start.elapsed() > std::time::Duration::from_secs(5) {
+            return Err(anyhow!("a Switchyard daemon is already running ({} is locked)", path.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 #[cfg(windows)]

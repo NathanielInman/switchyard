@@ -658,6 +658,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish` printed, run by run. |
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
 | `$XDG_RUNTIME_DIR/switchyard/yard.sock` | Daemon socket (macOS: under `$TMPDIR`; Windows: `yard.port`, a localhost port and token). |
+| `$XDG_RUNTIME_DIR/switchyard/daemon.lock` | Held by the running daemon, so two started at once cannot both serve. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/` | Run specs, exit files, scratch directories. |
 | `$XDG_RUNTIME_DIR/switchyard/tray.lock` | Held by the running `yard-tray`, so a second launch opens its board instead. |
 

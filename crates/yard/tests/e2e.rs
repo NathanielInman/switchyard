@@ -709,3 +709,27 @@ fn a_light_build_shares_the_main_line() {
     sb.wait_for("light-b", &["ok", "idle"], 30);
     sb.wait_for("light-a", &["ok", "idle"], 30);
 }
+
+#[test]
+fn only_one_of_many_daemons_started_at_once_runs() {
+    let mut sb = Sandbox::new("twins");
+    for round in 0..3 {
+        sb.stop_daemon();
+        let mut all: Vec<Child> =
+            (0..8).map(|_| sb.cmd().arg("daemon").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()).collect();
+        // The losers give up by themselves; exactly one stays and answers.
+        let start = Instant::now();
+        loop {
+            all.retain_mut(|c| c.try_wait().ok().flatten().is_none());
+            if all.len() == 1 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "round {round}: {} daemons run at once", all.len());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        sb.daemon = all.pop();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(sb.daemon.as_mut().unwrap().try_wait().unwrap().is_none(), "round {round}: the last daemon left too");
+        assert!(sb.request(r#"{"cmd":"ping"}"#).is_some_and(|r| r.contains("switchyard")), "round {round}");
+    }
+}
