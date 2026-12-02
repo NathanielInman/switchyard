@@ -119,6 +119,30 @@ pub enum Lamp {
     Frost,
 }
 
+impl Lamp {
+    /// The state in a word, for whoever can't go by its color.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Lamp::Go => "ok",
+            Lamp::Stop => "failed",
+            Lamp::Fix => "failed, then fixed",
+            Lamp::Caution => "ok, but slower or retried",
+            Lamp::Frost => "stopped",
+        }
+    }
+}
+
+/// An episode's runs in words: "3 ok, 1 failed".
+pub fn marks_spoken(marks: &[String]) -> String {
+    let n = |m: &str| marks.iter().filter(|x| *x == m).count();
+    [(n("go"), "ok"), (n("retry"), "retried"), (n("stop"), "failed")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| format!("{n} {w}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// One line of the feed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Episode {
