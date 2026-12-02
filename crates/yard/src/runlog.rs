@@ -54,6 +54,13 @@ pub fn read(task: Option<&str>, limit: usize) -> Vec<RunRecord> {
     out
 }
 
+/// The record of one run, wherever it is in the file.
+pub fn find(run: u64) -> Option<RunRecord> {
+    let text = std::fs::read_to_string(file()).ok()?;
+    let key = format!("\"run\":{run},");
+    text.lines().rev().filter(|l| l.contains(&key)).find_map(|l| serde_json::from_str::<RunRecord>(l).ok().filter(|r| r.run == run))
+}
+
 /// Copies the end of a task's log next to the history and returns its path.
 /// Keeps the newest few per task.
 pub fn archive_log(log: &Path, task: &str, run: u64) -> Option<String> {

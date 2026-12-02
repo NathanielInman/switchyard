@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use yard_core::config::Config;
 use yard_core::model::{ago, clock, duration, Phase, Snapshot, TargetView, TaskView};
 use yard_core::paths;
-use yard_core::protocol::{request, AckPhase, BarLine, Reply, Request, SubKind};
+use yard_core::protocol::{request, AckPhase, BarLine, Reply, Request, RunEvent, RunView, SubKind};
 
 pub enum BoardCmd {
     Toggle,
@@ -222,10 +222,48 @@ fn interrupted() -> i32 {
     }
 }
 
+/// How long `yard exec` waits for a daemon that went away while it waited for
+/// its run. A restart takes a second or two; an upgrade a little more.
+const DAEMON_GONE: Duration = Duration::from_secs(600);
+
+/// What a connection that follows a run brings.
+enum Heard {
+    Reply(Box<Reply>),
+    Run(Box<RunView>),
+    /// The connection ended.
+    Closed,
+}
+
+/// Sends `req` and hands over everything that comes back, off-thread so an
+/// interrupt is noticed while the daemon is quiet.
+fn listen(req: &Request) -> Result<std::sync::mpsc::Receiver<Heard>> {
+    let mut s = yard_core::protocol::connect()?;
+    s.write_all((serde_json::to_string(req)? + "\n").as_bytes())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in yard_core::transport::lines(s) {
+            let Ok(line) = line else { break };
+            let heard = match serde_json::from_str::<RunEvent>(&line) {
+                Ok(RunEvent::Run(v)) => Heard::Run(v),
+                Err(_) => match serde_json::from_str::<Reply>(&line) {
+                    Ok(r) => Heard::Reply(Box::new(r)),
+                    Err(_) => continue,
+                },
+            };
+            if tx.send(heard).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Heard::Closed);
+    });
+    Ok(rx)
+}
+
 /// `yard exec [--mem 16G] -- <command>`: runs a command on the main line as a
 /// task of its own and behaves like running it here: its output on stdout as
 /// it comes, and its exit code. Queue and memory waits are said on stderr.
-/// An interrupt stops the run. Exits 125 when Switchyard could not run it.
+/// An interrupt stops the run. A daemon that restarts meanwhile is waited for.
+/// Exits 125 when Switchyard could not run it.
 pub fn exec(rest: &[String]) -> Result<i32> {
     let mut mem = None;
     let mut argv: Vec<String> = vec![];
@@ -254,97 +292,132 @@ pub fn exec(rest: &[String]) -> Result<i32> {
     }
     let dir = std::env::current_dir()?.to_string_lossy().to_string();
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let t0 = yard_core::model::now();
-    let reply = match send(Request::Exec { dir, argv, env, mem }) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("yard: {e:#}");
-            return Ok(125);
-        }
-    };
-    let Some(id) = reply.task.clone() else {
-        eprintln!("yard: the daemon named no task for this run");
+    let ask = Request::Exec { dir, argv, env, mem, follow: true };
+    if let Err(e) = ensure_daemon() {
+        eprintln!("yard: {e:#}");
         return Ok(125);
-    };
-    if let Some(m) = &reply.message {
-        if !m.starts_with("building") {
-            eprintln!("yard: {m}");
-        }
     }
+    Ok(exec_follow(&ask))
+}
+
+/// Hands the exec over and follows its run to the end. Everything goes by the
+/// run id the daemon answers with: task ids come free again when a run ends.
+fn exec_follow(ask: &Request) -> i32 {
+    let mut run: Option<u64> = None;
+    let mut heard: Option<std::sync::mpsc::Receiver<Heard>> = None;
+    let mut lost_at: Option<Instant> = None;
     let mut out = std::io::stdout();
     let mut log: Option<(PathBuf, u64)> = None;
-    let mut said_wait = String::new();
-    let mut missing = 0;
+    let mut said = String::new();
+    let mut say = |why: &str| {
+        if said != why {
+            eprintln!("yard: {why}");
+            said = why.to_string();
+        }
+    };
     loop {
         if interrupted() != 0 {
-            let _ = request(&Request::Stop { id: id.clone() });
-            eprintln!("yard: stopped {id}");
-            return Ok(128 + interrupted());
+            match run {
+                Some(run) => match stop_run(run) {
+                    true => eprintln!("yard: stopped run {run}"),
+                    false => eprintln!("yard: could not reach the daemon to stop run {run}"),
+                },
+                None => eprintln!("yard: stopped"),
+            }
+            return 128 + interrupted();
         }
-        let snap = snapshot()?;
-        let view = snap.tasks.iter().find(|t| t.id == id);
-        match view.map(|v| v.phase) {
-            Some(Phase::Queued) | Some(Phase::Waiting) => {
-                let v = view.unwrap();
-                let why = match (v.phase, &snap.mainline.current) {
-                    (Phase::Waiting, _) => v.message.clone().unwrap_or_else(|| "waiting for memory".into()),
-                    (_, Some(cur)) => format!("queued on the main line behind {cur}"),
-                    _ => "queued on the main line".into(),
-                };
-                if why != said_wait {
-                    eprintln!("yard: {why}");
-                    said_wait = why;
+        let Some(rx) = &heard else {
+            // Not sent yet, or the daemon went away. A request it did not
+            // answer was not taken: it answers each before the next.
+            let req = run.map(|run| Request::Follow { run });
+            match listen(req.as_ref().unwrap_or(ask)) {
+                Ok(rx) => heard = Some(rx),
+                Err(e) => {
+                    let since = *lost_at.get_or_insert_with(Instant::now);
+                    say("the daemon is gone; waiting for it to come back");
+                    if since.elapsed() > DAEMON_GONE {
+                        eprintln!("yard: {e:#}");
+                        return 125;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
                 }
             }
-            Some(_) if log.is_none() => {
-                log = view.map(|v| (PathBuf::from(&v.log), 0));
+            continue;
+        };
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Heard::Reply(r)) if !r.ok => {
+                eprintln!("yard: {}", r.error.unwrap_or_else(|| "request failed".into()));
+                return 125;
             }
-            _ => {}
+            Ok(Heard::Reply(r)) => {
+                lost_at = None;
+                let Some(id) = r.run else {
+                    // A daemon from before runs could be followed: what it
+                    // started cannot be told from another's, so undo it.
+                    if let Some(id) = r.task {
+                        let _ = request(&Request::Stop { id });
+                    }
+                    eprintln!("yard: the running daemon is older than this yard; restart it");
+                    return 125;
+                };
+                run = Some(id);
+            }
+            Ok(Heard::Run(v)) => {
+                lost_at = None;
+                if let Some(m) = v.message.as_deref().filter(|_| v.ended.is_none()) {
+                    say(m);
+                }
+                if matches!(v.phase, Phase::Building | Phase::Running) && log.is_none() {
+                    log = Some((PathBuf::from(&v.log), 0));
+                }
+                if let Some(end) = v.ended {
+                    // Over before it was seen running: the live log, or the copy History kept.
+                    let (path, pos) = log.take().unwrap_or_else(|| {
+                        let live = PathBuf::from(&v.log);
+                        (if live.exists() { live } else { PathBuf::from(end.log.clone().unwrap_or_default()) }, 0)
+                    });
+                    copy_new(&path, pos, &mut out, true);
+                    let _ = out.flush();
+                    return match end.outcome {
+                        yard_core::model::Outcome::Ok => 0,
+                        yard_core::model::Outcome::Stopped => {
+                            if let Some(m) = end.message {
+                                eprintln!("yard: {m}");
+                            }
+                            130
+                        }
+                        yard_core::model::Outcome::Failed if end.code > 0 => end.code,
+                        yard_core::model::Outcome::Failed => {
+                            eprintln!("yard: {}", end.message.unwrap_or_else(|| "could not run the command".into()));
+                            125
+                        }
+                    };
+                }
+            }
+            Ok(Heard::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                heard = None;
+                lost_at.get_or_insert_with(Instant::now);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if let Some((path, pos)) = log.as_mut() {
             *pos = copy_new(path, *pos, &mut out, false);
         }
-        if view.is_none_or(|v| !v.phase.active()) {
-            // Finished: its History record has the outcome and the code.
-            let h = send(Request::History { id: Some(id.clone()), limit: Some(20) })?;
-            let rec = h.history.and_then(|h| {
-                h.records.into_iter().filter(|r| r.task == id && r.ended >= t0 - 1.0).max_by(|a, b| a.ended.total_cmp(&b.ended))
-            });
-            if let Some(rec) = rec {
-                match log.as_mut() {
-                    Some((path, pos)) => {
-                        copy_new(path, *pos, &mut out, true);
-                    }
-                    // Over before it was seen running: print the copy History kept.
-                    None => {
-                        if let Some(l) = rec.log.as_deref().map(PathBuf::from).or_else(|| view.map(|v| PathBuf::from(&v.log))) {
-                            copy_new(&l, 0, &mut out, true);
-                        }
-                    }
-                }
-                let _ = out.flush();
-                return Ok(match rec.outcome {
-                    yard_core::model::Outcome::Ok => 0,
-                    yard_core::model::Outcome::Stopped => 130,
-                    yard_core::model::Outcome::Failed => {
-                        if let Some(m) = rec.message.as_deref().filter(|_| rec.code <= 0) {
-                            eprintln!("yard: {m}");
-                        }
-                        if rec.code > 0 {
-                            rec.code
-                        } else {
-                            125
-                        }
-                    }
-                });
-            }
-            missing += 1;
-            if missing > 40 {
-                eprintln!("yard: {id} left the board without a result (did the daemon restart?)");
-                return Ok(125);
-            }
+    }
+}
+
+/// Stops a run, with a little patience for a daemon that is restarting.
+fn stop_run(run: u64) -> bool {
+    let start = Instant::now();
+    loop {
+        if request(&Request::StopRun { run }).is_ok() {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if start.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

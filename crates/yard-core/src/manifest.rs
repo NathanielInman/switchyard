@@ -199,25 +199,36 @@ pub fn exec_id(argv: &[String], repo: &str, copy: u32) -> String {
     }
 }
 
-/// A one-off command run on the main line (`yard exec`), as a task of its
-/// own, with the id [`exec_id`] gives. `repo` names the repository (its
-/// folder's name when it isn't one).
-pub fn exec_def(
-    dir: &Path,
-    argv: &[String],
-    repo: &str,
-    copy: u32,
-    mem: Option<u64>,
-    env: BTreeMap<String, String>,
-    log_dir: &Path,
-) -> TaskDef {
-    let what = exec_name(argv);
-    let id = exec_id(argv, repo, copy);
+/// A command handed over with `yard exec`.
+#[derive(Debug, Clone)]
+pub struct Exec {
+    pub dir: PathBuf,
+    pub argv: Vec<String>,
+    /// The repository's name (its folder's when it isn't one).
+    pub repo: String,
+    pub copy: u32,
+    pub run: u64,
+    pub mem: Option<u64>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// Where exec runs keep their logs, one file per run.
+pub fn exec_log_dir(log_dir: &Path) -> PathBuf {
+    log_dir.join("exec")
+}
+
+/// A one-off command run on the main line, as a task of its own, with the id
+/// [`exec_id`] gives. Ids come free again when a run ends; the log is the
+/// run's alone, so a reader never meets another run's output in it.
+pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
+    let Exec { dir, argv, repo, copy, run, mem, env } = x;
+    let what = exec_name(&argv);
+    let id = exec_id(&argv, &repo, copy);
     TaskDef {
         id: id.clone(),
         label: if copy > 1 { format!("{repo} · {what} ({copy})") } else { format!("{repo} · {what}") },
         description: argv.join(" "),
-        dir: dir.to_path_buf(),
+        dir: dir.clone(),
         tags: vec!["exec".into()],
         pin: None,
         heavy: true,
@@ -226,7 +237,7 @@ pub fn exec_def(
         env,
         steps: vec![Step { name: what, cmd: argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ") }],
         run: None,
-        log: log_dir.join(format!("{}.log", unit_safe(&id))),
+        log: exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(&id))),
         clean: None,
         check: None,
         errors: vec![],
@@ -244,7 +255,7 @@ pub fn exec_def(
         schedule: None,
         catch_up: false,
         target: None,
-        source: dir.to_path_buf(),
+        source: dir,
         origin: Origin::Exec,
     }
 }
@@ -860,16 +871,26 @@ mod tests {
         assert_eq!(exec_name(&v(&["/scratch/godot/Godot_v4", "--headless", "--script", "tests/run_tests.gd"])), "Godot_v4 run_tests.gd");
         assert_eq!(exec_name(&v(&["bash", "-c", "make deploy; echo done"])), "make deploy");
         assert_eq!(exec_name(&v(&["sh", "-c", "echo hi"])), "echo hi");
-        let d = exec_def(Path::new("/code/kepler"), &v(&["make", "test"]), "Kepler452b", 1, None, BTreeMap::new(), Path::new("/logs"));
+        let exec = |dir: &str, copy: u32, run: u64| {
+            let x =
+                Exec { dir: dir.into(), argv: v(&["make", "test"]), repo: "Kepler452b".into(), copy, run, mem: None, env: BTreeMap::new() };
+            exec_def(x, Path::new("/logs"))
+        };
+        let d = exec("/code/kepler", 1, 7);
         assert_eq!(d.id, "exec.kepler452b.make-test");
         assert_eq!(d.label, "Kepler452b · make test");
         assert!(d.heavy && d.origin == Origin::Exec);
         assert_eq!(d.steps[0].cmd, "make test");
         // A second copy queued beside the first is a job of its own, with its own log.
-        let d2 = exec_def(Path::new("/code/kepler-wt"), &v(&["make", "test"]), "Kepler452b", 2, None, BTreeMap::new(), Path::new("/logs"));
+        let d2 = exec("/code/kepler-wt", 2, 8);
         assert_eq!(d2.id, "exec.kepler452b.make-test-2");
         assert_eq!(d2.label, "Kepler452b · make test (2)");
         assert_ne!(d.log, d2.log);
+        // The same id again later is another run, so another log.
+        let d3 = exec("/code/kepler", 1, 9);
+        assert_eq!(d.id, d3.id);
+        assert_ne!(d.log, d3.log);
+        assert_eq!(d3.log, Path::new("/logs/exec/exec_kepler452b_make-test.9.log"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The daemon socket: newline-delimited JSON.
 
-use crate::model::{Anchor, ShelfData, Snapshot};
+use crate::model::{Anchor, Outcome, Phase, ShelfData, Snapshot};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -67,6 +67,16 @@ pub enum Request {
     },
     Stop {
         id: String,
+    },
+    /// Stops one run, queued or going, whatever its task is called.
+    StopRun {
+        run: u64,
+    },
+    /// Follows one run: the connection stays open and carries a [`RunEvent`]
+    /// line now, one each time the run's state changes, and a last one when it
+    /// ended. A run that already ended is answered from the history.
+    Follow {
+        run: u64,
     },
     Ack {
         phase: AckPhase,
@@ -154,9 +164,11 @@ pub enum Request {
     },
     Shutdown,
     /// Runs a command on the main line as a task of its own (`yard exec`):
-    /// in `dir`, with `env`, capped at `mem` ("16G"). The reply's `task` names
-    /// it; a run of the same command in the same repo already queued or
-    /// building is followed instead of started again.
+    /// `argv` in `dir`, with `env` as it is, capped at `mem` ("16G"). Every
+    /// request is a run of its own, also when the same command is already
+    /// queued or building. The reply's `task` names the task and its `run` the
+    /// run. With `follow` the connection then goes on as if `follow` had been
+    /// asked for that run.
     Exec {
         dir: String,
         argv: Vec<String>,
@@ -164,6 +176,8 @@ pub enum Request {
         env: BTreeMap<String, String>,
         #[serde(default)]
         mem: Option<String>,
+        #[serde(default)]
+        follow: bool,
     },
     /// Records a run that happened outside Switchyard (`yard mark`): ok at
     /// `commit` (the repo's head when absent), or failed with `failed` as its
@@ -192,9 +206,12 @@ pub struct Reply {
     pub history: Option<Box<HistoryData>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspection: Option<Box<crate::inspect::InspectionData>>,
-    /// The task an `exec` started or joined.
+    /// The task an `exec` started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// The run an `exec` started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -236,6 +253,40 @@ pub enum Event {
     Hide,
     Toggle { anchor: Option<Anchor> },
     Bar(BarLine),
+}
+
+/// What a connection that follows a run carries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RunEvent {
+    Run(Box<RunView>),
+}
+
+/// One run as its follower sees it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunView {
+    pub run: u64,
+    pub task: String,
+    pub phase: Phase,
+    /// Why it waits, while it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The log it writes.
+    pub log: String,
+    /// How it ended, once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<RunEnd>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunEnd {
+    pub outcome: Outcome,
+    pub code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The copy History kept of its log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
 }
 
 pub use crate::transport::{connect, Stream};
@@ -291,6 +342,14 @@ mod tests {
         assert_eq!(s, r#"{"cmd":"ack","phase":"open","id":null}"#);
         let e = serde_json::to_string(&Event::Hide).unwrap();
         assert_eq!(e, r#"{"event":"hide"}"#);
+        // An older client's exec has no `follow`, and an older daemon's reply no `run`.
+        let x: Request = serde_json::from_str(r#"{"cmd":"exec","dir":"/","argv":["true"]}"#).unwrap();
+        assert!(matches!(x, Request::Exec { follow: false, .. }));
+        assert_eq!(serde_json::from_str::<Reply>(r#"{"ok":true,"task":"exec.a.b"}"#).unwrap().run, None);
+        let v = RunView { run: 7, task: "t".into(), phase: Phase::Queued, message: None, log: "/l".into(), ended: None };
+        let line = serde_json::to_string(&RunEvent::Run(Box::new(v.clone()))).unwrap();
+        assert_eq!(line, r#"{"event":"run","run":7,"task":"t","phase":"queued","log":"/l"}"#);
+        assert_eq!(serde_json::from_str::<RunEvent>(&line).unwrap(), RunEvent::Run(Box::new(v)));
         let b = Event::Bar(BarLine { text: "●".into(), class: "idle".into(), tooltip: "t".into(), alt: "idle".into() });
         let back: Event = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
         assert_eq!(back, b);

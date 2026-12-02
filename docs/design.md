@@ -402,7 +402,8 @@ its `trigger`: `manual`, `schedule`, `timer` or `mark`) and
 keeps a copy of the end of its log under `history/logs/<task>/<run>.log`, the
 20 written last per task. A run id is the milliseconds since 1970 its daemon
 started at, times a million, plus a counter, so ids grow across restarts; ids
-from before that scheme are smaller, and stay valid. The file is trimmed by half past 8 MB.
+from before that scheme are smaller, and stay valid. The file is trimmed by
+half past 8 MB.
 
 The daemon answers `{"cmd":"history"}` with the records, the episode feed and
 the week's numbers, computed in its local timezone:
@@ -435,7 +436,19 @@ its output (stdout and stderr, from the log) streams to stdout as it comes,
 and `yard exec` exits with the command's exit code. Waits for the main line
 or for memory are said on stderr. An interrupt (SIGINT, SIGTERM, SIGHUP:
 Ctrl-C, or a tool's timeout) stops the run and exits 128 plus the signal. It
-exits 125 when Switchyard could not run the command at all.
+exits 130 when the run was stopped from elsewhere (the board, `yard stop`),
+and 125 when Switchyard could not run the command at all.
+
+Task ids come free when a run ends and are taken again by the next one, so
+nothing about a caller goes by them. The reply to `exec` names the **run**,
+and the caller keeps that connection open to follow it: the daemon sends a
+line when the run's state changes and one with its outcome and exit code when
+it ended. Stopping and the look into History go by the run as well, and each
+run has a log file of its own, `logs/exec/<task>.<run>.log`. The connection
+is also how the daemon knows someone still wants the run: a queued one whose
+caller is gone (killed outright, say) does not start, and leaves the queue
+after ten seconds unless the caller is back. A run that already started goes
+on without its caller.
 
 Each exec is a task of its own while it is queued or building: heavy, tagged
 `exec`, with the main line's memory cap or `--mem`, `notify = "never"`, and
@@ -654,6 +667,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
 | `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices. |
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |
+| `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
 | `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish` printed, run by run. |
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
@@ -869,15 +883,17 @@ resolve against the task directory.
 ## Protocol
 
 The socket speaks newline-delimited JSON. Each request is one line and gets one
-reply line, except `subscribe`, which keeps the connection open and streams
-events.
+reply line, except `subscribe` and `follow`, which keep the connection open
+and stream events.
 
 ```json
 {"cmd":"run","id":"hollowdeep","params":{"seed":"7731904"},"variant":null}
 {"cmd":"run_at","id":"hollowdeep","at":1795500000,"params":{}}
 {"cmd":"stop","id":"undertow"}
+{"cmd":"stop_run","run":1796234567890123000}
+{"cmd":"follow","run":1796234567890123000}
 {"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
-{"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"16G"}
+{"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"16G","follow":true}
 {"cmd":"ack","phase":"open"}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
@@ -887,6 +903,18 @@ Events on a subscription are `{"event":"snapshot",...}` (full state),
 `{"event":"show","anchor":...}`, `{"event":"hide"}` and
 `{"event":"toggle","anchor":...}`. The bar subscription receives only
 `{"event":"bar",...}` lines, already in waybar's JSON format.
+
+`exec` answers with the `task` and the `run` it started; every request is a
+run of its own. `follow`, and `exec` with `"follow":true` after its reply,
+keep the connection open and stream that one run:
+
+```json
+{"event":"run","run":1796234567890123000,"task":"exec.kepler.make-test","phase":"queued","message":"queued on the main line behind lanternfall","log":"..."}
+{"event":"run","run":1796234567890123000,"task":"exec.kepler.make-test","phase":"idle","log":"...","ended":{"outcome":"failed","code":2,"message":"exit 2 in step 1 of 1","log":"..."}}
+```
+
+A run that has already ended is answered from the history; one nobody knows
+is an error reply.
 
 With `[inspection]` configured:
 

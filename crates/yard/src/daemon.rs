@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use yard_core::config::{Config, TimerConfig};
@@ -39,6 +39,13 @@ const CPU_WINDOW: usize = 20;
 /// single-threaded start.
 const SETTLE_SECS: f64 = 120.0;
 
+/// How long a queued exec waits for its caller to come back (it reconnects
+/// when the daemon restarts) before it is dropped.
+const CALLER_GRACE: Duration = Duration::from_secs(10);
+/// Ended runs kept in memory for their followers; older ones are read from
+/// the history.
+const KEEP_ENDED: usize = 200;
+
 const INSPECTION_OFF: &str = "Inspection is off. Add an [inspection] table with roots to config.toml.";
 
 #[cfg(unix)]
@@ -50,7 +57,13 @@ enum Msg {
     Client {
         req: Request,
         stream: Stream,
+        /// Which connection asked, numbered as they come.
+        conn: u64,
+        /// The repository an `exec` came from, worked out off the event loop.
+        repo: Option<String>,
     },
+    /// A connection that followed a run closed.
+    Closed(u64),
     Tick,
     Git(Vec<(PathBuf, Option<GitInfo>)>),
     /// Targets: commits each task's delivered one is behind its repo's head,
@@ -77,6 +90,14 @@ struct Sub {
     last: Option<String>,
 }
 
+/// A connection that follows one run.
+struct Follower {
+    conn: u64,
+    run: u64,
+    stream: Stream,
+    last: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum RunPhase {
@@ -91,6 +112,10 @@ struct Pending {
     clean: bool,
     /// Started by the task's schedule rather than by hand.
     scheduled: bool,
+    /// The run id an exec was given when it was asked for.
+    run: Option<u64>,
+    /// Its caller follows it: without one it has no reason to start.
+    followed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +228,11 @@ pub struct Daemon {
     history: History,
     history_dirty: bool,
     subs: Vec<Sub>,
+    followers: Vec<Follower>,
+    /// Queued execs whose caller is gone, and since when.
+    lost: HashMap<u64, Instant>,
+    /// Runs that ended lately, newest last.
+    ended: VecDeque<RunView>,
     board_visible: bool,
     pending_board: Option<(Event, Instant)>,
     board_spawned: Option<Instant>,
@@ -296,6 +326,9 @@ pub fn run() -> Result<()> {
 }
 
 fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
+    static CONNS: AtomicU64 = AtomicU64::new(1);
+    let conn = CONNS.fetch_add(1, Ordering::Relaxed);
+    let mut follows = false;
     let Ok(read_half) = stream.try_clone() else { return };
     let mut reader = BufReader::new(read_half);
     if !listener.authorize(&mut reader) {
@@ -309,8 +342,14 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
         match serde_json::from_str::<Request>(&line) {
             Ok(req) => {
                 let sub = matches!(req, Request::Subscribe { .. });
+                follows |= matches!(req, Request::Follow { .. } | Request::Exec { follow: true, .. });
+                // Asks git, so not on the event loop.
+                let repo = match &req {
+                    Request::Exec { dir, .. } => Some(sys::repo_name(Path::new(dir))),
+                    _ => None,
+                };
                 let Ok(s) = stream.try_clone() else { break };
-                if tx.send(Msg::Client { req, stream: s }).is_err() {
+                if tx.send(Msg::Client { req, stream: s, conn, repo }).is_err() {
                     break;
                 }
                 if sub {
@@ -323,6 +362,9 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
                 let _ = writeln!(s, "{}", serde_json::to_string(&r).unwrap_or_default());
             }
         }
+    }
+    if follows {
+        let _ = tx.send(Msg::Closed(conn));
     }
 }
 
@@ -454,6 +496,9 @@ impl Daemon {
             history: History::load(),
             history_dirty: false,
             subs: vec![],
+            followers: vec![],
+            lost: HashMap::new(),
+            ended: VecDeque::new(),
             board_visible: false,
             pending_board: None,
             board_spawned: None,
@@ -486,7 +531,8 @@ impl Daemon {
                 Err(_) => break,
             };
             match msg {
-                Msg::Client { req, stream } => self.handle(req, stream),
+                Msg::Client { req, stream, conn, repo } => self.handle(req, stream, conn, repo),
+                Msg::Closed(conn) => self.unfollow(conn),
                 Msg::Tick => self.tick(),
                 Msg::Git(r) => {
                     self.git_busy = false;
@@ -649,7 +695,7 @@ impl Daemon {
 
     // ----------------------------------------------------------- requests
 
-    fn handle(&mut self, req: Request, mut stream: Stream) {
+    fn handle(&mut self, req: Request, mut stream: Stream, conn: u64, repo: Option<String>) {
         let reply = match req {
             Request::Ping => Reply::msg(format!("switchyard {}", env!("CARGO_PKG_VERSION"))),
             Request::Snapshot => Reply { ok: true, snapshot: Some(Box::new(self.snapshot())), ..Default::default() },
@@ -657,9 +703,17 @@ impl Daemon {
                 self.subscribe(kind, stream);
                 return;
             }
-            Request::Run { id, params, variant, clean } => self.request_run(&id, Pending { params, variant, clean, scheduled: false }),
+            Request::Run { id, params, variant, clean } => self.request_run(&id, Pending { params, variant, clean, ..Default::default() }),
             Request::RunAt { id, at, params, variant, clean } => self.run_at(&id, Later { at, params, variant, clean }),
             Request::Stop { id } => self.stop(&id),
+            Request::StopRun { run } => match self.task_of(run) {
+                Some(id) => self.stop(&id),
+                None => Reply::msg(format!("run {run} is not going")),
+            },
+            Request::Follow { run } => {
+                self.follow(run, stream, conn);
+                return;
+            }
             Request::Ack { phase, id } => self.ack(phase, id.as_deref()),
             Request::Toggle { anchor } => self.board_event(Event::Toggle { anchor }),
             Request::Show { anchor } => self.board_event(Event::Show { anchor }),
@@ -768,7 +822,15 @@ impl Daemon {
                 Reply::ok()
             }
             Request::Mark { id, commit, failed } => self.mark(&id, commit, failed),
-            Request::Exec { dir, argv, env, mem } => self.exec(dir, argv, env, mem),
+            Request::Exec { dir, argv, env, mem, follow } => {
+                let r = self.exec(dir, argv, env, mem, repo.unwrap_or_default(), follow);
+                if let (true, Some(run)) = (follow && r.ok, r.run) {
+                    write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+                    self.follow(run, stream, conn);
+                    return;
+                }
+                r
+            }
             Request::Shutdown => {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 Reply::msg("shutting down")
@@ -776,6 +838,142 @@ impl Daemon {
         };
         let line = serde_json::to_string(&reply).unwrap_or_default();
         write_line(&mut stream, &line);
+    }
+
+    // ----------------------------------------------------------- following
+
+    /// The task a queued or running run belongs to.
+    fn task_of(&self, run: u64) -> Option<String> {
+        self.rt
+            .iter()
+            .find(|(_, r)| r.phase.active() && (r.run == Some(run) || r.pending.as_ref().is_some_and(|p| p.run == Some(run))))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// A run as its follower sees it: live, or just ended.
+    fn live_view(&self, run: u64) -> Option<RunView> {
+        if let Some(v) = self.ended.iter().rev().find(|v| v.run == run) {
+            return Some(v.clone());
+        }
+        let id = self.task_of(run)?;
+        let r = self.rt.get(&id)?;
+        let message = match r.phase {
+            Phase::Queued => Some(match self.mainline.first() {
+                Some(cur) => format!("queued on the main line behind {cur}"),
+                None => "queued on the main line".into(),
+            }),
+            Phase::Waiting => r.message.clone(),
+            _ => None,
+        };
+        let log = self.def(&id).map(|d| d.log.to_string_lossy().to_string()).unwrap_or_default();
+        Some(RunView { run, task: id, phase: r.phase, message, log, ended: None })
+    }
+
+    /// A run, also one that ended long ago.
+    fn run_view(&self, run: u64) -> Option<RunView> {
+        if let Some(v) = self.live_view(run) {
+            return Some(v);
+        }
+        let rec = crate::runlog::find(run)?;
+        Some(RunView {
+            run,
+            task: rec.task,
+            phase: Phase::Idle,
+            message: None,
+            log: rec.log.clone().unwrap_or_default(),
+            ended: Some(RunEnd { outcome: rec.outcome, code: rec.code, message: rec.message, log: rec.log }),
+        })
+    }
+
+    fn follow(&mut self, run: u64, mut stream: Stream, conn: u64) {
+        let Some(view) = self.run_view(run) else {
+            let r = Reply::err(format!("no run {run}"));
+            write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+            return;
+        };
+        let over = view.ended.is_some();
+        let last = serde_json::to_string(&RunEvent::Run(Box::new(view))).unwrap_or_default();
+        if write_line(&mut stream, &last) && !over {
+            self.lost.remove(&run);
+            self.followers.push(Follower { conn, run, stream, last });
+        }
+    }
+
+    /// A follower's connection closed. A run that still waits for the line
+    /// gets a moment for its caller to come back.
+    fn unfollow(&mut self, conn: u64) {
+        let gone: Vec<u64> = self.followers.iter().filter(|f| f.conn == conn).map(|f| f.run).collect();
+        self.followers.retain(|f| f.conn != conn);
+        for run in gone {
+            self.lost_caller(run);
+        }
+    }
+
+    fn lost_caller(&mut self, run: u64) {
+        let queued = self.rt.values().any(|r| r.pending.as_ref().is_some_and(|p| p.run == Some(run) && p.followed));
+        if queued && !self.followers.iter().any(|f| f.run == run) {
+            self.lost.entry(run).or_insert_with(Instant::now);
+        }
+    }
+
+    /// Drops queued execs whose caller has been gone too long.
+    fn drop_orphans(&mut self) {
+        let due: Vec<u64> = self.lost.iter().filter(|(_, at)| at.elapsed() >= CALLER_GRACE).map(|(r, _)| *r).collect();
+        for run in due {
+            self.lost.remove(&run);
+            let Some(id) = self.task_of(run) else { continue };
+            if matches!(self.rt(&id).phase, Phase::Queued | Phase::Waiting) {
+                eprintln!("switchyard: {id}: dropped from the queue, its caller is gone");
+                let _ = self.stop(&id);
+            }
+        }
+    }
+
+    /// Tells each follower what changed about its run.
+    fn tell_followers(&mut self) {
+        if self.followers.is_empty() {
+            return;
+        }
+        let mut dead = vec![];
+        let mut followers = std::mem::take(&mut self.followers);
+        followers.retain_mut(|f| {
+            // A run that left without an end (its task is gone) is over too.
+            let view = self.live_view(f.run).unwrap_or_else(|| RunView {
+                run: f.run,
+                task: String::new(),
+                phase: Phase::Idle,
+                message: None,
+                log: String::new(),
+                ended: Some(RunEnd { outcome: Outcome::Failed, code: -1, message: Some("the run is gone".into()), log: None }),
+            });
+            let over = view.ended.is_some();
+            let line = serde_json::to_string(&RunEvent::Run(Box::new(view))).unwrap_or_default();
+            if line == f.last {
+                return true;
+            }
+            let ok = write_line(&mut f.stream, &line);
+            f.last = line;
+            if !ok {
+                // Not just dropped: the connection's reader holds it open, and
+                // a caller that was only slow should notice and come back.
+                let _ = f.stream.shutdown(std::net::Shutdown::Both);
+                dead.push(f.run);
+            }
+            ok && !over
+        });
+        self.followers = followers;
+        for run in dead {
+            self.lost_caller(run);
+        }
+    }
+
+    /// A run is over: remember how, for whoever follows it.
+    fn end_run(&mut self, run: u64, task: &str, log: String, end: RunEnd) {
+        self.lost.remove(&run);
+        self.ended.push_back(RunView { run, task: task.to_string(), phase: Phase::Idle, message: None, log, ended: Some(end) });
+        while self.ended.len() > KEEP_ENDED {
+            self.ended.pop_front();
+        }
     }
 
     fn subscribe(&mut self, kind: SubKind, stream: Stream) {
@@ -995,6 +1193,10 @@ impl Daemon {
                 self.queue.pop_front();
                 continue;
             };
+            // Its caller is gone; it comes back or the run is dropped shortly.
+            if self.rt.get(&head).and_then(|r| r.pending.as_ref()?.run).is_some_and(|run| self.lost.contains_key(&run)) {
+                break;
+            }
             let mut min_free = self.cfg.mainline.min_free_bytes();
             if !self.mainline.is_empty() {
                 if !self.can_share(&head) {
@@ -1071,6 +1273,12 @@ impl Daemon {
         }
     }
 
+    fn take_run_id(&mut self) -> u64 {
+        let run = self.next_run;
+        self.next_run += 1;
+        run
+    }
+
     /// Starts a task's build phase (or its run phase when it has no steps).
     fn start(&mut self, def: &TaskDef, p: Pending) {
         let at = now();
@@ -1112,8 +1320,7 @@ impl Daemon {
         if def.log.exists() {
             let _ = std::fs::rename(&def.log, def.log.with_extension("log.1"));
         }
-        let run = self.next_run;
-        self.next_run += 1;
+        let run = p.run.unwrap_or_else(|| self.take_run_id());
         {
             let mut header = format!("===== switchyard · {} · {} =====\n", def.label, local_time(at));
             if let Some(v) = &variant {
@@ -1141,12 +1348,6 @@ impl Daemon {
             scratch: scratch.clone(),
             shell: self.shell.clone(),
         };
-        let _ = std::fs::create_dir_all(paths::runs_dir());
-        if let Err(e) = std::fs::write(spec_file(run), serde_json::to_string(&spec).unwrap_or_default()) {
-            self.release_mainline(&def.id);
-            self.fail_now(&def.id, format!("could not write the run spec: {e}"));
-            return;
-        }
         let heavy = def.heavy && !steps.is_empty();
         let rec = RunRec {
             id: run,
@@ -1186,6 +1387,12 @@ impl Daemon {
                 scheduled: p.scheduled,
                 ..Default::default()
             });
+        }
+        let _ = std::fs::create_dir_all(paths::runs_dir());
+        if let Err(e) = std::fs::write(spec_file(run), serde_json::to_string(&spec).unwrap_or_default()) {
+            self.release_mainline(&def.id);
+            self.fail_now(&def.id, format!("could not write the run spec: {e}"));
+            return;
         }
         self.launch_unit(def, rec);
     }
@@ -1274,8 +1481,15 @@ impl Daemon {
                 self.queue.retain(|q| q != id);
                 let r = self.rt(id);
                 r.set(Phase::Idle);
-                r.pending = None;
+                let run = r.pending.take().and_then(|p| p.run);
                 r.message = None;
+                // The next run was asked for when it is asked for.
+                r.requested = None;
+                if let Some(run) = run {
+                    let end = RunEnd { outcome: Outcome::Stopped, code: 0, message: Some("removed from the queue".into()), log: None };
+                    self.end_run(run, id, String::new(), end);
+                }
+                self.drop_exec(id);
                 self.dirty = true;
                 self.schedule();
                 Reply::msg(format!("{label} removed from the queue"))
@@ -1315,11 +1529,20 @@ impl Daemon {
         let done = self.def(id).is_some_and(|d| d.origin == manifest::Origin::Exec) && !self.rt.get(id).is_some_and(|r| r.phase.active());
         if done {
             self.tasks.retain(|t| t.id != id);
+            self.rt.remove(id);
         }
     }
 
     /// `yard exec`: `argv` as a heavy task of its own on the main line.
-    fn exec(&mut self, dir: String, argv: Vec<String>, env: BTreeMap<String, String>, mem: Option<String>) -> Reply {
+    fn exec(
+        &mut self,
+        dir: String,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        mem: Option<String>,
+        repo: String,
+        followed: bool,
+    ) -> Reply {
         if argv.is_empty() {
             return Reply::err("nothing to run");
         }
@@ -1338,17 +1561,17 @@ impl Daemon {
         // even when the same command is already queued from another worktree,
         // folder or session: that one's output is not this caller's. A copy
         // takes the first number free, so History keeps one strip per copy.
-        let repo = sys::repo_name(&dir);
         let taken = |id: &str| self.tasks.iter().any(|t| t.id == id) || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&argv, &repo, *n))).unwrap_or(1);
-        let def = manifest::exec_def(&dir, &argv, &repo, copy, mem, env, &self.cfg.log_dir());
+        let run = self.take_run_id();
+        let def = manifest::exec_def(manifest::Exec { dir, argv, repo, copy, run, mem, env }, &self.cfg.log_dir());
         let id = def.id.clone();
         self.tasks.push(def);
-        self.rt.entry(id.clone()).or_insert_with(|| TaskRt { since: now(), ..Default::default() });
-        let r = self.request_run(&id, Pending::default());
+        self.rt.insert(id.clone(), TaskRt { since: now(), ..Default::default() });
+        let r = self.request_run(&id, Pending { run: Some(run), followed, ..Default::default() });
         // A start that failed at once (no such directory, no unit) leaves nothing running.
         self.drop_exec(&id);
-        Reply { task: Some(id), ..r }
+        Reply { task: Some(id), run: Some(run), ..r }
     }
 
     fn cleanup_run(&self, run: u64) {
@@ -1646,6 +1869,8 @@ impl Daemon {
         }
         crate::runlog::append(&rec);
         self.run_hook(&rec, &def.tags, &def.dir);
+        let end = RunEnd { outcome, code, message: rec.message, log: rec.log };
+        self.end_run(rec.run, id, def.log.to_string_lossy().to_string(), end);
         self.history_rev += 1;
         self.dirty = true;
         if def.target.is_some() {
@@ -1672,8 +1897,7 @@ impl Daemon {
         }
         let t = now();
         let outcome = if failed.is_some() { Outcome::Failed } else { Outcome::Ok };
-        let run = self.next_run;
-        self.next_run += 1;
+        let run = self.take_run_id();
         let rec = RunRecord {
             run,
             task: def.id.clone(),
@@ -1804,6 +2028,7 @@ impl Daemon {
         if !self.watch.is_empty() && !self.timers_busy && self.timers_at.is_none_or(|a| a.elapsed() >= every) {
             self.refresh_timers();
         }
+        self.drop_orphans();
         if !self.queue.is_empty() && self.mainline.len() < self.cfg.mainline.max_jobs.max(1) {
             self.schedule();
         }
@@ -1893,7 +2118,8 @@ impl Daemon {
             let Some(l) = self.history.later.remove(&id) else { continue };
             self.history_dirty = true;
             self.dirty = true;
-            let _ = self.request_run(&id, Pending { params: l.params, variant: l.variant, clean: l.clean, scheduled: true });
+            let _ = self
+                .request_run(&id, Pending { params: l.params, variant: l.variant, clean: l.clean, scheduled: true, ..Default::default() });
         }
     }
 
@@ -2452,6 +2678,7 @@ impl Daemon {
     }
 
     fn flush(&mut self) {
+        self.tell_followers();
         if !self.dirty || self.subs.is_empty() {
             self.dirty = false;
             return;

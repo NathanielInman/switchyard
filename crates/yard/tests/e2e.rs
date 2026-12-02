@@ -733,3 +733,106 @@ fn only_one_of_many_daemons_started_at_once_runs() {
         assert!(sb.request(r#"{"cmd":"ping"}"#).is_some_and(|r| r.contains("switchyard")), "round {round}");
     }
 }
+
+#[test]
+#[cfg(not(windows))]
+fn every_exec_caller_gets_its_own_exit_code_however_many_there_are() {
+    let sb = Sandbox::new("exec-many");
+    let work = sb.root.join("work");
+    // The same command from six callers, each asking again the moment it has
+    // its answer: ids come free and are taken again between one caller's look
+    // and the next.
+    std::thread::scope(|s| {
+        for who in 0..6u32 {
+            let (sb, work) = (&sb, &work);
+            s.spawn(move || {
+                for round in 0..5u32 {
+                    let code = who * 10 + round;
+                    let o = sb
+                        .cmd()
+                        .current_dir(work)
+                        .env("WHO", format!("{round}-{who}"))
+                        .env("CODE", code.to_string())
+                        .args(["exec", "--", "sh", "-c", "echo caller-$WHO; sleep 0.1; exit $CODE"])
+                        .output()
+                        .unwrap();
+                    let out = String::from_utf8_lossy(&o.stdout).to_string();
+                    assert_eq!(o.status.code(), Some(code as i32), "round {round} caller {who}: {o:?}");
+                    assert_eq!(out.trim(), format!("caller-{round}-{who}"), "round {round} caller {who}: {o:?}");
+                }
+            });
+        }
+    });
+    // One History record per run, each with its own log.
+    let h = sb.cmd().args(["history", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    let recs = h["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 30, "{h}");
+    let logs: std::collections::BTreeSet<&str> = recs.iter().filter_map(|r| r["log"].as_str()).collect();
+    assert_eq!(logs.len(), 30);
+}
+
+#[test]
+fn stopping_a_queued_task_forgets_when_it_was_asked_for() {
+    let sb = Sandbox::new("stop-queued");
+    sb.run("heavy-a");
+    sb.wait_for("heavy-a", &["building"], 30);
+    sb.run("heavy-b");
+    assert_eq!(sb.task("heavy-b")["phase"], "queued");
+    std::thread::sleep(Duration::from_millis(1200));
+    sb.cmd().args(["stop", "heavy-b"]).output().unwrap();
+    assert_eq!(sb.task("heavy-b")["phase"], "idle");
+    sb.wait_for("heavy-a", &["ok", "idle"], 30);
+    sb.run("heavy-b");
+    sb.wait_for("heavy-b", &["ok"], 30);
+    let h = sb.cmd().args(["history", "heavy-b", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    let waited = h["records"][0]["queued_secs"].as_f64().unwrap();
+    assert!(waited < 1.0, "the wait before it was stopped counted: {waited}");
+}
+
+#[test]
+#[cfg(not(windows))]
+fn a_queued_exec_leaves_when_stopped_or_when_its_caller_dies() {
+    let sb = Sandbox::new("exec-queued");
+    let work = sb.root.join("work");
+    let spawn = |what: &str| {
+        sb.cmd()
+            .current_dir(&work)
+            .args(["exec", "--", "sh", "-c", &format!("touch ran-{what}; true {what}")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let gone = |id: &str, secs: u64| {
+        let start = Instant::now();
+        while sb.task(id) != Value::Null {
+            assert!(start.elapsed() < Duration::from_secs(secs), "{id} stayed: {}", sb.task(id));
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+    let blocker = sb.cmd().current_dir(&work).args(["exec", "--", "sleep", "120"]).stdout(Stdio::null()).spawn().unwrap();
+    sb.wait_for("exec.work.sleep-120", &["building"], 30);
+
+    // Stopped from the board: the caller hears it, and nothing is left behind.
+    let stopped = spawn("stopped");
+    sb.wait_for("exec.work.touch-ran-stopped", &["queued", "waiting"], 30);
+    sb.cmd().args(["stop", "exec.work.touch-ran-stopped"]).output().unwrap();
+    gone("exec.work.touch-ran-stopped", 5);
+    let o = stopped.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(130), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("removed from the queue"), "{o:?}");
+
+    // Its caller killed outright, with no chance to say so.
+    let mut killed = spawn("killed");
+    sb.wait_for("exec.work.touch-ran-killed", &["queued", "waiting"], 30);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    gone("exec.work.touch-ran-killed", 30);
+
+    sb.cmd().args(["stop", "exec.work.sleep-120"]).output().unwrap();
+    assert_eq!(blocker.wait_with_output().unwrap().status.code(), Some(130));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!work.join("ran-stopped").exists() && !work.join("ran-killed").exists());
+}
