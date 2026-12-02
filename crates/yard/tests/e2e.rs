@@ -22,6 +22,8 @@ mod cmds {
     pub fn sleep(s: u32) -> String {
         format!("ping -n {} 127.0.0.1 > nul", s + 1)
     }
+    /// A long run that says it is alive, line by line in `beat`.
+    pub const BEAT: &str = "for /L %i in (1,1,120) do (echo x>> beat& ping -n 2 127.0.0.1 > nul)";
     /// The script for this platform's shell.
     pub fn pick(_unix: &str, windows: &str) -> String {
         windows.into()
@@ -40,6 +42,8 @@ mod cmds {
     pub fn sleep(s: u32) -> String {
         format!("sleep {s}")
     }
+    /// A long run that says it is alive, line by line in `beat`.
+    pub const BEAT: &str = "while :; do echo x >> beat; sleep 0.5; done";
     /// The script for this platform's shell.
     pub fn pick(unix: &str, _windows: &str) -> String {
         unix.into()
@@ -100,12 +104,16 @@ steps = ["{s2}"]
 
 [task.server]
 run = "{s60}"
+
+[task.beat]
+run = "{beat}"
 "#,
                 ok = cmds::OK,
                 fail = cmds::FAIL.replace('"', "\\\""),
                 s2 = cmds::sleep(2),
                 s6 = cmds::sleep(6),
                 s60 = cmds::sleep(60),
+                beat = cmds::BEAT,
             ),
         )
         .unwrap();
@@ -183,7 +191,9 @@ run = "{s60}"
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = self.cmd().args(["stop", "server"]).output();
+        for id in ["server", "beat"] {
+            let _ = self.cmd().args(["stop", id]).output();
+        }
         self.stop_daemon();
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -215,14 +225,25 @@ fn tasks_run_fail_queue_and_survive_a_restart() {
     sb.wait_for("heavy-b", &["ok", "idle"], 30);
 
     // A long run survives a daemon restart and can still be stopped.
-    sb.run("server");
-    sb.wait_for("server", &["running"], 30);
+    let beats = |sb: &Sandbox| std::fs::metadata(sb.root.join("work/beat")).map(|m| m.len()).unwrap_or(0);
+    let beating = |sb: &Sandbox| {
+        let before = beats(sb);
+        std::thread::sleep(Duration::from_millis(2600));
+        beats(sb) > before
+    };
+    sb.run("beat");
+    sb.wait_for("beat", &["running"], 30);
     sb.stop_daemon();
+    assert!(beating(&sb), "the run ended with the daemon");
     sb.start();
-    sb.wait_for("server", &["running"], 15);
-    sb.cmd().args(["stop", "server"]).output().unwrap();
-    let t = sb.wait_for("server", &["idle"], 30);
+    sb.wait_for("beat", &["running"], 15);
+    // Long enough for a daemon that cannot find it to have given it up.
+    assert!(beating(&sb), "the run ended when the daemon came back");
+    assert_eq!(sb.task("beat")["phase"], "running");
+    sb.cmd().args(["stop", "beat"]).output().unwrap();
+    let t = sb.wait_for("beat", &["idle"], 30);
     assert_eq!(t["last"]["outcome"], "stopped");
+    assert!(!beating(&sb), "the run went on after it was stopped");
 
     // Every finished run is in the history, with its own log kept.
     let o = sb.cmd().args(["history", "--json"]).output().unwrap();

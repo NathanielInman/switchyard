@@ -1,7 +1,7 @@
 //! The daemon: one event loop that owns every task's state.
 
 use crate::history::{Delivered, History, Later};
-use crate::spec::{env_file, env_ok, exit_file, spec_file, write_private, RunSpec};
+use crate::spec::{env_file, env_ok, exit_file, spec_file, unit_name, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
 use crate::timers::{self, TimerState};
@@ -1515,7 +1515,7 @@ impl Daemon {
         }
         let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yard"));
         let spawn = Spawn {
-            name: format!("switchyard-{}-{}-{}", manifest::unit_safe(&def.id), rec.id, phase_name),
+            name: unit_name(&def.id, rec.id, phase_name),
             description: format!("switchyard: {} {}", def.label, phase_name),
             dir: &def.dir,
             program: me,

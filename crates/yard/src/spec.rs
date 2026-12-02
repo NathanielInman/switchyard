@@ -54,6 +54,11 @@ pub fn exit_file(run: u64, phase: &str) -> PathBuf {
     yard_core::paths::runs_dir().join(format!("{run}.{phase}.exit"))
 }
 
+/// What a phase is called to the supervisor: its unit's or job's name.
+pub fn unit_name(task: &str, run: u64, phase: &str) -> String {
+    format!("switchyard-{}-{run}-{phase}", yard_core::manifest::unit_safe(task))
+}
+
 /// A phase's environment: private to the user, read and deleted by the runner
 /// before it does anything else. The command line and a unit's properties can
 /// be read by others, and an environment is where secrets live.

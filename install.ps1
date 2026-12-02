@@ -9,13 +9,39 @@
 $ErrorActionPreference = "Stop"
 $repo = "NathanielInman/switchyard"
 $dir = if ($env:YARD_INSTALL_DIR) { $env:YARD_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\switchyard" }
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
-$target = "$arch-pc-windows-msvc"
+# The one Windows build there is; Windows on ARM runs it emulated.
+$target = "x86_64-pc-windows-msvc"
 $version = if ($env:YARD_VERSION) { $env:YARD_VERSION } else { "latest" }
 $url = if ($version -eq "latest") {
     "https://github.com/$repo/releases/latest/download/switchyard-$target.zip"
 } else {
     "https://github.com/$repo/releases/download/$version/switchyard-$target.zip"
+}
+
+# Asks the running daemon to shut down, which saves its state and leaves the
+# builds it started going; ends it if it does not answer. The runners of those
+# builds are yard.exe too and stay.
+function Stop-YardDaemon {
+    $port = if ($env:SWITCHYARD_RUNTIME_DIR) { Join-Path $env:SWITCHYARD_RUNTIME_DIR "yard.port" } else { Join-Path $env:LOCALAPPDATA "switchyard\run\yard.port" }
+    if (Test-Path $port) {
+        try {
+            $at, $token = (Get-Content $port -Raw).Trim() -split "\s+"
+            $client = New-Object Net.Sockets.TcpClient("127.0.0.1", [int]$at)
+            $bytes = [Text.Encoding]::ASCII.GetBytes("AUTH $token`n{`"cmd`":`"shutdown`"}`n")
+            $client.GetStream().Write($bytes, 0, $bytes.Length)
+            Start-Sleep -Milliseconds 300
+            $client.Close()
+        } catch {
+            # Not answering: a leftover port file, or a daemon that hangs.
+        }
+    }
+    $exe = Join-Path $dir "yard.exe"
+    $daemons = {
+        Get-CimInstance Win32_Process -Filter "Name = 'yard.exe'" |
+            Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -match 'yard(\.exe)?"?\s+daemon\b' }
+    }
+    for ($i = 0; $i -lt 20 -and (& $daemons); $i++) { Start-Sleep -Milliseconds 250 }
+    & $daemons | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host "==> downloading $url" -ForegroundColor Cyan
@@ -26,11 +52,22 @@ try {
     Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 
-    # A running tray app holds its exe open; stop it so the new one can land.
+    # A running tray app or daemon holds its exe open; stop both so the new
+    # ones can land. The tray goes first, since it would start the daemon again.
     Get-Process yard-tray -ErrorAction SilentlyContinue | Stop-Process -Force
+    Stop-YardDaemon
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     foreach ($b in "yard.exe", "yard-tray.exe") {
+        # A build under way still runs the old yard.exe: Windows will not
+        # overwrite it, but lets it be moved aside.
+        $old = Join-Path $dir "$b.old"
+        Remove-Item "$old*" -Force -ErrorAction SilentlyContinue
+        if (Test-Path (Join-Path $dir $b)) {
+            if (Test-Path $old) { $old = "$old-" + [guid]::NewGuid() }
+            Move-Item (Join-Path $dir $b) $old -Force
+        }
         Copy-Item (Join-Path $tmp $b) (Join-Path $dir $b) -Force
+        Remove-Item $old -Force -ErrorAction SilentlyContinue
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

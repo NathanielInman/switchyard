@@ -478,6 +478,15 @@ pub mod job {
         format!("Local\\{name}")
     }
 
+    /// Keeps a job's name alive for as long as this process lives. Windows
+    /// forgets the name when the last handle closes, also while processes are
+    /// still in the job, and then a daemon that starts again could not reopen
+    /// it: the runner holds one for it. Never closed on purpose.
+    pub fn hold(name: &str) {
+        let wide = wide(&job_name(name));
+        unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide.as_ptr()) };
+    }
+
     fn accounting(job: HANDLE) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
         let ok = unsafe {

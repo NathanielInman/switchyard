@@ -18,6 +18,8 @@ use yard_core::protocol::{request, Request};
 fn load(path: &str, phase: &str) -> Result<RunSpec> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     let spec: RunSpec = serde_json::from_str(&text)?;
+    #[cfg(windows)]
+    crate::supervise::job::hold(&crate::spec::unit_name(&spec.task, spec.run, phase));
     if spec.env_file {
         match crate::spec::take_env(Path::new(path), spec.run, phase) {
             Ok(env) => env.iter().filter(|(k, v)| crate::spec::env_ok(k, v)).for_each(|(k, v)| std::env::set_var(k, v)),
