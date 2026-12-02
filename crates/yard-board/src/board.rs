@@ -13,8 +13,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use yard_core::grid;
+use yard_core::keys::{self, Act, Ctx, Focus, Guard, Held, Key, MenuKind, Mods, Page};
 use yard_core::manifest::Confirm;
 use yard_core::model::*;
+use yard_core::press::{needs_hold, Hold, Press, RunArgs};
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request};
 use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
 
@@ -39,9 +41,6 @@ pub fn now_corrected() -> f64 {
     now() + CLOCK_SKEW.with(|c| c.get())
 }
 
-const HOLD_MS: f64 = 1200.0;
-const LONG_PRESS_MS: u128 = 450;
-
 #[derive(Clone, PartialEq)]
 enum Mode {
     Grid,
@@ -63,7 +62,7 @@ enum TabKind {
 
 #[derive(Clone)]
 enum Action {
-    Run { variant: Option<String>, params: BTreeMap<String, String>, clean: bool, confirm: Confirm },
+    Run { run: RunArgs, confirm: Confirm },
     Custom(String),
     Stop,
     Log,
@@ -86,28 +85,44 @@ struct Menu {
     id: String,
     items: Vec<MenuItem>,
     list: gtk::ListBox,
+    scroller: gtk::ScrolledWindow,
+    /// Hold progress, on the rows that have to be held.
+    bars: Vec<Option<gtk::ProgressBar>>,
     entry: Option<(gtk::Entry, Option<String>)>,
 }
 
-struct Hold {
-    id: String,
-    started: Instant,
-    key: Option<char>,
-    params: BTreeMap<String, String>,
-    variant: Option<String>,
+impl Menu {
+    fn selected(&self) -> usize {
+        self.list.selected_row().map(|r| r.index().max(0) as usize).unwrap_or(0)
+    }
+
+    fn kind(&self) -> MenuKind {
+        match &self.entry {
+            Some((_, Some(_))) => MenuKind::Value,
+            Some((_, None)) => MenuKind::TypeName,
+            None => MenuKind::Choices {
+                digits: self.items.iter().any(|i| i.key.is_some_and(|k| k.is_ascii_digit())),
+                stars: self.items.iter().any(|i| i.star.is_some()),
+                hold: self.items.get(self.selected()).is_some_and(MenuItem::guarded),
+            },
+        }
+    }
 }
 
-struct Press {
-    id: String,
-    started: Instant,
-    consumed: bool,
+impl MenuItem {
+    /// Runs only after being held.
+    fn guarded(&self) -> bool {
+        matches!(self.action, Action::Run { confirm: Confirm::Hold, .. })
+    }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum ShelfRow {
+    /// A section title.
+    Header,
     Task(String),
     Tool(String),
-    Bind,
+    Bind(String),
 }
 
 pub struct Board {
@@ -126,6 +141,7 @@ pub struct Board {
     empty: gtk::Label,
     log: LogView,
     shelf_list: gtk::ListBox,
+    shelf_scroller: gtk::ScrolledWindow,
     history: Rc<crate::historyview::HistoryView>,
     history_rev: Cell<u64>,
     inspect: Rc<crate::inspectview::InspectView>,
@@ -141,15 +157,17 @@ pub struct Board {
     tab: Cell<usize>,
     mode: RefCell<Mode>,
     visible: Cell<bool>,
-    selected: Cell<Option<usize>>,
+    /// The selected tile's task.
+    selected: RefCell<Option<String>>,
     hints: RefCell<Vec<(char, String)>>,
     menu: RefCell<Option<Menu>>,
     shelf: RefCell<Option<ShelfData>>,
     shelf_rows: RefCell<Vec<ShelfRow>>,
-    hold: RefCell<Option<Hold>>,
+    hold: RefCell<Option<Hold<u32>>>,
     press: RefCell<Option<Press>>,
-    /// A key whose hold already fired; its repeats are ignored until release.
-    spent_key: Cell<Option<char>>,
+    /// The keycodes that are down.
+    held: RefCell<Held<u32>>,
+    log_guard: Cell<Guard>,
     toast_until: Cell<Option<Instant>>,
     ticker: RefCell<Option<glib::SourceId>>,
     last_slow: Cell<Option<Instant>>,
@@ -298,6 +316,7 @@ impl Board {
             empty,
             log,
             shelf_list,
+            shelf_scroller,
             history,
             history_rev: Cell::new(u64::MAX),
             inspect,
@@ -312,14 +331,15 @@ impl Board {
             tab: Cell::new(0),
             mode: RefCell::new(Mode::Grid),
             visible: Cell::new(false),
-            selected: Cell::new(None),
+            selected: RefCell::new(None),
             hints: RefCell::new(vec![]),
             menu: RefCell::new(None),
             shelf: RefCell::new(None),
             shelf_rows: RefCell::new(vec![]),
             hold: RefCell::new(None),
             press: RefCell::new(None),
-            spent_key: Cell::new(None),
+            held: RefCell::new(Held::default()),
+            log_guard: Cell::new(Guard::default()),
             toast_until: Cell::new(None),
             ticker: RefCell::new(None),
             last_slow: Cell::new(None),
@@ -372,17 +392,27 @@ impl Board {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let w = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, state| match w.upgrade() {
-            Some(b) => b.key_pressed(key, state),
+        keys.connect_key_pressed(move |_, key, code, state| match w.upgrade() {
+            Some(b) => b.key_pressed(key, code, state),
             None => glib::Propagation::Proceed,
         });
         let w = Rc::downgrade(self);
-        keys.connect_key_released(move |_, key, _, _| {
+        keys.connect_key_released(move |_, _, code, _| {
             if let Some(b) = w.upgrade() {
-                b.key_released(key);
+                b.key_released(code);
             }
         });
         self.window.add_controller(keys);
+        // Without the keyboard a release is never heard of.
+        let w = Rc::downgrade(self);
+        self.window.connect_is_active_notify(move |win| {
+            if let Some(b) = w.upgrade() {
+                if !win.is_active() {
+                    b.let_go();
+                    b.held.borrow_mut().clear();
+                }
+            }
+        });
 
         let w = Rc::downgrade(self);
         self.search.connect_changed(move |e| {
@@ -398,8 +428,9 @@ impl Board {
                     b.inspect.set_filter(&b.search.text());
                     return;
                 }
-                b.selected.set(if b.search.text().is_empty() { None } else { Some(0) });
+                *b.selected.borrow_mut() = None;
                 if *b.mode.borrow() == Mode::Shelf {
+                    b.shelf_list.unselect_all();
                     b.render_shelf();
                 } else {
                     b.set_mode(Mode::Grid);
@@ -411,14 +442,14 @@ impl Board {
         let w = Rc::downgrade(self);
         self.search.connect_activate(move |_| {
             if let Some(b) = w.upgrade() {
-                b.activate_selected();
+                b.perform(keys::enter(b.page(), false), None);
             }
         });
 
         let w = Rc::downgrade(self);
         self.shelf_list.connect_row_activated(move |_, row| {
             if let Some(b) = w.upgrade() {
-                b.activate_shelf_row(row.index());
+                b.activate_shelf_row(row.index(), false);
             }
         });
 
@@ -463,9 +494,6 @@ impl Board {
             }
             Msg::History(d) => {
                 self.history.set_data(d);
-                if let Mode::Strip(task) = self.mode.borrow().clone() {
-                    let _ = task;
-                }
             }
             Msg::Inspection(d) => self.inspect.set_data(d),
             Msg::Shelf(d) => {
@@ -537,6 +565,11 @@ impl Board {
             self.history_rev.set(rev);
             self.fetch_history();
         }
+        // What a finger is holding may have failed, or gone, meanwhile.
+        let gone = self.hold.borrow().as_ref().is_some_and(|h| h.row.is_none() && !self.task(&h.id).is_some_and(|v| needs_hold(&v)));
+        if gone {
+            self.let_go();
+        }
         self.render(false);
     }
 
@@ -602,7 +635,6 @@ impl Board {
     fn open_strip(self: &Rc<Self>, task: &str) {
         self.history.open_strip(task);
         self.set_mode(Mode::Strip(task.to_string()));
-        self.render_footer();
     }
 
     fn history_action(self: &Rc<Self>, a: crate::historyview::Action) {
@@ -610,8 +642,9 @@ impl Board {
         match a {
             Action::OpenStrip(task) => self.open_strip(&task),
             Action::Replay(r) => {
-                let confirm = self.task(&r.task).map(|v| v.confirm).unwrap_or_default();
-                self.run_with(&r.task, r.params.clone(), r.variant.clone(), false, confirm);
+                let confirm = self.task(&r.task).map(|v| yard_core::status::confirm_for(&v, r.variant.as_deref())).unwrap_or_default();
+                let run = RunArgs { variant: r.variant.clone(), params: r.params.clone(), clean: false };
+                self.run_with(&r.task, run, confirm);
             }
             Action::OpenLog(r) => {
                 self.send(Request::Open {
@@ -649,8 +682,9 @@ impl Board {
         self.stage.set_anchor(anchor);
         self.close_menu();
         self.search.set_text("");
-        self.selected.set(None);
-        *self.hold.borrow_mut() = None;
+        *self.selected.borrow_mut() = None;
+        self.let_go();
+        self.held.borrow_mut().clear();
         // A fresh failure opens straight to its log.
         let failed = self.snap.borrow().as_ref().and_then(|s| {
             s.tasks.iter().filter(|t| t.phase == Phase::Failed).max_by(|a, b| a.since.partial_cmp(&b.since).unwrap()).map(|t| t.id.clone())
@@ -658,7 +692,10 @@ impl Board {
         let was_visible = self.visible.get();
         self.visible.set(true);
         match failed {
-            Some(id) => self.open_log(&id),
+            Some(id) => {
+                self.open_log(&id);
+                self.guard_log();
+            }
             None => {
                 let m = self.mode.borrow().clone();
                 if let Mode::Log(_) = m {
@@ -696,8 +733,8 @@ impl Board {
         }
         self.outside.closing();
         self.visible.set(false);
-        *self.hold.borrow_mut() = None;
-        *self.press.borrow_mut() = None;
+        self.let_go();
+        self.held.borrow_mut().clear();
         self.close_menu();
         let w = Rc::downgrade(self);
         self.spring.play_out(move || {
@@ -742,43 +779,21 @@ impl Board {
             }
         }
         self.inspect.tick();
-        // Hold-to-confirm progress.
-        let fire = {
-            let hold = self.hold.borrow();
-            match hold.as_ref() {
-                Some(h) => {
-                    let p = (h.started.elapsed().as_secs_f64() * 1000.0 / HOLD_MS).min(1.0);
-                    if let Some(t) = self.tiles.borrow().get(&h.id) {
-                        t.hold.set(p);
-                        t.redraw_lamp();
-                    }
-                    p >= 1.0
+        let now = Instant::now();
+        let done = self.hold.borrow().as_ref().map(|h| (h.progress(now), h.done(now)));
+        if let Some((p, done)) = done {
+            self.draw_hold(p);
+            if done {
+                self.draw_hold(0.0);
+                let h = self.hold.borrow_mut().take();
+                if let Some(h) = h {
+                    self.close_menu();
+                    self.run(&h.id, h.run);
                 }
-                None => false,
-            }
-        };
-        if fire {
-            if let Some(h) = self.hold.borrow_mut().take() {
-                self.spent_key.set(h.key);
-                if let Some(t) = self.tiles.borrow().get(&h.id) {
-                    t.hold.set(0.0);
-                    t.redraw_lamp();
-                }
-                self.close_menu();
-                self.send(Request::Run { id: h.id, params: h.params, variant: h.variant, clean: false });
             }
         }
         // Long press opens variants.
-        let long = {
-            let mut p = self.press.borrow_mut();
-            match p.as_mut() {
-                Some(pr) if !pr.consumed && pr.started.elapsed().as_millis() >= LONG_PRESS_MS => {
-                    pr.consumed = true;
-                    Some(pr.id.clone())
-                }
-                _ => None,
-            }
-        };
+        let long = self.press.borrow_mut().as_mut().and_then(|p| p.long(now).then(|| p.id.clone()));
         if let Some(id) = long {
             self.open_menu(&id);
         }
@@ -834,9 +849,6 @@ impl Board {
         }
         self.render_recent();
         self.render_footer();
-        if let Some(m) = self.menu.borrow().as_ref() {
-            let _ = m;
-        }
     }
 
     fn render_tabs(self: &Rc<Self>) {
@@ -902,6 +914,7 @@ impl Board {
 
     fn select_tab(self: &Rc<Self>, i: usize) {
         self.close_menu();
+        self.let_go();
         let Some(kind) = self.tab_kinds().get(i).copied() else { return };
         if kind == TabKind::History {
             self.open_history();
@@ -922,8 +935,8 @@ impl Board {
             self.render_shelf();
         } else if let TabKind::Grid(i) = kind {
             self.tab.set(i);
+            *self.selected.borrow_mut() = None;
             self.set_mode(Mode::Grid);
-            self.selected.set(None);
             *self.order.borrow_mut() = vec![];
             self.render_grid(true);
         }
@@ -979,43 +992,49 @@ impl Board {
         click.connect_pressed(move |g, _, _, _| {
             let Some(b) = w.upgrade() else { return };
             g.set_state(gtk::EventSequenceState::Claimed);
-            if g.current_button() == 3 {
-                b.open_menu(&id);
-                return;
+            match g.current_button() {
+                3 => return b.open_menu(&id),
+                1 => {}
+                _ => return,
             }
             if b.menu.borrow().is_some() {
                 b.close_menu();
                 return;
             }
             let Some(v) = b.task(&id) else { return };
-            if v.confirm == Confirm::Hold && !matches!(v.phase, Phase::Failed | Phase::Seen) {
-                b.start_hold(&id, None, BTreeMap::new(), None);
+            if needs_hold(&v) {
+                b.start_hold(&id, RunArgs::default(), None, None);
             } else {
-                *b.press.borrow_mut() = Some(Press { id: id.clone(), started: Instant::now(), consumed: false });
+                *b.press.borrow_mut() = Some(Press::new(&id, Instant::now()));
             }
+        });
+        let w = Rc::downgrade(self);
+        click.connect_update(move |g, seq| {
+            let Some(b) = w.upgrade() else { return };
+            if inside(g, seq) {
+                return;
+            }
+            if let Some(p) = b.press.borrow_mut().as_mut() {
+                p.moved(false);
+            }
+            b.drop_mouse_hold();
         });
         let id = t.id.clone();
         let w = Rc::downgrade(self);
         click.connect_released(move |g, _, _, _| {
             let Some(b) = w.upgrade() else { return };
-            if g.current_button() == 3 {
-                return;
-            }
-            if b.cancel_hold(&id) {
+            if g.current_button() != 1 || b.drop_mouse_hold() {
                 return;
             }
             let press = b.press.borrow_mut().take();
-            if let Some(p) = press {
-                if p.id == id && !p.consumed {
-                    b.activate(&id);
-                }
+            if let Some(run) = press.and_then(Press::release).filter(|run| *run == id) {
+                b.activate(&run, None);
             }
         });
         let w = Rc::downgrade(self);
-        let id = t.id.clone();
         click.connect_cancel(move |_, _| {
             if let Some(b) = w.upgrade() {
-                b.cancel_hold(&id);
+                b.drop_mouse_hold();
                 *b.press.borrow_mut() = None;
             }
         });
@@ -1044,6 +1063,15 @@ impl Board {
             }
             *self.order.borrow_mut() = ids.clone();
         }
+        // The selection follows its task. A filter always has one, so Enter
+        // runs what is outlined.
+        {
+            let mut sel = self.selected.borrow_mut();
+            if sel.as_ref().is_none_or(|s| !ids.contains(s)) {
+                *sel = if self.search.text().is_empty() { None } else { ids.first().cloned() };
+            }
+        }
+        let selected = self.selected.borrow().clone();
         // Hints in display order.
         let mut hints = vec![];
         for (i, v) in list.iter().enumerate() {
@@ -1054,7 +1082,7 @@ impl Board {
             if let Some(c) = h {
                 hints.push((c, v.id.clone()));
             }
-            t.set_selected(self.selected.get() == Some(i));
+            t.set_selected(selected.as_ref() == Some(&v.id));
             if (changed || animate) && self.visible.get() {
                 t.spring.play_in(if animate { 70 + i as u32 * 26 } else { i as u32 * 18 });
             }
@@ -1102,7 +1130,7 @@ impl Board {
             let w = Rc::downgrade(self);
             b.connect_clicked(move |_| {
                 if let Some(b) = w.upgrade() {
-                    b.activate(&id);
+                    b.activate(&id, None);
                 }
             });
             self.recent.append(&b);
@@ -1115,19 +1143,8 @@ impl Board {
         }
         self.footer.remove_css_class("error");
         self.footer.remove_css_class("toast");
-        let text = if self.menu.borrow().is_some() {
-            "↵ choose   1-9 pick   s star   esc back"
-        } else {
-            match &*self.mode.borrow() {
-                Mode::Grid if self.line.root.is_visible() => "a-z run   ⇧ variants   / filter   ^l line view   tab next   esc close",
-                Mode::Grid => "a-z run   ⇧ variants   / filter   tab next   esc close",
-                Mode::Log(_) => "",
-                Mode::Shelf => "↵ run   m man page   / filter   tab next   esc close",
-                Mode::History => "↑↓ move   ↵ expand   o open runs   tab next   esc close",
-                Mode::Inspection => "↑↓ move   ↵ open   w b hold to clear   t terminal   e editor   / filter   # tag   esc close",
-                Mode::Strip(_) => "←→ runs   r replay   l log   y copy error   esc back",
-            }
-        };
+        let menu = self.menu.borrow().as_ref().map(|m| keys::menu_footer(m.kind()));
+        let text = menu.unwrap_or_else(|| keys::footer(self.page(), self.line.root.is_visible()).to_string());
         if text.is_empty() {
             if let Mode::Log(id) = &*self.mode.borrow() {
                 if let Some(v) = self.task(id) {
@@ -1136,7 +1153,7 @@ impl Board {
                 }
             }
         }
-        self.footer.set_text(text);
+        self.footer.set_text(&text);
     }
 
     fn toast(&self, text: &str, error: bool) {
@@ -1159,12 +1176,39 @@ impl Board {
             Mode::Strip(_) => "strip",
             Mode::Inspection => "inspection",
         };
+        if *self.mode.borrow() != m {
+            self.let_go();
+            // The filter belongs to the page it was typed on; a log or a
+            // strip has its own keys.
+            if matches!(m, Mode::Log(_) | Mode::Strip(_)) {
+                self.leave_filter();
+            }
+        }
         *self.mode.borrow_mut() = m;
         self.stack.set_visible_child_name(page);
         self.stage.queue_allocate();
+        self.render_footer();
+    }
+
+    fn page(&self) -> Page {
+        match &*self.mode.borrow() {
+            Mode::Grid => Page::Grid,
+            Mode::Log(_) => Page::Log,
+            Mode::Shelf => Page::Shelf,
+            Mode::History => Page::History,
+            Mode::Strip(_) => Page::Strip,
+            Mode::Inspection => Page::Inspection,
+        }
+    }
+
+    fn leave_filter(&self) {
+        if self.search_focused() {
+            GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        }
     }
 
     fn render_shelf(self: &Rc<Self>) {
+        let selected = self.shelf_selected();
         while let Some(c) = self.shelf_list.first_child() {
             self.shelf_list.remove(&c);
         }
@@ -1214,7 +1258,7 @@ impl Board {
         let tasks = rank(&shelved, &q, min, task_hay);
         if !tasks.is_empty() {
             section(&self.shelf_list, "TASKS");
-            rows.push(ShelfRow::Bind);
+            rows.push(ShelfRow::Header);
             headers += 1;
             for t in tasks {
                 item(&self.shelf_list, &t.label, &yard_core::status::status_line(t, now), "");
@@ -1224,13 +1268,13 @@ impl Board {
         match &shelf {
             None => {
                 section(&self.shelf_list, "loading tools…");
-                rows.push(ShelfRow::Bind);
+                rows.push(ShelfRow::Header);
             }
             Some(d) => {
                 let tools = ranked(&d.tools, &q, min);
                 if !tools.is_empty() {
                     section(&self.shelf_list, "TOOLS");
-                    rows.push(ShelfRow::Bind);
+                    rows.push(ShelfRow::Header);
                     headers += 1;
                     for t in tools {
                         item(&self.shelf_list, &t.name, &t.desc, "");
@@ -1240,36 +1284,55 @@ impl Board {
                 let binds = ranked(&d.binds, &q, min);
                 if !binds.is_empty() {
                     section(&self.shelf_list, "KEY BINDS");
-                    rows.push(ShelfRow::Bind);
+                    rows.push(ShelfRow::Header);
                     headers += 1;
                     for t in binds {
                         let (what, tags) = split_tags(&t.desc);
                         item(&self.shelf_list, &t.name, what, tags);
-                        rows.push(ShelfRow::Bind);
+                        rows.push(ShelfRow::Bind(t.name.clone()));
                     }
                 }
             }
         }
         if headers == 0 && shelf.is_some() {
             section(&self.shelf_list, "The Shelf is empty. Tools come from [[shelf.tool]] or shelf.tools = \"pacman\".");
-            rows.push(ShelfRow::Bind);
+            rows.push(ShelfRow::Header);
         }
         *self.shelf_rows.borrow_mut() = rows;
-        // Select the first real row.
-        let first = self.shelf_rows.borrow().iter().position(|r| !matches!(r, ShelfRow::Bind));
-        if let Some(i) = first {
-            if let Some(row) = self.shelf_list.row_at_index(i as i32) {
-                self.shelf_list.select_row(Some(&row));
-            }
+        // The same row as before, else the first real one.
+        let pos = {
+            let rows = self.shelf_rows.borrow();
+            selected.and_then(|sel| rows.iter().position(|r| *r == sel)).or_else(|| rows.iter().position(|r| *r != ShelfRow::Header))
+        };
+        if let Some(row) = pos.and_then(|i| self.shelf_list.row_at_index(i as i32)) {
+            self.shelf_list.select_row(Some(&row));
         }
     }
 
-    fn activate_shelf_row(self: &Rc<Self>, i: i32) {
-        let row = self.shelf_rows.borrow().get(i as usize).cloned();
+    fn shelf_selected(&self) -> Option<ShelfRow> {
+        let i = self.shelf_list.selected_row()?.index();
+        self.shelf_rows.borrow().get(usize::try_from(i).ok()?).cloned()
+    }
+
+    fn shelf_move(&self, d: i32) {
+        let rows = self.shelf_rows.borrow();
+        let real: Vec<usize> = (0..rows.len()).filter(|i| rows[*i] != ShelfRow::Header).collect();
+        let cur = self.shelf_list.selected_row().map(|r| r.index().max(0) as usize);
+        let at = cur.and_then(|c| real.iter().position(|i| *i == c)).map(|p| p as i32 + d).unwrap_or(0);
+        let Some(i) = real.get(at.clamp(0, real.len().saturating_sub(1) as i32) as usize) else { return };
+        if let Some(row) = self.shelf_list.row_at_index(*i as i32) {
+            self.shelf_list.select_row(Some(&row));
+            reveal(&self.shelf_scroller, &row, &self.shelf_list);
+        }
+    }
+
+    fn activate_shelf_row(self: &Rc<Self>, i: i32, man: bool) {
+        let row = self.shelf_rows.borrow().get(i.max(0) as usize).cloned();
         match row {
-            Some(ShelfRow::Task(id)) => self.activate(&id),
+            Some(ShelfRow::Task(id)) if !man => self.activate(&id, None),
             Some(ShelfRow::Tool(name)) => {
-                self.send(Request::Open { what: OpenWhat::Tool, id: None, file: None, line: None, tool: Some(name), dir: None });
+                let what = if man { OpenWhat::Man } else { OpenWhat::Tool };
+                self.send(Request::Open { what, id: None, file: None, line: None, tool: Some(name), dir: None });
                 self.hide();
             }
             _ => {}
@@ -1278,55 +1341,100 @@ impl Board {
 
     // ------------------------------------------------------------- actions
 
-    /// What a click or a hint key does to a tile.
-    fn activate(self: &Rc<Self>, id: &str) {
+    /// What a click, a letter or Enter does to a task; `key` is the one that
+    /// is down, which a guarded task's hold waits on.
+    fn activate(self: &Rc<Self>, id: &str, key: Option<u32>) {
         let Some(v) = self.task(id) else { return };
         if matches!(v.phase, Phase::Failed | Phase::Seen) {
             self.open_log(id);
+            // It failed as the finger came down: the next key is not for it.
+            if now_corrected() - v.since < keys::FRESH_FAILURE {
+                self.guard_log();
+            }
             return;
         }
-        match v.confirm {
-            Confirm::Hold => self.toast(&format!("Hold {} for a moment to run it", v.label), false),
-            Confirm::Type => self.open_type_confirm(id, BTreeMap::new(), None),
-            Confirm::None => {
-                self.send(Request::Run { id: id.to_string(), params: BTreeMap::new(), variant: None, clean: false });
-                if let Some(t) = self.tiles.borrow().get(id) {
-                    t.spring.set_motion(Motion { from_scale: 0.94, from_dy: 0.0, stiffness: 600.0, damping: 18.0 });
-                    t.spring.play_in(0);
+        match key {
+            Some(_) if needs_hold(&v) => self.start_hold(id, RunArgs::default(), key, None),
+            _ => self.run_with(id, RunArgs::default(), v.confirm),
+        }
+    }
+
+    fn run(&self, id: &str, run: RunArgs) {
+        let RunArgs { variant, params, clean } = run;
+        self.send(Request::Run { id: id.to_string(), params, variant, clean });
+        if let Some(t) = self.tiles.borrow().get(id) {
+            t.spring.set_motion(Motion { from_scale: 0.94, from_dy: 0.0, stiffness: 600.0, damping: 18.0 });
+            t.spring.play_in(0);
+        }
+    }
+
+    /// Runs, after whatever confirmation it needs.
+    fn run_with(self: &Rc<Self>, id: &str, run: RunArgs, confirm: Confirm) {
+        match confirm {
+            Confirm::None => self.run(id, run),
+            Confirm::Type => self.open_type_confirm(id, run),
+            Confirm::Hold => self.open_hold_confirm(id, run),
+        }
+    }
+
+    fn start_hold(&self, id: &str, run: RunArgs, key: Option<u32>, row: Option<usize>) {
+        self.let_go();
+        *self.hold.borrow_mut() = Some(Hold::new(id, run, key, row, Instant::now()));
+    }
+
+    /// Shows how far the hold has come, on its tile or its menu row.
+    fn draw_hold(&self, p: f64) {
+        let hold = self.hold.borrow();
+        let Some(h) = hold.as_ref() else { return };
+        match h.row {
+            Some(i) => {
+                if let Some(Some(bar)) = self.menu.borrow().as_ref().and_then(|m| m.bars.get(i)) {
+                    bar.set_fraction(p);
+                }
+            }
+            None => {
+                if let Some(t) = self.tiles.borrow().get(&h.id) {
+                    t.hold.set(p);
+                    t.redraw_lamp();
                 }
             }
         }
     }
 
-    fn activate_selected(self: &Rc<Self>) {
-        let i = self.selected.get().unwrap_or(0);
-        let id = self.order.borrow().get(i).cloned();
-        if let Some(id) = id {
-            self.activate(&id);
-        }
+    /// Ends whatever is being pressed or held, without running it.
+    fn let_go(&self) {
+        self.draw_hold(0.0);
+        *self.hold.borrow_mut() = None;
+        *self.press.borrow_mut() = None;
+        self.inspect.cancel_hold();
     }
 
-    fn start_hold(&self, id: &str, key: Option<char>, params: BTreeMap<String, String>, variant: Option<String>) {
-        *self.hold.borrow_mut() = Some(Hold { id: id.to_string(), started: Instant::now(), key, params, variant });
+    /// The key or button of a hold came up early.
+    fn released_early(&self) {
+        self.draw_hold(0.0);
+        *self.hold.borrow_mut() = None;
+        self.toast("Released early. Nothing ran.", false);
     }
 
-    /// Ends an unfinished hold. Returns true if there was one.
-    fn cancel_hold(&self, id: &str) -> bool {
-        let had = self.hold.borrow().as_ref().is_some_and(|h| h.id == id);
+    /// Ends a hold made with the mouse. Returns true if there was one.
+    fn drop_mouse_hold(&self) -> bool {
+        let had = self.hold.borrow().as_ref().is_some_and(|h| h.key.is_none());
         if had {
-            *self.hold.borrow_mut() = None;
-            if let Some(t) = self.tiles.borrow().get(id) {
-                t.hold.set(0.0);
-                t.redraw_lamp();
-            }
-            self.toast("Released early. Nothing ran.", false);
+            self.released_early();
         }
         had
+    }
+
+    fn guard_log(&self) {
+        let mut g = Guard::default();
+        g.arm(Instant::now());
+        self.log_guard.set(g);
     }
 
     fn open_log(self: &Rc<Self>, id: &str) {
         let Some(v) = self.task(id) else { return };
         self.close_menu();
+        self.log_guard.set(Guard::default());
         self.log.load(&v);
         self.set_mode(Mode::Log(id.to_string()));
         self.render_recent();
@@ -1352,11 +1460,7 @@ impl Board {
                 self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) });
                 self.set_mode(Mode::Grid);
                 self.render(false);
-                if v.confirm == Confirm::None {
-                    self.send(Request::Run { id: id.clone(), params: BTreeMap::new(), variant: None, clean: false });
-                } else {
-                    self.activate(&id);
-                }
+                self.run_with(&id, RunArgs::default(), v.confirm);
             }
             'f' => self.log.toggle_follow(),
             'a' => {
@@ -1379,17 +1483,23 @@ impl Board {
     // ------------------------------------------------------------- menus
 
     fn close_menu(&self) {
-        if self.menu.borrow_mut().take().is_some() {
-            while let Some(c) = self.menu_holder.first_child() {
-                self.menu_holder.remove(&c);
-            }
-            self.menu_holder.set_visible(false);
-            self.render_footer();
+        if self.menu.borrow().is_none() {
+            return;
         }
+        if self.hold.borrow().as_ref().is_some_and(|h| h.row.is_some()) {
+            self.let_go();
+        }
+        *self.menu.borrow_mut() = None;
+        while let Some(c) = self.menu_holder.first_child() {
+            self.menu_holder.remove(&c);
+        }
+        self.menu_holder.set_visible(false);
+        self.render_footer();
     }
 
     fn show_menu(self: &Rc<Self>, id: &str, title: &str, items: Vec<MenuItem>, entry: Option<(String, Option<String>)>) {
         self.close_menu();
+        self.let_go();
         let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
         box_.add_css_class("menu");
         box_.set_size_request(340, -1);
@@ -1397,7 +1507,8 @@ impl Board {
         box_.append(&t);
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);
-        for it in &items {
+        let mut bars = vec![];
+        for (i, it) in items.iter().enumerate() {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             let l = label(&it.label, it.class.unwrap_or(""));
             l.set_hexpand(true);
@@ -1414,7 +1525,21 @@ impl Board {
                 kl.add_css_class("key");
                 row.append(&kl);
             }
-            list.append(&row);
+            if !it.guarded() {
+                list.append(&row);
+                bars.push(None);
+                continue;
+            }
+            let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("hold");
+            outer.append(&row);
+            outer.append(&bar);
+            list.append(&outer);
+            bars.push(Some(bar));
+            if let Some(r) = list.row_at_index(i as i32) {
+                self.wire_hold_row(&r, i);
+            }
         }
         if let Some(r) = list.row_at_index(0) {
             list.select_row(Some(&r));
@@ -1422,10 +1547,16 @@ impl Board {
         let w = Rc::downgrade(self);
         list.connect_row_activated(move |_, row| {
             if let Some(b) = w.upgrade() {
-                b.menu_activate(row.index() as usize);
+                b.menu_activate(row.index().max(0) as usize, None);
             }
         });
-        box_.append(&list);
+        // A long menu scrolls inside the panel.
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_child(Some(&list));
+        scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_overlay_scrolling(false);
+        box_.append(&scroller);
         let entry_w = entry.map(|(placeholder, param)| {
             let e = gtk::Entry::new();
             e.set_placeholder_text(Some(&placeholder));
@@ -1441,11 +1572,61 @@ impl Board {
         self.menu_holder.append(&box_);
         self.menu_holder.set_visible(true);
         let focus = entry_w.as_ref().map(|(e, _)| e.clone());
-        *self.menu.borrow_mut() = Some(Menu { id: id.to_string(), items, list, entry: entry_w });
+        *self.menu.borrow_mut() = Some(Menu { id: id.to_string(), items, list, scroller, bars, entry: entry_w });
         if let Some(e) = focus {
             e.grab_focus();
         }
         self.render_footer();
+    }
+
+    /// A guarded row runs after being held down, by mouse as by key.
+    fn wire_hold_row(self: &Rc<Self>, row: &gtk::ListBoxRow, i: usize) {
+        let g = gtk::GestureClick::new();
+        g.set_button(1);
+        g.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = Rc::downgrade(self);
+        g.connect_pressed(move |g, _, _, _| {
+            let Some(b) = w.upgrade() else { return };
+            g.set_state(gtk::EventSequenceState::Claimed);
+            let row = b.menu.borrow().as_ref().and_then(|m| m.list.row_at_index(i as i32).map(|r| (m.list.clone(), r)));
+            if let Some((list, r)) = row {
+                list.select_row(Some(&r));
+            }
+            b.hold_row(i, None);
+        });
+        let w = Rc::downgrade(self);
+        g.connect_update(move |g, seq| {
+            if let Some(b) = w.upgrade().filter(|_| !inside(g, seq)) {
+                b.drop_mouse_hold();
+            }
+        });
+        let w = Rc::downgrade(self);
+        g.connect_released(move |_, _, _, _| {
+            if let Some(b) = w.upgrade() {
+                b.drop_mouse_hold();
+            }
+        });
+        let w = Rc::downgrade(self);
+        g.connect_cancel(move |_, _| {
+            if let Some(b) = w.upgrade() {
+                b.drop_mouse_hold();
+            }
+        });
+        row.add_controller(g);
+    }
+
+    fn hold_row(&self, i: usize, key: Option<u32>) {
+        let held = {
+            let m = self.menu.borrow();
+            let Some(m) = m.as_ref() else { return };
+            match m.items.get(i).map(|it| &it.action) {
+                Some(Action::Run { run, confirm: Confirm::Hold }) => Some((m.id.clone(), run.clone())),
+                _ => None,
+            }
+        };
+        if let Some((id, run)) = held {
+            self.start_hold(&id, run, key, Some(i));
+        }
     }
 
     fn open_menu(self: &Rc<Self>, id: &str) {
@@ -1466,7 +1647,7 @@ impl Board {
             label: format!("{run_label}{}", guarded(v.confirm)),
             detail: String::new(),
             key: Some('\n'),
-            action: Action::Run { variant: None, params: BTreeMap::new(), clean: false, confirm: v.confirm },
+            action: Action::Run { run: RunArgs::default(), confirm: v.confirm },
             star: None,
             class: if v.confirm != Confirm::None { Some("danger") } else { None },
         });
@@ -1481,7 +1662,7 @@ impl Board {
                 label: format!("{}{}", var.label, guarded(var.confirm)),
                 detail: String::new(),
                 key: next_digit(),
-                action: Action::Run { variant: Some(var.name.clone()), params: BTreeMap::new(), clean: false, confirm: var.confirm },
+                action: Action::Run { run: RunArgs { variant: Some(var.name.clone()), ..Default::default() }, confirm: var.confirm },
                 star: None,
                 class: if var.confirm != Confirm::None { Some("danger") } else { None },
             });
@@ -1493,9 +1674,7 @@ impl Board {
                     detail: ago(now - h.at),
                     key: next_digit(),
                     action: Action::Run {
-                        variant: None,
-                        params: [(p.name.clone(), h.value.clone())].into(),
-                        clean: false,
+                        run: RunArgs { params: [(p.name.clone(), h.value.clone())].into(), ..Default::default() },
                         confirm: v.confirm,
                     },
                     star: Some((p.name.clone(), h.value.clone(), h.starred)),
@@ -1513,12 +1692,12 @@ impl Board {
         }
         if v.has_clean {
             items.push(MenuItem {
-                label: "Clean build".into(),
+                label: format!("Clean build{}", guarded(v.confirm)),
                 detail: String::new(),
                 key: Some('c'),
-                action: Action::Run { variant: None, params: BTreeMap::new(), clean: true, confirm: v.confirm },
+                action: Action::Run { run: RunArgs { clean: true, ..Default::default() }, confirm: v.confirm },
                 star: None,
-                class: None,
+                class: if v.confirm != Confirm::None { Some("danger") } else { None },
             });
         }
         if v.phase.active() {
@@ -1574,17 +1753,37 @@ impl Board {
         self.show_menu(id, &v.label, items, None);
     }
 
-    fn open_type_confirm(self: &Rc<Self>, id: &str, params: BTreeMap<String, String>, variant: Option<String>) {
+    fn open_type_confirm(self: &Rc<Self>, id: &str, run: RunArgs) {
         let Some(v) = self.task(id) else { return };
         let items = vec![MenuItem {
             label: v.description.clone(),
             detail: String::new(),
             key: None,
-            action: Action::Run { variant, params, clean: false, confirm: Confirm::Type },
+            action: Action::Run { run, confirm: Confirm::Type },
             star: None,
             class: Some("danger"),
         }];
         self.show_menu(id, &format!("Type \"{}\" to run {}", v.id, v.label), items, Some((v.id.clone(), None)));
+    }
+
+    /// A guarded run asked for from somewhere that can't be held down: one
+    /// row that can.
+    fn open_hold_confirm(self: &Rc<Self>, id: &str, run: RunArgs) {
+        let Some(v) = self.task(id) else { return };
+        let variant = run.variant.as_ref().and_then(|n| v.variants.iter().find(|x| x.name == *n)).map(|x| x.label.clone());
+        let mut what = variant.unwrap_or_else(|| if run.clean { "Clean build".into() } else { "Run".into() });
+        for (k, val) in &run.params {
+            what.push_str(&format!(" {k} {val}"));
+        }
+        let items = vec![MenuItem {
+            label: format!("{what} (hold)"),
+            detail: String::new(),
+            key: Some('\n'),
+            action: Action::Run { run, confirm: Confirm::Hold },
+            star: None,
+            class: Some("danger"),
+        }];
+        self.show_menu(id, &v.label, items, None);
     }
 
     fn menu_entry_done(self: &Rc<Self>, text: String) {
@@ -1603,7 +1802,7 @@ impl Board {
                 let confirm = self.task(&id).map(|v| v.confirm).unwrap_or_default();
                 let params: BTreeMap<String, String> = [(name, text.trim().to_string())].into();
                 self.close_menu();
-                self.run_with(&id, params, None, false, confirm);
+                self.run_with(&id, RunArgs { params, ..Default::default() }, confirm);
             }
             None => {
                 // Type-to-confirm.
@@ -1612,24 +1811,15 @@ impl Board {
                     return;
                 }
                 self.close_menu();
-                if let Some(Action::Run { variant, params, clean, .. }) = action {
-                    self.send(Request::Run { id, params, variant, clean });
+                if let Some(Action::Run { run, .. }) = action {
+                    self.run(&id, run);
                 }
             }
         }
     }
 
-    fn run_with(self: &Rc<Self>, id: &str, params: BTreeMap<String, String>, variant: Option<String>, clean: bool, confirm: Confirm) {
-        match confirm {
-            Confirm::None => self.send(Request::Run { id: id.to_string(), params, variant, clean }),
-            Confirm::Type => self.open_type_confirm(id, params, variant),
-            Confirm::Hold => {
-                self.toast("Guarded: hold the tile (or its letter) to run it", false);
-            }
-        }
-    }
-
-    fn menu_activate(self: &Rc<Self>, idx: usize) {
+    /// Picks a menu row; `key` is the one that is down.
+    fn menu_activate(self: &Rc<Self>, idx: usize, key: Option<u32>) {
         let (id, action) = {
             let m = self.menu.borrow();
             let Some(m) = m.as_ref() else { return };
@@ -1640,9 +1830,18 @@ impl Board {
             return;
         }
         match action {
-            Action::Run { variant, params, clean, confirm } => {
+            Action::Run { confirm: Confirm::Hold, .. } => {
+                let row = self.menu.borrow().as_ref().and_then(|m| m.list.row_at_index(idx as i32).map(|r| (m.list.clone(), r)));
+                if let Some((list, r)) = row {
+                    list.select_row(Some(&r));
+                }
+                if key.is_some() {
+                    self.hold_row(idx, key);
+                }
+            }
+            Action::Run { run, confirm } => {
                 self.close_menu();
-                self.run_with(&id, params, variant, clean, confirm);
+                self.run_with(&id, run, confirm);
             }
             Action::Custom(name) => {
                 let title = self.task(&id).map(|v| format!("{} {name}", v.label)).unwrap_or_default();
@@ -1690,8 +1889,7 @@ impl Board {
         let (id, star) = {
             let m = self.menu.borrow();
             let Some(m) = m.as_ref() else { return };
-            let idx = m.list.selected_row().map(|r| r.index() as usize).unwrap_or(0);
-            (m.id.clone(), m.items.get(idx).and_then(|i| i.star.clone()))
+            (m.id.clone(), m.items.get(m.selected()).and_then(|i| i.star.clone()))
         };
         if let Some((param, value, starred)) = star {
             self.send_quiet(Request::Star { id: id.clone(), param, value, starred: !starred });
@@ -1702,325 +1900,222 @@ impl Board {
 
     // ------------------------------------------------------------- keyboard
 
-    fn key_pressed(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+    fn key_pressed(self: &Rc<Self>, key: gdk::Key, code: u32, state: gdk::ModifierType) -> glib::Propagation {
         use glib::Propagation::{Proceed, Stop};
         if !self.visible.get() {
             return Proceed;
         }
-        let ch = key.to_unicode();
+        let fresh = self.held.borrow_mut().down(code);
+        let mods = Mods {
+            shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+            ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
+            alt: state.contains(gdk::ModifierType::ALT_MASK),
+            logo: state.intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK | gdk::ModifierType::HYPER_MASK),
+        };
+        let mods = Mods { shift: mods.shift || key == gdk::Key::ISO_Left_Tab, ..mods };
+        let ctx = Ctx {
+            page: self.page(),
+            focus: self.focus(),
+            line: self.line.root.is_visible(),
+            log_ready: self.log_guard.get().ready(Instant::now()),
+        };
+        let act = keys::act(ctx, translate(key), mods, fresh);
         if std::env::var_os("SWITCHYARD_DEBUG").is_some() {
-            let mode = match &*self.mode.borrow() {
-                Mode::Grid => "grid".to_string(),
-                Mode::Log(id) => format!("log {id}"),
-                Mode::Shelf => "shelf".to_string(),
-                Mode::History => "history".to_string(),
-                Mode::Strip(id) => format!("strip {id}"),
-                Mode::Inspection => "inspection".to_string(),
-            };
-            eprintln!(
-                "key {:?} state {:?} mode {mode} menu {} search {} page {:?}",
-                key.name(),
-                state,
-                self.menu.borrow().is_some(),
-                self.search_focused(),
-                self.stack.visible_child_name()
-            );
+            eprintln!("key {:?} state {state:?} fresh {fresh} {:?} {:?} -> {act:?}", key.name(), ctx.page, ctx.focus);
         }
-        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-        let esc = key == gdk::Key::Escape;
+        match act {
+            // The entries' own "activate" follows, after any input method.
+            Act::Text | Act::Submit => Proceed,
+            a => {
+                self.perform(a, Some(code));
+                Stop
+            }
+        }
+    }
 
-        if ctrl && key == gdk::Key::l && self.line.root.is_visible() {
-            self.line.toggle();
-            return Stop;
+    fn key_released(self: &Rc<Self>, code: u32) {
+        self.held.borrow_mut().up(&code);
+        if self.inspect.key_up(code) {
+            self.toast("Released early. Nothing changed.", false);
         }
+        let mine = self.hold.borrow().as_ref().is_some_and(|h| h.held_by(&code));
+        if mine {
+            self.released_early();
+        }
+    }
 
-        // Menus first.
-        if self.menu.borrow().is_some() {
-            let has_entry = self.menu.borrow().as_ref().is_some_and(|m| m.entry.is_some());
-            if esc {
-                self.close_menu();
-                return Stop;
-            }
-            if has_entry {
-                return Proceed;
-            }
-            let list = self.menu.borrow().as_ref().map(|m| m.list.clone()).unwrap();
-            let idx = list.selected_row().map(|r| r.index()).unwrap_or(0);
-            match key {
-                gdk::Key::Down | gdk::Key::j => {
-                    if let Some(r) = list.row_at_index(idx + 1) {
-                        list.select_row(Some(&r));
-                    }
-                    return Stop;
-                }
-                gdk::Key::Up | gdk::Key::k => {
-                    if idx > 0 {
-                        if let Some(r) = list.row_at_index(idx - 1) {
-                            list.select_row(Some(&r));
-                        }
-                    }
-                    return Stop;
-                }
-                gdk::Key::Return | gdk::Key::KP_Enter => {
-                    self.menu_activate(idx as usize);
-                    return Stop;
-                }
-                _ => {}
-            }
-            if ch == Some('s') {
-                self.menu_star();
-                return Stop;
-            }
-            if let Some(c) = ch {
-                let pos = self.menu.borrow().as_ref().and_then(|m| m.items.iter().position(|i| i.key == Some(c)));
-                if let Some(p) = pos {
-                    self.menu_activate(p);
-                }
-            }
-            return Stop;
+    fn focus(&self) -> Focus {
+        match self.menu.borrow().as_ref() {
+            Some(m) if m.entry.is_some() => Focus::Entry,
+            Some(_) => Focus::Menu,
+            None if self.search_focused() => Focus::Filter,
+            None => Focus::Page,
         }
+    }
 
-        // The filter box.
-        if self.search_focused() {
-            match key {
-                gdk::Key::Escape => {
-                    if self.search.text().is_empty() {
-                        GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
-                    } else {
-                        self.search.set_text("");
-                    }
-                    return Stop;
+    /// Carries out what a key asked for; `key` is the one that is down.
+    fn perform(self: &Rc<Self>, act: Act, key: Option<u32>) {
+        match act {
+            Act::Nothing | Act::Text | Act::Submit => {}
+            Act::ToggleLine => self.line.toggle(),
+            Act::CopySelection => match self.log.selection() {
+                Some(text) => {
+                    self.window.clipboard().set_text(&text);
+                    self.toast("Copied the selection", false);
                 }
-                gdk::Key::Down | gdk::Key::Tab => {
-                    GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
-                    if *self.mode.borrow() == Mode::Shelf {
-                        self.shelf_list.grab_focus();
-                    } else {
-                        self.move_selection(0, true);
-                    }
-                    return Stop;
-                }
-                _ => return Proceed,
-            }
-        }
-
-        let mode = self.mode.borrow().clone();
-        if let Mode::Log(_) = mode {
-            match key {
-                gdk::Key::Escape => self.log_key('\u{1b}'),
-                gdk::Key::Page_Down | gdk::Key::space => self.log.scroll_by(0.9),
-                gdk::Key::Page_Up => self.log.scroll_by(-0.9),
-                gdk::Key::Down | gdk::Key::j => self.log.scroll_by(0.15),
-                gdk::Key::Up | gdk::Key::k => self.log.scroll_by(-0.15),
-                _ => {
-                    if let Some(c) = ch {
-                        if "yerfat".contains(c) {
-                            self.log_key(c);
-                        }
-                    }
+                None => self.toast("Nothing is selected. y copies the error or the end of the log.", false),
+            },
+            Act::MenuClose => self.close_menu(),
+            Act::MenuMove(d) => self.menu_move(d),
+            Act::MenuPick => {
+                let i = self.menu.borrow().as_ref().map(|m| m.selected());
+                if let Some(i) = i {
+                    self.menu_activate(i, key);
                 }
             }
-            return Stop;
-        }
-
-        if let Mode::Strip(_) = mode {
-            match key {
-                gdk::Key::Escape | gdk::Key::BackSpace => {
-                    self.set_mode(Mode::History);
-                    self.render_footer();
-                }
-                gdk::Key::Left | gdk::Key::h => self.history.step_run(-1),
-                gdk::Key::Right | gdk::Key::l if key == gdk::Key::Right => self.history.step_run(1),
-                _ => {
-                    if let Some(r) = self.history.selected_run() {
-                        use crate::historyview::Action;
-                        match ch {
-                            Some('r') => self.history_action(Action::Replay(r)),
-                            Some('l') => self.history_action(Action::OpenLog(r)),
-                            Some('y') => self.history_action(Action::CopyError(r)),
-                            _ => {}
-                        }
-                    }
+            Act::MenuKey(c) => {
+                let i = self.menu.borrow().as_ref().and_then(|m| m.items.iter().position(|i| i.key == Some(c)));
+                if let Some(i) = i {
+                    self.menu_activate(i, key);
                 }
             }
-            return Stop;
-        }
-        if mode == Mode::History && !esc {
-            match key {
-                gdk::Key::Down | gdk::Key::j => self.history.move_sel(1),
-                gdk::Key::Up | gdk::Key::k => self.history.move_sel(-1),
-                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
-                    let i = self.history.selected.get();
-                    self.history.toggle(i);
-                }
-                gdk::Key::o | gdk::Key::Right => {
-                    if let Some(t) = self.history.selected_task() {
-                        self.open_strip(&t);
-                    }
-                }
-                gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {}
-                _ => return Stop,
+            Act::MenuStar => self.menu_star(),
+            Act::FocusFilter => {
+                self.search.grab_focus();
             }
-            if !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
-                return Stop;
+            Act::FilterWith(c) => {
+                self.search.grab_focus();
+                self.search.set_text(&c.to_string());
+                self.search.set_position(-1);
             }
-        }
-
-        if mode == Mode::Inspection {
-            if esc {
-                if self.search.text().is_empty() && !self.inspect.clear_tag() && !self.inspect.cancel_hold() {
-                    self.hide();
+            Act::FilterBack => {
+                if self.search.text().is_empty() {
+                    self.leave_filter();
                 } else {
                     self.search.set_text("");
                 }
-                return Stop;
             }
-            match key {
-                gdk::Key::Down | gdk::Key::j => self.inspect.move_sel(1),
-                gdk::Key::Up | gdk::Key::k => self.inspect.move_sel(-1),
-                gdk::Key::Page_Down => self.inspect.move_sel(8),
-                gdk::Key::Page_Up => self.inspect.move_sel(-8),
-                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => self.inspect.toggle(),
-                gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::slash => {}
-                _ => {
-                    match ch {
-                        Some('#') => {
-                            self.search.grab_focus();
-                            self.search.set_text("#");
-                            self.search.set_position(-1);
-                        }
-                        Some('t') | Some('e') => {
-                            if let Some(dir) = self.inspect.selected_dir() {
-                                use crate::inspectview::Action;
-                                self.inspect_action(if ch == Some('t') { Action::Terminal(dir) } else { Action::Editor(dir) });
-                            }
-                        }
-                        Some('r') => self.send(Request::InspectRefresh),
-                        Some(c) if c.is_ascii_digit() && c != '0' => self.select_tab(c as usize - '1' as usize),
-                        Some(c) => {
-                            self.inspect.key_down(c);
-                        }
-                        None => {}
-                    }
-                    return Stop;
+            Act::FilterDown => {
+                self.leave_filter();
+                if self.page() == Page::Grid && self.selected_pos().is_none() {
+                    self.select(0);
                 }
             }
-            if !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::slash) {
-                return Stop;
-            }
-        }
-
-        if esc {
-            if !self.search.text().is_empty() {
-                self.search.set_text("");
-            } else {
-                self.hide();
-            }
-            return Stop;
-        }
-        match key {
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+            Act::Back => self.back(),
+            Act::NextTab | Act::PrevTab => {
                 let kinds = self.tab_kinds();
                 let n = kinds.len().max(1);
                 let cur = kinds.iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-                let back = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
-                let next = if back { (cur + n - 1) % n } else { (cur + 1) % n };
-                self.select_tab(next);
-                return Stop;
+                self.select_tab(if act == Act::PrevTab { (cur + n - 1) % n } else { (cur + 1) % n });
             }
-            gdk::Key::slash => {
-                self.search.grab_focus();
-                return Stop;
-            }
-            _ => {}
-        }
-        if mode == Mode::Shelf {
-            match ch {
-                Some('m') => {
-                    let idx = self.shelf_list.selected_row().map(|r| r.index()).unwrap_or(-1);
-                    let row = self.shelf_rows.borrow().get(idx.max(0) as usize).cloned();
-                    if let Some(ShelfRow::Tool(name)) = row {
-                        self.send(Request::Open { what: OpenWhat::Man, id: None, file: None, line: None, tool: Some(name), dir: None });
-                        self.hide();
-                    }
-                    return Stop;
+            Act::Tab(i) => self.select_tab(i),
+            Act::Move(m) => {
+                let next = grid::step(self.selected_pos(), self.order.borrow().len(), self.columns(), m);
+                if let Some(i) = next {
+                    self.select(i);
                 }
-                Some(c) if c.is_ascii_alphanumeric() && !ctrl => {
-                    self.search.grab_focus();
-                    self.search.set_text(&c.to_string());
-                    self.search.set_position(-1);
-                    return Stop;
+            }
+            Act::RunSelected => {
+                // Nothing selected, nothing to run.
+                let id = self.selected.borrow().clone();
+                if let Some(id) = id {
+                    self.activate(&id, key);
                 }
-                _ => {}
             }
-            return Proceed;
-        }
-
-        // Grid.
-        match key {
-            gdk::Key::Right | gdk::Key::l if key == gdk::Key::Right => return self.move_selection(1, false),
-            gdk::Key::Left => return self.move_selection(-1, false),
-            gdk::Key::Down => return self.move_selection(self.columns() as i32, false),
-            gdk::Key::Up => return self.move_selection(-(self.columns() as i32), false),
-            gdk::Key::Return | gdk::Key::KP_Enter => {
-                self.activate_selected();
-                return Stop;
-            }
-            gdk::Key::space | gdk::Key::Menu => {
-                let i = self.selected.get().unwrap_or(0);
-                let id = self.order.borrow().get(i).cloned();
+            Act::MenuSelected => {
+                let id = self.selected.borrow().clone();
                 if let Some(id) = id {
                     self.open_menu(&id);
                 }
-                return Stop;
             }
-            _ => {}
+            Act::Hint(c) | Act::HintMenu(c) => {
+                let id = self.hints.borrow().iter().find(|(h, _)| *h == c).map(|(_, id)| id.clone());
+                match id {
+                    Some(id) if matches!(act, Act::HintMenu(_)) => self.open_menu(&id),
+                    Some(id) => self.activate(&id, key),
+                    None => {}
+                }
+            }
+            Act::ListMove(d) => match self.page() {
+                Page::Shelf => self.shelf_move(d),
+                Page::History => self.history.move_sel(d),
+                Page::Inspection => {
+                    self.inspect.cancel_hold();
+                    self.inspect.move_sel(d);
+                }
+                _ => {}
+            },
+            Act::Toggle => {
+                self.leave_filter();
+                match self.page() {
+                    Page::History => self.history.toggle_selected(),
+                    Page::Inspection => self.inspect.toggle(),
+                    _ => {}
+                }
+            }
+            Act::OpenRuns => {
+                if let Some(t) = self.history.selected_task() {
+                    self.open_strip(&t);
+                }
+            }
+            Act::StepRun(d) => self.history.step_run(d),
+            Act::RunKey(c) => {
+                use crate::historyview::Action;
+                if let Some(r) = self.history.selected_run() {
+                    self.history_action(match c {
+                        'r' => Action::Replay(r),
+                        'l' => Action::OpenLog(r),
+                        _ => Action::CopyError(r),
+                    });
+                }
+            }
+            Act::ShelfRun | Act::ShelfMan => {
+                let i = self.shelf_list.selected_row().map(|r| r.index());
+                if let Some(i) = i {
+                    self.activate_shelf_row(i, act == Act::ShelfMan);
+                }
+            }
+            Act::InspectHold(c) => {
+                if let Some(code) = key {
+                    self.inspect.key_down(c, code);
+                }
+            }
+            Act::InspectOpen(c) => {
+                use crate::inspectview::Action;
+                if let Some(dir) = self.inspect.selected_dir() {
+                    self.inspect_action(if c == 't' { Action::Terminal(dir) } else { Action::Editor(dir) });
+                }
+            }
+            Act::InspectRefresh => self.send(Request::InspectRefresh),
+            Act::LogScroll(p) => self.log.scroll_by(p),
+            Act::LogKey(c) => self.log_key(c),
         }
-        if let Some(c) = ch {
-            if c.is_ascii_digit() && c != '0' {
-                self.select_tab(c as usize - '1' as usize);
-                return Stop;
-            }
-            let lower = c.to_ascii_lowercase();
-            let target = self.hints.borrow().iter().find(|(h, _)| *h == lower).map(|(_, id)| id.clone());
-            if let Some(id) = target {
-                if c.is_ascii_uppercase() || state.contains(gdk::ModifierType::SHIFT_MASK) {
-                    self.open_menu(&id);
-                    return Stop;
-                }
-                if self.hold.borrow().as_ref().is_some_and(|h| h.id == id) || self.spent_key.get() == Some(lower) {
-                    return Stop; // key repeat while holding, or after the hold fired
-                }
-                let v = self.task(&id);
-                if let Some(v) = v {
-                    if v.confirm == Confirm::Hold && !matches!(v.phase, Phase::Failed | Phase::Seen) {
-                        self.start_hold(&id, Some(lower), BTreeMap::new(), None);
-                    } else {
-                        self.activate(&id);
-                    }
-                }
-                return Stop;
-            }
-        }
-        Stop
     }
 
-    fn key_released(self: &Rc<Self>, key: gdk::Key) {
-        let Some(c) = key.to_unicode().map(|c| c.to_ascii_lowercase()) else { return };
-        if *self.mode.borrow() == Mode::Inspection {
-            if self.inspect.key_up(c) {
-                self.toast("Released early. Nothing changed.", false);
-            }
-            return;
+    /// Escape on the page: one step out.
+    fn back(self: &Rc<Self>) {
+        match self.page() {
+            Page::Log => self.log_key('\u{1b}'),
+            Page::Strip => self.set_mode(Mode::History),
+            _ if !self.search.text().is_empty() => self.search.set_text(""),
+            Page::Inspection if self.inspect.cancel_hold() || self.inspect.clear_tag() => {}
+            _ => self.hide(),
         }
-        if self.spent_key.get() == Some(c) {
-            self.spent_key.set(None);
-            return;
+    }
+
+    fn menu_move(&self, d: i32) {
+        // A row stops being held when it stops being the selected one.
+        if self.hold.borrow().is_some() {
+            self.released_early();
         }
-        let id = self.hold.borrow().as_ref().filter(|h| h.key == Some(c)).map(|h| h.id.clone());
-        if let Some(id) = id {
-            self.cancel_hold(&id);
+        {
+            let m = self.menu.borrow();
+            let Some(m) = m.as_ref() else { return };
+            let Some(r) = m.list.row_at_index((m.selected() as i32 + d).max(0)) else { return };
+            m.list.select_row(Some(&r));
+            reveal(&m.scroller, &r, &m.list);
         }
+        self.render_footer();
     }
 
     /// The entry's focus sits on its inner text widget, not the entry itself.
@@ -2031,28 +2126,73 @@ impl Board {
         }
     }
 
+    /// How many tiles a row really holds.
     fn columns(&self) -> usize {
-        let w = self.flow.width().max(1) as usize;
-        (w / 140).clamp(2, 4)
+        let mut tops = vec![];
+        let mut c = self.flow.first_child();
+        while let Some(w) = c {
+            if let Some(b) = w.compute_bounds(&self.flow) {
+                tops.push(b.y() as f64);
+            }
+            c = w.next_sibling();
+        }
+        grid::columns(tops)
     }
 
-    fn move_selection(&self, delta: i32, reset: bool) -> glib::Propagation {
-        let n = self.order.borrow().len() as i32;
-        if n == 0 {
-            return glib::Propagation::Stop;
-        }
-        let cur = self.selected.get().map(|s| s as i32);
-        let next = match (cur, reset) {
-            (_, true) | (None, _) => 0,
-            (Some(c), _) => (c + delta).clamp(0, n - 1),
-        };
-        self.selected.set(Some(next as usize));
-        for (i, id) in self.order.borrow().iter().enumerate() {
-            if let Some(t) = self.tiles.borrow().get(id) {
-                t.set_selected(i as i32 == next);
+    fn selected_pos(&self) -> Option<usize> {
+        let sel = self.selected.borrow();
+        let id = sel.as_ref()?;
+        self.order.borrow().iter().position(|o| o == id)
+    }
+
+    /// Selects a tile and scrolls it into view.
+    fn select(&self, i: usize) {
+        let Some(id) = self.order.borrow().get(i).cloned() else { return };
+        let tiles = self.tiles.borrow();
+        for o in self.order.borrow().iter() {
+            if let Some(t) = tiles.get(o) {
+                t.set_selected(*o == id);
             }
         }
-        glib::Propagation::Stop
+        if let Some(t) = tiles.get(&id) {
+            reveal(&self.grid_scroller, t.widget(), &self.flow);
+        }
+        *self.selected.borrow_mut() = Some(id);
+    }
+}
+
+/// Scrolls `scroller` so `w`, somewhere in `content`, is in view.
+pub fn reveal(scroller: &gtk::ScrolledWindow, w: &impl IsA<gtk::Widget>, content: &impl IsA<gtk::Widget>) {
+    let Some(b) = w.compute_bounds(content) else { return };
+    let adj = scroller.vadjustment();
+    let (top, bottom) = (b.y() as f64, (b.y() + b.height()) as f64);
+    adj.set_value(grid::reveal(adj.value(), adj.page_size(), top, bottom));
+}
+
+/// Whether a gesture's pointer is over the widget it started on.
+pub fn inside(g: &gtk::GestureClick, seq: Option<&gdk::EventSequence>) -> bool {
+    let (Some((x, y)), Some(w)) = (g.point(seq), g.widget()) else { return false };
+    w.contains(x, y)
+}
+
+fn translate(key: gdk::Key) -> Key {
+    use gdk::Key as K;
+    match key {
+        K::Up | K::KP_Up => Key::Up,
+        K::Down | K::KP_Down => Key::Down,
+        K::Left | K::KP_Left => Key::Left,
+        K::Right | K::KP_Right => Key::Right,
+        K::Page_Up | K::KP_Page_Up => Key::PageUp,
+        K::Page_Down | K::KP_Page_Down => Key::PageDown,
+        K::Return | K::KP_Enter | K::ISO_Enter => Key::Enter,
+        K::Escape => Key::Escape,
+        K::Tab | K::ISO_Left_Tab => Key::Tab,
+        K::space | K::Menu => Key::Space,
+        K::BackSpace => Key::Backspace,
+        k => match k.to_unicode().filter(|c| !c.is_control()) {
+            Some(c) => Key::Char(c.to_lowercase().next().unwrap_or(c)),
+            None => Key::Other,
+        },
     }
 }
 

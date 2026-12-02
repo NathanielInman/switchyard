@@ -136,6 +136,14 @@ pub struct Episode {
     pub ended: f64,
 }
 
+impl Episode {
+    /// Names the episode while runs are added to the feed: its task and its
+    /// first run.
+    pub fn key(&self) -> String {
+        format!("{}#{}", self.task, self.runs.iter().min().copied().unwrap_or(0))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Day {
     pub label: String,

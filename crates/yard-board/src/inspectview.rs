@@ -32,7 +32,8 @@ struct Hold {
     dir: String,
     kind: ActionKind,
     started: Instant,
-    key: Option<char>,
+    /// The keycode being held; none for the mouse.
+    key: Option<u32>,
     bar: gtk::ProgressBar,
 }
 
@@ -145,8 +146,6 @@ pub struct InspectView {
     expanded: RefCell<Option<String>>,
     rows: RefCell<Vec<(gtk::Box, Repo)>>,
     hold: RefCell<Option<Hold>>,
-    /// A key whose hold already fired; its repeats are ignored until release.
-    spent: Cell<Option<char>>,
     on_action: RefCell<Option<Rc<dyn Fn(Action)>>>,
 }
 
@@ -185,7 +184,6 @@ impl InspectView {
             expanded: RefCell::new(None),
             rows: RefCell::new(vec![]),
             hold: RefCell::new(None),
-            spent: Cell::new(None),
             on_action: RefCell::new(None),
         })
     }
@@ -202,7 +200,12 @@ impl InspectView {
     }
 
     pub fn set_data(self: &Rc<Self>, d: InspectionData) {
+        // The selection follows its repo, wherever the list puts it now.
+        let dir = self.selected_dir();
         *self.data.borrow_mut() = Some(d);
+        if let Some(i) = self.visible().iter().position(|r| Some(&r.dir) == dir.as_ref()) {
+            self.selected.set(i);
+        }
         self.render();
     }
 
@@ -565,9 +568,16 @@ impl InspectView {
         let w = Rc::downgrade(self);
         let dir = r.dir.clone();
         let bar2 = bar.clone();
+        press.set_button(1);
         press.connect_pressed(move |_, _, _, _| {
             if let Some(v) = w.upgrade() {
                 v.start_hold(&dir, kind, None, bar2.clone());
+            }
+        });
+        let w = Rc::downgrade(self);
+        press.connect_update(move |g, seq| {
+            if let Some(v) = w.upgrade().filter(|_| !crate::board::inside(g, seq)) {
+                v.cancel_hold();
             }
         });
         let w = Rc::downgrade(self);
@@ -586,7 +596,7 @@ impl InspectView {
         b
     }
 
-    fn start_hold(&self, dir: &str, kind: ActionKind, key: Option<char>, bar: gtk::ProgressBar) {
+    fn start_hold(&self, dir: &str, kind: ActionKind, key: Option<u32>, bar: gtk::ProgressBar) {
         *self.hold.borrow_mut() = Some(Hold { dir: dir.to_string(), kind, started: Instant::now(), key, bar });
     }
 
@@ -605,6 +615,12 @@ impl InspectView {
         let fired = {
             let hold = self.hold.borrow();
             let Some(h) = hold.as_ref() else { return };
+            // The rows were redrawn under the hold: it has no button any more.
+            if h.bar.root().is_none() {
+                drop(hold);
+                self.cancel_hold();
+                return;
+            }
             let p = (h.started.elapsed().as_secs_f64() * 1000.0 / HOLD_MS).min(1.0);
             h.bar.set_fraction(p);
             p >= 1.0
@@ -612,42 +628,31 @@ impl InspectView {
         if fired {
             if let Some(h) = self.hold.borrow_mut().take() {
                 h.bar.set_fraction(0.0);
-                self.spent.set(h.key);
                 self.act(Action::Act(h.dir, h.kind));
             }
         }
     }
 
     /// An action key went down: starts the hold for the open card's action.
-    /// Returns false when no open card has an action on that key.
-    pub fn key_down(&self, c: char) -> bool {
-        if self.spent.get() == Some(c) || self.hold.borrow().as_ref().is_some_and(|h| h.key == Some(c)) {
-            return true;
-        }
+    pub fn key_down(&self, c: char, code: u32) {
         let rows = self.rows.borrow();
-        let Some((row, repo)) = rows.get(self.selected.get()) else { return false };
+        let Some((row, repo)) = rows.get(self.selected.get()) else { return };
         if self.expanded.borrow().as_deref() != Some(repo.dir.as_str()) {
-            return false;
+            return;
         }
-        let Some(idx) = repo.actions.iter().position(|a| a.key == c) else { return false };
+        let Some(idx) = repo.actions.iter().position(|a| a.key == c) else { return };
         // The action's bar is the progress bar inside its button, in order.
         let mut bars = vec![];
         collect_bars(row.upcast_ref(), &mut bars);
-        let Some(bar) = bars.get(idx).cloned() else { return false };
-        self.start_hold(&repo.dir, repo.actions[idx].kind, Some(c), bar);
-        true
+        if let Some(bar) = bars.get(idx).cloned() {
+            self.start_hold(&repo.dir, repo.actions[idx].kind, Some(code), bar);
+        }
     }
 
-    /// A key came up: a hold on it ends early, a spent key is ready again.
-    pub fn key_up(&self, c: char) -> bool {
-        if self.spent.get() == Some(c) {
-            self.spent.set(None);
-            return false;
-        }
-        if self.hold.borrow().as_ref().is_some_and(|h| h.key == Some(c)) {
-            return self.cancel_hold();
-        }
-        false
+    /// A key came up. Returns true when that ended a hold early.
+    pub fn key_up(&self, code: u32) -> bool {
+        let mine = self.hold.borrow().as_ref().is_some_and(|h| h.key == Some(code));
+        mine && self.cancel_hold()
     }
 
     pub fn toggle(self: &Rc<Self>) {

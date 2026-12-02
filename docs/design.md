@@ -993,22 +993,55 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 |---|---|---|
 | Grid | letter hint | run that tile (hold it for guarded tasks) |
 | Grid | Shift + hint | open that tile's variants |
-| Grid | arrows, Enter | move, run the selected tile |
+| Grid | arrows, Enter | move, run the selected tile (hold Enter for guarded tasks) |
 | Grid | Space | variants for the selected tile |
-| Grid | `/` | filter |
-| Grid | Tab, Shift+Tab, 1-9 | switch tabs |
+| Every tab | `/` | filter (not in a task's strip) |
+| Every tab | Tab, Shift+Tab, 1-9 | switch tabs |
+| Filter | Enter | what Enter does on the tab: run the outlined tile or Shelf row, open the selected episode or repo |
+| Filter | Down | leave the filter for the tab (in the Shelf: move) |
+| Menu | arrows or `j` `k`, Enter | move, choose; hold Enter (or the row's own key, or the mouse on it) for a guarded row |
+| Menu | its keys, `s` | choose that row; star the selected parameter value |
 | Any | ctrl+l | switch the main line between train and timeline |
-| Log | `y` | copy the error with context |
+| Log | `y` | copy the error with context, else the end of the log |
+| Log | ctrl+c | copy the text selected with the mouse |
 | Log | `e` | open the error location in the editor |
 | Log | `r` | run again |
 | Log | `f` | follow output |
 | Log | `a` | acknowledge (clear the red lamp) |
-| Inspection | arrows, Enter | move, open the selected row's details |
-| Inspection | `/`, `#` | filter by name, by tag (`#` on the Linux board; type it after `/` in the tray) |
+| Log | `t` | the log in a terminal |
+| Log | arrows, Page Up, Page Down, Space | scroll |
+| History | arrows or `j` `k`, Enter | move, expand the selected episode |
+| History | `o` or Right | open the selected task's runs |
+| Strip | Left, Right | step through runs |
+| Strip | `r`, `l`, `y` | replay the run, open its log, copy its error |
+| Shelf | arrows, Enter | move, run the selected task or tool |
+| Shelf | Shift+Enter | the selected tool's man page |
+| Shelf | any letter | filter, starting with it |
+| Inspection | arrows or `j` `k`, Enter | move, open the selected row's details |
+| Inspection | `#` | filter by tag |
 | Inspection | `w`, `b` | hold to remove merged worktrees or delete merged branches (the open card's) |
 | Inspection | `t`, `e` | terminal or editor in the selected repo |
 | Inspection | `r` | read every repo again |
 | Any | Esc | back, then close |
+
+Both boards take the table from `yard_core::keys`, which also says:
+
+- A key acts once per press. Only moving, scrolling and typing repeat.
+- With Ctrl, Alt or Super down a letter does nothing but ctrl+l and, in a log,
+  ctrl+c. Shift, not the letter's case, opens variants, so Caps Lock changes
+  nothing.
+- Enter with nothing selected runs nothing. The selection is a task's, stays
+  with it when the grid changes, and is scrolled into view.
+- A log that opened by itself (opening the board on a fresh failure, or a
+  press on a tile that failed within the last two seconds) ignores its letters
+  for 600 ms, so a finger aimed at the grid acknowledges nothing.
+
+A mouse press runs its tile when the left button comes up over it without
+having left it; right opens the variants and the middle button does nothing. A
+hold ends when its key or button comes up, the pointer leaves, the tab or page
+changes, a menu opens, or the board hides or loses the keyboard. A guarded run
+asked for where there is nothing to hold (the recent strip, a Shelf row, a
+replay, a typed parameter) opens a menu with one row that can be held.
 
 ## Security notes
 

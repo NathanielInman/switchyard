@@ -319,10 +319,10 @@ impl Guard {
 /// The footer's key list for a page. The log's is its file, so it has none.
 pub fn footer(page: Page, line: bool) -> &'static str {
     match page {
-        Page::Grid if line => "a-z run   ⇧ variants   / filter   ^l line view   tab next   esc close",
-        Page::Grid => "a-z run   ⇧ variants   / filter   tab next   esc close",
+        Page::Grid if line => "a-z run   shift variants   / filter   ^l line view   tab next   esc close",
+        Page::Grid => "a-z run   shift variants   / filter   tab next   esc close",
         Page::Log => "",
-        Page::Shelf => "↑↓ move   ↵ run   ⇧↵ man page   type to filter   tab next   esc close",
+        Page::Shelf => "↑↓ move   ↵ run   shift ↵ man page   type to filter   tab next   esc close",
         Page::History => "↑↓ move   ↵ expand   o open runs   / filter   tab next   esc close",
         Page::Inspection => "↑↓ move   ↵ open   w b hold to clear   t terminal   e editor   / filter   # tag   esc close",
         Page::Strip => "←→ runs   r replay   l log   y copy error   esc back",

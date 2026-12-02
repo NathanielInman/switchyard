@@ -123,7 +123,6 @@ entry.search:focus-within { border-color: @yard_accent; }
   transition: background-color 250ms, border-color 350ms;
 }
 .tile:hover { background: @yard_tile_hover; }
-.tile.selected { border-color: @yard_accent; }
 .tile.failed, .tile.seen {
   border-color: alpha(@yard_stop, 0.55);
   background: shade(mix(@yard_tile, @yard_stop, 0.10), 1.0);
@@ -164,6 +163,9 @@ entry.search:focus-within { border-color: @yard_accent; }
 .tile .place.unknown, .tile .place.never { color: @yard_dim; }
 .tile.target-behind:not(.selected) { border-color: alpha(@yard_caution, 0.7); }
 .tile.target-failed:not(.selected) { border-color: alpha(@yard_stop, 0.7); }
+
+/* Last, so the selection shows on a tile in any state. */
+.tile.selected { border-color: @yard_accent; box-shadow: 0 0 0 1px @yard_accent; }
 
 .lamp { color: @yard_idle; }
 .lamp.failed, .lamp.seen { color: @yard_stop; }
@@ -319,5 +321,5 @@ button.insp-tag.active { background: @yard_tile_hover; color: @yard_fg; border-c
 .hist-stat .v.bad { color: @yard_stop; }
 .insp-act { border: 1px solid alpha(@yard_caution, 0.5); border-radius: 7px; padding: 2px 9px 3px 9px; color: @yard_caution; }
 .insp-act:hover { background: alpha(@yard_caution, 0.08); }
-progressbar.insp-hold trough { min-height: 2px; background: transparent; border: none; }
-progressbar.insp-hold progress { min-height: 2px; background: @yard_caution; border: none; border-radius: 1px; }
+progressbar.hold trough, progressbar.insp-hold trough { min-height: 2px; background: transparent; border: none; }
+progressbar.hold progress, progressbar.insp-hold progress { min-height: 2px; background: @yard_caution; border: none; border-radius: 1px; }

@@ -269,6 +269,13 @@ impl LogView {
         self.tail.borrow().error().is_some()
     }
 
+    /// The text selected with the mouse.
+    pub fn selection(&self) -> Option<String> {
+        let buf = self.text.buffer();
+        let (a, b) = buf.selection_bounds()?;
+        Some(buf.text(&a, &b, false).to_string())
+    }
+
     pub fn scroll_by(&self, pages: f64) {
         let adj = self.scroller.vadjustment();
         adj.set_value((adj.value() + adj.page_size() * pages).clamp(0.0, adj.upper() - adj.page_size()));

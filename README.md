@@ -148,7 +148,7 @@ cargo build && examples/demo/run-demo.sh
 | **Inspection** | Optional: add `[inspection]` with `roots = ["~/code/*"]` and a tab lists every repo there with one lamp and the thing that most needs you: commits on no remote, old uncommitted work, merged worktrees and branches, bots committing to your repos. A card shows churn and bug hotspots, monthly rhythm, who writes the code and build output size, and holding <kbd>w</kbd> or <kbd>b</kbd> clears merged worktrees or branches. Tags from each remote (`github`, your org) filter the list. `yard inspect` prints the same in a terminal. |
 | **Anchoring** | Reads the bar's position and your click from Hyprland's IPC, so the panel grows out of the icon on any edge. Falls back to a centered panel elsewhere. |
 | **Variants** | Hold a tile (or <kbd>Shift</kbd> + its letter) for its variants: clean build, typed parameters with history (rerun yesterday's branch), open the log, open in your editor, a terminal in the repo, copy the exact command. |
-| **Guarded tasks** | `confirm = "hold"` makes a task fire only after a 1.2 second hold. `confirm = "type"` asks you to type its name. For deploys that drop users. |
+| **Guarded tasks** | `confirm = "hold"` makes a task fire only after a 1.2 second hold, of its tile, its letter or a row of its variants. `confirm = "type"` asks you to type its name. For deploys that drop users. |
 | **Keyboard** | Open it with a keybind and every tile has a letter. Two keystrokes run anything. `/` filters across all tabs, ranked by how often and how recently you used each task. |
 | **Survives restarts** | Every phase runs in a systemd transient unit. Restarting your bar or the daemon never kills a running app or dev server, and the daemon picks running tasks back up. |
 | **Runtime watch rules** | Regexes on a running task's output raise throttled notifications, for errors that only show up 20 minutes in. |
@@ -334,14 +334,17 @@ Switchyard tasks to a repo.
 | letter | run that tile | |
 | <kbd>Shift</kbd> + letter | its variants | |
 | <kbd>/</kbd> | filter | |
+| arrows, <kbd>Enter</kbd> | move, run the selected tile | scroll |
 | <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>9</kbd> | switch tabs | |
 | <kbd>ctrl</kbd>+<kbd>l</kbd> | main line: train or timeline | |
 | <kbd>y</kbd> | | copy the error with context |
+| <kbd>ctrl</kbd>+<kbd>c</kbd> | | copy the selected text |
 | <kbd>e</kbd> | | open the error in your editor |
 | <kbd>r</kbd> | | run again |
 | <kbd>a</kbd> | | acknowledge |
 | <kbd>o</kbd> (History) | open a task's runs | |
 | <kbd>←</kbd> <kbd>→</kbd> (a strip) | step through runs; <kbd>r</kbd> replay, <kbd>l</kbd> its log | |
+| letters, <kbd>Shift</kbd>+<kbd>Enter</kbd> (Shelf) | filter it; the selected tool's man page | |
 | <kbd>w</kbd> <kbd>b</kbd> (Inspection) | hold to clear an open repo's merged worktrees or branches | |
 | <kbd>t</kbd> <kbd>e</kbd> (Inspection) | a terminal or your editor in the selected repo | |
 | <kbd>Esc</kbd> | close | back |

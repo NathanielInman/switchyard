@@ -115,11 +115,13 @@ pub struct HistoryView {
     strip_area: gtk::DrawingArea,
     card: gtk::Box,
     pub data: RefCell<Option<HistoryData>>,
-    expanded: RefCell<BTreeSet<usize>>,
-    pub selected: Cell<usize>,
+    /// Episodes by their key, since a new run shifts every place in the feed.
+    expanded: RefCell<BTreeSet<String>>,
+    selected: RefCell<Option<String>>,
     rows: RefCell<Vec<(gtk::Box, Episode)>>,
     pub strip_task: RefCell<Option<String>>,
-    pub strip_sel: Cell<Option<usize>>,
+    /// The selected run's number.
+    strip_sel: Cell<Option<u64>>,
     on_action: RefCell<Option<Rc<dyn Fn(Action)>>>,
 }
 
@@ -173,7 +175,7 @@ impl HistoryView {
             card,
             data: RefCell::new(None),
             expanded: RefCell::new(BTreeSet::new()),
-            selected: Cell::new(0),
+            selected: RefCell::new(None),
             rows: RefCell::new(vec![]),
             strip_task: RefCell::new(None),
             strip_sel: Cell::new(None),
@@ -222,8 +224,7 @@ impl HistoryView {
         *self.data.borrow_mut() = Some(d);
         self.render_feed();
         if self.strip_task.borrow().is_some() {
-            let n = self.strip_runs().len();
-            let sel = self.strip_sel.get().filter(|s| *s < n).or(n.checked_sub(1));
+            let sel = self.strip_pos().or(self.strip_runs().len().checked_sub(1));
             self.select_run(sel);
         }
     }
@@ -282,22 +283,20 @@ impl HistoryView {
             return;
         }
         let mut rows = vec![];
-        let mut idx = 0usize;
         for (day, eps) in self.episodes() {
             let l = label(&day, "hist-day");
             self.feed.append(&l);
             for e in eps {
-                let row = self.episode_row(&e, idx);
+                let row = self.episode_row(&e);
                 self.feed.append(&row);
                 rows.push((row, e));
-                idx += 1;
             }
         }
         *self.rows.borrow_mut() = rows;
         self.highlight();
     }
 
-    fn episode_row(self: &Rc<Self>, e: &Episode, idx: usize) -> gtk::Box {
+    fn episode_row(self: &Rc<Self>, e: &Episode) -> gtk::Box {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
         outer.add_css_class("hist-row");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -327,7 +326,7 @@ impl HistoryView {
         when.set_valign(gtk::Align::Start);
         line.append(&when);
         outer.append(&line);
-        if self.expanded.borrow().contains(&idx) {
+        if self.expanded.borrow().contains(&e.key()) {
             let more = gtk::Box::new(gtk::Orientation::Vertical, 4);
             more.set_margin_start(24);
             more.append(&marks_widget(&e.marks));
@@ -350,24 +349,39 @@ impl HistoryView {
         }
         let click = gtk::GestureClick::new();
         let w = Rc::downgrade(self);
-        click.connect_released(move |_, _, _, _| {
-            if let Some(v) = w.upgrade() {
-                v.selected.set(idx);
-                v.toggle(idx);
+        let key = e.key();
+        click.connect_released(move |g, _, x, y| {
+            if let Some(v) = w.upgrade().filter(|_| g.widget().is_some_and(|w| w.contains(x, y))) {
+                *v.selected.borrow_mut() = Some(key.clone());
+                v.toggle_selected();
             }
         });
         line.add_controller(click);
         outer
     }
 
-    pub fn toggle(self: &Rc<Self>, idx: usize) {
+    pub fn toggle_selected(self: &Rc<Self>) {
+        let Some(key) = self.rows.borrow().get(self.pos()).map(|(_, e)| e.key()) else { return };
         {
             let mut ex = self.expanded.borrow_mut();
-            if !ex.remove(&idx) {
-                ex.insert(idx);
+            if !ex.remove(&key) {
+                ex.insert(key.clone());
             }
         }
+        *self.selected.borrow_mut() = Some(key);
         self.render_feed();
+        let w = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(v) = w.upgrade() {
+                v.reveal_selected();
+            }
+        });
+    }
+
+    /// The selected episode's place; the first when there is none.
+    fn pos(&self) -> usize {
+        let sel = self.selected.borrow();
+        self.rows.borrow().iter().position(|(_, e)| Some(e.key()) == *sel).unwrap_or(0)
     }
 
     pub fn move_sel(&self, d: i32) {
@@ -375,13 +389,23 @@ impl HistoryView {
         if n == 0 {
             return;
         }
-        self.selected.set((self.selected.get() as i32 + d).clamp(0, n - 1) as usize);
+        let i = (self.pos() as i32 + d).clamp(0, n - 1) as usize;
+        let key = self.rows.borrow()[i].1.key();
+        *self.selected.borrow_mut() = Some(key);
         self.highlight();
+        self.reveal_selected();
+    }
+
+    fn reveal_selected(&self) {
+        if let Some((row, _)) = self.rows.borrow().get(self.pos()) {
+            crate::board::reveal(&self.feed_scroller, row, &self.feed);
+        }
     }
 
     fn highlight(&self) {
+        let pos = self.pos();
         for (i, (row, _)) in self.rows.borrow().iter().enumerate() {
-            if i == self.selected.get() {
+            if i == pos {
                 row.add_css_class("selected");
             } else {
                 row.remove_css_class("selected");
@@ -390,7 +414,7 @@ impl HistoryView {
     }
 
     pub fn selected_task(&self) -> Option<String> {
-        self.rows.borrow().get(self.selected.get()).map(|(_, e)| e.task.clone())
+        self.rows.borrow().get(self.pos()).map(|(_, e)| e.task.clone())
     }
 
     pub fn reset_scroll(&self) {
@@ -440,17 +464,23 @@ impl HistoryView {
         if n == 0 {
             return;
         }
-        let cur = self.strip_sel.get().map(|s| s as i32).unwrap_or(n - 1);
+        let cur = self.strip_pos().map(|s| s as i32).unwrap_or(n - 1);
         self.select_run(Some((cur + d).clamp(0, n - 1) as usize));
     }
 
+    /// Where the selected run is among the strip's bars.
+    fn strip_pos(&self) -> Option<usize> {
+        let run = self.strip_sel.get()?;
+        self.strip_runs().iter().position(|r| r.run == run)
+    }
+
     pub fn selected_run(&self) -> Option<RunRecord> {
-        let runs = self.strip_runs();
-        self.strip_sel.get().and_then(|i| runs.get(i).cloned())
+        let run = self.strip_sel.get()?;
+        self.strip_runs().into_iter().find(|r| r.run == run)
     }
 
     fn select_run(self: &Rc<Self>, i: Option<usize>) {
-        self.strip_sel.set(i);
+        self.strip_sel.set(i.and_then(|i| self.strip_runs().get(i).map(|r| r.run)));
         self.strip_area.queue_draw();
         self.render_card();
     }
@@ -512,7 +542,7 @@ impl HistoryView {
         cr.move_to(left, base + 0.5);
         cr.line_to(w - right, base + 0.5);
         let _ = cr.stroke();
-        if let Some(i) = self.strip_sel.get() {
+        if let Some(i) = self.strip_pos() {
             cr.set_source_rgb(FROST.0, FROST.1, FROST.2);
             cr.set_line_width(1.5);
             crate::tile::rounded(cr, left + i as f64 * step, top - 2.0, step, base - top + 4.0, 3.0);
@@ -700,6 +730,3 @@ impl HistoryView {
 fn day_name(t: f64) -> String {
     yard_core::history::short_day(t, crate::board::now_corrected())
 }
-
-#[allow(dead_code)]
-fn _unused(_: glib::ControlFlow) {}
