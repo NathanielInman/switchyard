@@ -273,6 +273,9 @@ impl TaskRt {
 pub struct Daemon {
     tx: Sender<Msg>,
     sup: Box<dyn Supervisor>,
+    /// Where this daemon's own program is, asked while it surely still is
+    /// there: an upgrade may replace the file under it.
+    exe: PathBuf,
     shell: Vec<String>,
     cfg: Config,
     tasks: Vec<TaskDef>,
@@ -587,6 +590,7 @@ impl Daemon {
         Daemon {
             tx,
             sup: supervise::pick(),
+            exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yard")),
             shell: vec![],
             cfg,
             tasks: vec![],
@@ -1634,12 +1638,11 @@ impl Daemon {
             self.fail_now(&def.id, format!("could not write the run's environment: {e}"));
             return;
         }
-        let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yard"));
         let spawn = Spawn {
             name: unit_name(&def.id, rec.id, phase_name),
             description: format!("switchyard: {} {}", def.label, phase_name),
             dir: &def.dir,
-            program: me,
+            program: self.exe.clone(),
             args: vec![format!("__{phase_name}"), spec_file(rec.id).to_string_lossy().to_string()],
             mem,
             idle,
