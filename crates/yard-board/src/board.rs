@@ -4,9 +4,10 @@ use crate::anim::{animations_enabled, Motion, Spring};
 use crate::logview::LogView;
 use crate::stage::Stage;
 use crate::tile::Tile;
+use bar_anchor::outside::Outside;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, KeyboardMode, Layer, LayerShell};
+use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -111,6 +112,8 @@ enum ShelfRow {
 
 pub struct Board {
     window: gtk::ApplicationWindow,
+    /// Closes the board on an outside press, which still lands.
+    outside: Rc<Outside>,
     stage: Stage,
     spring: Spring,
     tabs_box: gtk::Box,
@@ -175,7 +178,6 @@ impl Board {
             window.set_anchor(e, true);
         }
         window.set_exclusive_zone(0);
-        window.set_keyboard_mode(KeyboardMode::Exclusive);
 
         // ---- header
         let tabs_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -280,8 +282,10 @@ impl Board {
         let stage = Stage::new(&spring, 640.0, 0.8, 8.0);
         window.set_child(Some(&stage));
 
+        let outside = Outside::new(&window, "switchyard");
         let b = Rc::new(Board {
             window,
+            outside,
             stage,
             spring,
             tabs_box,
@@ -345,9 +349,16 @@ impl Board {
             }
         });
         let w = Rc::downgrade(self);
+        self.outside.connect(move || {
+            if let Some(b) = w.upgrade() {
+                b.hide();
+            }
+        });
+        let w = Rc::downgrade(self);
         self.stage.connect_placed(move |(ox, oy)| {
             if let Some(b) = w.upgrade() {
                 b.spring.set_origin(ox, oy);
+                b.outside.placed(b.stage.rect());
             }
         });
         let w = Rc::downgrade(self);
@@ -470,7 +481,7 @@ impl Board {
                 Event::Toggle { anchor } => {
                     if self.visible.get() {
                         self.hide();
-                    } else {
+                    } else if !self.outside.swallow_toggle() {
                         self.show(anchor);
                     }
                 }
@@ -629,6 +640,7 @@ impl Board {
     // ------------------------------------------------------------- show/hide
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+        self.outside.opened();
         if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone()) {
             if let Some(m) = find_monitor(&name) {
                 self.window.set_monitor(Some(&m));
@@ -682,6 +694,7 @@ impl Board {
         if !self.visible.get() {
             return;
         }
+        self.outside.closing();
         self.visible.set(false);
         *self.hold.borrow_mut() = None;
         *self.press.borrow_mut() = None;

@@ -11,7 +11,7 @@ authors.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 yard-core = { path = "../yard-core" }
 # One drawer open at a time with the other waybar apps (its drawers module).
-bar-anchor.workspace = true
+bar-anchor = { workspace = true, features = ["gtk"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

@@ -2,6 +2,7 @@
 //! horizontally centered on the click and clamped to the screen. A click on
 //! the empty area around the panel closes the board.
 
+use bar_anchor::Rect;
 use gtk::glib;
 use gtk::graphene::Point;
 use gtk::prelude::*;
@@ -10,20 +11,6 @@ use std::cell::{Cell, RefCell};
 use yard_core::model::{Anchor, Edge};
 
 const SIDE_MARGIN: f64 = 10.0;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-
-impl Rect {
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
-    }
-}
 
 /// Where the panel goes, given the surface size and the anchor. Returns the
 /// panel rectangle and the scale origin in panel coordinates.
@@ -170,6 +157,11 @@ impl Stage {
         self.imp().max_height.set(max_height);
         self.imp().gap.set(gap);
         self.queue_resize();
+    }
+
+    /// Where the panel is, in window coordinates.
+    pub fn rect(&self) -> Rect {
+        self.imp().rect.get()
     }
 
     pub fn connect_outside(&self, f: impl Fn() + 'static) {

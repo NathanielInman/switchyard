@@ -188,6 +188,8 @@ fn parse_binds(text: &str) -> Vec<(String, String)> {
         .into_iter()
         // A bind by key code ("code:191") has no key name, only the code.
         .filter(|b| !b.key.is_empty() || b.keycode != 0)
+        // The open drawer's own (`bar_anchor::press`), gone when it closes.
+        .filter(|b| !b.description.starts_with("bar-anchor:"))
         .map(|b| {
             let mut keys = vec![];
             for (bit, name) in [(64, "Super"), (4, "Ctrl"), (8, "Alt"), (1, "Shift")] {
@@ -357,7 +359,8 @@ mod tests {
           {"modmask":64,"key":"mouse:272","keycode":0,"mouse":true,"description":"","dispatcher":"HL.Dispatcher(window.drag)","arg":""},
           {"modmask":65,"key":"bracketright","keycode":0,"mouse":false,"description":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"12"},
           {"modmask":0,"key":"XF86AudioRaiseVolume","keycode":0,"mouse":false,"description":"","dispatcher":"exec","arg":"swayosd-client --output-volume +5"},
-          {"modmask":4,"key":"","keycode":0,"mouse":false,"description":"nothing to press","dispatcher":"exec","arg":""}
+          {"modmask":4,"key":"","keycode":0,"mouse":false,"description":"nothing to press","dispatcher":"exec","arg":""},
+          {"modmask":0,"key":"mouse:272","keycode":0,"mouse":false,"description":"bar-anchor: a press outside closes switchyard","dispatcher":"__lua","arg":"9"}
         ]"#;
         let got = parse_binds(json);
         let want = [

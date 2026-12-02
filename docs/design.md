@@ -352,7 +352,19 @@ icon. It queries Hyprland's IPC socket directly (no `hyprctl` processes):
 The board then covers the monitor's usable area with a transparent layer
 surface and places the panel next to that edge, horizontally centered on the
 click and clamped to the screen. The open animation scales from the click
-point. Clicking anywhere outside the panel closes it. With `yard toggle
+point.
+
+A click anywhere outside the panel, on any monitor, closes the board and still
+lands where it was aimed (`bar_anchor::outside`). The surface takes the pointer
+on the panel only. While the board is open Hyprland binds the mouse buttons to
+a non-consuming event, which tells the board about presses elsewhere. Closing
+gives up the keyboard and the pointer before the close animation, so the
+clicked window has both at once. A press on the bar icon closes the board, and
+the toggle the bar then sends for that press is dropped. Without Hyprland's Lua
+config (0.55) the surface takes the pointer everywhere: it closes on a click on
+its own monitor and that click is spent.
+
+With `yard toggle
 --center`, or on a compositor other than Hyprland, the panel opens centered.
 
 ### Board
