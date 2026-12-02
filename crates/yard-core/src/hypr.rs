@@ -148,13 +148,13 @@ pub fn compute_anchor(cursor_json: &str, monitors_json: &str, layers_json: &str,
     Ok(Anchor { monitor: Some(mon.name.clone()), edge, x: cx, y: cy, width: w, height: h, reserved, center, physical: false })
 }
 
-/// Queries Hyprland for the current anchor. `None` outside Hyprland.
+/// Queries Hyprland for the current anchor. A centered board opens on the
+/// monitor the cursor is on too, which need not be the focused one. `None` outside Hyprland.
 pub fn anchor(namespace: &str, center: bool) -> Option<Anchor> {
     socket()?;
     let cursor = query("j/cursorpos").unwrap_or_default();
     let monitors = query("j/monitors").ok()?;
     let layers = query("j/layers").unwrap_or_default();
-    let cursor = if center { String::new() } else { cursor };
     compute_anchor(&cursor, &monitors, &layers, namespace, center).ok()
 }
 
@@ -341,6 +341,8 @@ mod tests {
         let a = compute_anchor("", MONITORS, LAYERS, "waybar", true).unwrap();
         assert_eq!(a.monitor.as_deref(), Some("DP-2"));
         assert!(a.center);
+        let a = compute_anchor(r#"{"x":100,"y":100}"#, MONITORS, LAYERS, "waybar", true).unwrap();
+        assert_eq!(a.monitor.as_deref(), Some("DP-3"));
     }
 
     #[test]
