@@ -3,9 +3,9 @@
 use crate::draw::{self, *};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Event as UiEvent, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+use yard_core::logtail::{Change, LogTail};
 use yard_core::manifest::Confirm;
 use yard_core::model::*;
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request, SubKind};
@@ -86,10 +86,7 @@ struct Hold {
 }
 
 struct LogState {
-    path: std::path::PathBuf,
-    lines: Vec<String>,
-    offset: u64,
-    error: Option<usize>,
+    tail: LogTail,
     follow: bool,
     scroll_to: Option<usize>,
     polled: Instant,
@@ -597,24 +594,13 @@ impl App {
     fn open_log(&mut self, id: &str) {
         let Some(v) = self.task(id) else { return };
         self.menu = None;
-        let path = std::path::PathBuf::from(&v.log);
-        let (text, end) = read_tail(&path, 0, 768 * 1024)
-            .unwrap_or_else(|| (format!("No log yet for {}.\nIt will appear at {} on the first run.", v.label, v.log), 0));
-        let lines: Vec<String> = text.lines().map(String::from).collect();
-        let error = v.error.as_ref().and_then(|e| {
-            let t = e.text.trim_end();
-            lines.iter().rposition(|l| yard_core::errors::strip_ansi(l).trim_end() == t)
+        let path = std::path::Path::new(&v.log);
+        let mut tail = LogTail::open(path).unwrap_or_else(|| {
+            LogTail::placeholder(path, &format!("No log yet for {}.\nIt will appear at {} on the first run.", v.label, v.log))
         });
-        let scroll_to = Some(error.unwrap_or(lines.len().saturating_sub(1)));
-        self.log = Some(LogState {
-            path,
-            lines,
-            offset: end,
-            error,
-            follow: matches!(v.phase, Phase::Building | Phase::Running),
-            scroll_to,
-            polled: Instant::now(),
-        });
+        tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
+        let scroll_to = Some(tail.error().unwrap_or(tail.lines().len().saturating_sub(1)));
+        self.log = Some(LogState { tail, follow: matches!(v.phase, Phase::Building | Phase::Running), scroll_to, polled: Instant::now() });
         self.mode = Mode::Log(id.to_string());
     }
 
@@ -624,23 +610,11 @@ impl App {
             return;
         }
         l.polled = Instant::now();
-        let len = std::fs::metadata(&l.path).map(|m| m.len()).unwrap_or(0);
-        if len == l.offset {
+        if l.tail.poll() == Change::None {
             return;
         }
-        if len < l.offset {
-            if let Some((t, end)) = read_tail(&l.path, 0, 768 * 1024) {
-                l.lines = t.lines().map(String::from).collect();
-                l.offset = end;
-            }
-        } else if let Some((t, end)) = read_tail(&l.path, l.offset, 768 * 1024) {
-            if let Some(cut) = t.rfind('\n') {
-                l.lines.extend(t[..cut].lines().map(String::from));
-                l.offset = end - (t.len() - cut - 1) as u64;
-            }
-        }
         if l.follow {
-            l.scroll_to = Some(l.lines.len().saturating_sub(1));
+            l.scroll_to = Some(l.tail.lines().len().saturating_sub(1));
         }
     }
 
@@ -649,16 +623,11 @@ impl App {
         let Some(v) = self.task(&id) else { return };
         match k {
             'y' => {
-                let text = self
-                    .log
-                    .as_ref()
-                    .map(|l| match l.error {
-                        Some(i) => l.lines[i..(i + 6).min(l.lines.len())].join("\n"),
-                        None => l.lines[l.lines.len().saturating_sub(20)..].join("\n"),
-                    })
-                    .unwrap_or_default();
+                let Some(l) = self.log.as_mut() else { return };
+                l.tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
+                let (text, has_error) = (l.tail.excerpt(), l.tail.error().is_some());
                 self.ctx.copy_text(text);
-                self.toast(if v.error.is_some() { "Copied the error with context" } else { "Copied the end of the log" }, false);
+                self.toast(if has_error { "Copied the error with context" } else { "Copied the end of the log" }, false);
             }
             'e' => {
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
@@ -678,7 +647,7 @@ impl App {
                 if let Some(l) = self.log.as_mut() {
                     l.follow = !l.follow;
                     if l.follow {
-                        l.scroll_to = Some(l.lines.len().saturating_sub(1));
+                        l.scroll_to = Some(l.tail.lines().len().saturating_sub(1));
                     }
                 }
             }
@@ -1343,10 +1312,11 @@ impl App {
         let Some(l) = self.log.as_mut() else { return };
         let scroll_to = l.scroll_to.take();
         egui::Frame::new().fill(WELL).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-            let want = (l.lines.len() as f32 * 17.0 + 8.0).clamp(160.0, max_h - 70.0);
+            let want = (l.tail.lines().len() as f32 * 17.0 + 8.0).clamp(160.0, max_h - 70.0);
             egui::ScrollArea::both().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
-                for (i, line) in l.lines.iter().enumerate() {
-                    let err = l.error.is_some_and(|e| i >= e && i < e + 3 && (i == e || line.starts_with(char::is_whitespace)));
+                let block = l.tail.error_block().unwrap_or(0..0);
+                for (i, line) in l.tail.lines().iter().enumerate() {
+                    let err = block.contains(&i);
                     let color = if err {
                         Color32::from_rgb(0xff, 0xd5, 0xd9)
                     } else if line.starts_with("===== build ok") || line.starts_with("===== run ended · exit 0") {
@@ -1358,7 +1328,7 @@ impl App {
                     } else {
                         Color32::from_rgb(0x9a, 0xa1, 0xaa)
                     };
-                    let text = egui::RichText::new(yard_core::errors::strip_ansi(line)).font(mono(11.5)).color(color);
+                    let text = egui::RichText::new(line).font(mono(11.5)).color(color);
                     let resp = if err {
                         egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x2a, 0x2f)).show(ui, |ui| ui.label(text)).response
                     } else {
@@ -1546,7 +1516,9 @@ impl App {
             match &self.mode {
                 Mode::Grid if self.line_visible() => "a-z run   ⇧ variants   / filter   ^l line view   tab next   esc close".into(),
                 Mode::Grid => "a-z run   ⇧ variants   / filter   tab next   esc close".into(),
-                Mode::Log(_) => self.log.as_ref().map(|l| format!("{}   t tail in a terminal", l.path.display())).unwrap_or_default(),
+                Mode::Log(_) => {
+                    self.log.as_ref().map(|l| format!("{}   t tail in a terminal", l.tail.path().display())).unwrap_or_default()
+                }
                 Mode::Shelf => "↵ run   m man page   / filter   tab next   esc close".into(),
                 Mode::History => "↑↓ move   ↵ expand   o open runs   tab next   esc close".into(),
                 Mode::Strip(_) => "←→ runs   r replay   l log   y copy error   esc back".into(),
@@ -1627,22 +1599,6 @@ impl App {
             self.menu_activate(i);
         }
     }
-}
-
-fn read_tail(path: &std::path::Path, from: u64, max: u64) -> Option<(String, u64)> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let start = if len.saturating_sub(from) > max { len - max } else { from };
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    let mut text = String::from_utf8_lossy(&buf).to_string();
-    if start > from && start > 0 {
-        if let Some(p) = text.find('\n') {
-            text = text[p + 1..].to_string();
-        }
-    }
-    Some((text, start + buf.len() as u64))
 }
 
 impl eframe::App for App {

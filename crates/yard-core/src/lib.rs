@@ -7,6 +7,7 @@ pub mod history;
 pub mod hypr;
 pub mod inspect;
 pub mod line;
+pub mod logtail;
 pub mod manifest;
 pub mod model;
 pub mod paths;

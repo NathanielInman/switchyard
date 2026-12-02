@@ -1370,9 +1370,10 @@ impl Board {
         let Some(v) = self.task(&id) else { return };
         match k {
             'y' => {
+                self.log.update_head(&v);
                 let text = self.log.error_excerpt();
                 self.window.clipboard().set_text(&text);
-                self.toast(if v.error.is_some() { "Copied the error with context" } else { "Copied the end of the log" }, false);
+                self.toast(if self.log.has_error() { "Copied the error with context" } else { "Copied the end of the log" }, false);
             }
             'e' => {
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
