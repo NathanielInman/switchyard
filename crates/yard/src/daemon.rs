@@ -391,6 +391,16 @@ fn timer_log(id: &str) -> PathBuf {
     paths::state_dir().join("timers").join(format!("{}.log", manifest::unit_safe(id)))
 }
 
+/// Where a daemon's run ids start. They name systemd units, so two daemons (an
+/// isolated one beside the installed one, parallel tests started in the same
+/// millisecond) must not hand out the same ones: each takes a random block of
+/// a thousand within its start millisecond. They grow across restarts and fit
+/// a u64 until the year 2554. (Earlier versions took the milliseconds modulo
+/// 10^11; those ids are all smaller than these.)
+fn first_run_id(now: f64) -> u64 {
+    (now * 1000.0) as u64 * 1_000_000 + (random_u64() % 1000) * 1000
+}
+
 fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -427,12 +437,6 @@ fn read_tail(path: &Path, max: u64) -> String {
 impl Daemon {
     fn new(tx: Sender<Msg>) -> Daemon {
         let (cfg, problems) = Config::load();
-        // Run ids name systemd units, so two daemons (an isolated one beside the
-        // installed one, parallel tests started in the same millisecond) must
-        // not hand out the same ones: each takes a random block of a thousand
-        // within its start millisecond. The ids still grow across restarts,
-        // which keeping the newest logs relies on.
-        let start = ((now() * 1000.0) as u64 % 100_000_000_000) * 1_000_000 + (random_u64() % 1000) * 1000;
         Daemon {
             tx,
             sup: supervise::pick(),
@@ -443,7 +447,7 @@ impl Daemon {
             fp: vec![],
             rt: HashMap::new(),
             runs: BTreeMap::new(),
-            next_run: start,
+            next_run: first_run_id(now()),
             queue: VecDeque::new(),
             mainline: Vec::new(),
             line_runs: VecDeque::new(),
@@ -2797,6 +2801,17 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_ids_grow_past_2027_and_past_the_old_ones() {
+        let ms = |secs: f64| first_run_id(secs);
+        // 1800000000 is 2027-01-15, where the old ids wrapped.
+        assert!(ms(1_800_000_000.0) > ms(1_799_999_999.0));
+        assert!(ms(1_800_000_001.0) > ms(1_800_000_000.0));
+        // The largest id the old scheme could hand out.
+        assert!(ms(1_790_000_000.0) > 100_000_000_000 * 1_000_000);
+        assert!(ms(4_102_444_800.0) < i64::MAX as u64);
+    }
 
     fn record(build_secs: f64) -> RunRecord {
         let json = format!(

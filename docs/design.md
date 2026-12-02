@@ -400,7 +400,9 @@ first error, each step's time and attempts, time in the main-line queue, peak
 memory and the cap, params and variant, the commit and branch at start, and
 its `trigger`: `manual`, `schedule`, `timer` or `mark`) and
 keeps a copy of the end of its log under `history/logs/<task>/<run>.log`, the
-newest 20 per task. The file is trimmed by half past 8 MB.
+20 written last per task. A run id is the milliseconds since 1970 its daemon
+started at, times a million, plus a counter, so ids grow across restarts; ids
+from before that scheme are smaller, and stay valid. The file is trimmed by half past 8 MB.
 
 The daemon answers `{"cmd":"history"}` with the records, the episode feed and
 the week's numbers, computed in its local timezone:
