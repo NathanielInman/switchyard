@@ -18,8 +18,16 @@ mod cmds {
     pub const SHELL: &str = r#"["cmd", "/C"]"#;
     pub const OK: &str = "echo hello";
     pub const FAIL: &str = "echo error: the build broke & exit /b 3";
+    pub const SH: [&str; 2] = ["cmd", "/C"];
     pub fn sleep(s: u32) -> String {
         format!("ping -n {} 127.0.0.1 > nul", s + 1)
+    }
+    /// The script for this platform's shell.
+    pub fn pick(_unix: &str, windows: &str) -> String {
+        windows.into()
+    }
+    pub fn sleep_argv(s: u32) -> Vec<String> {
+        ["ping", "-n", &(s + 1).to_string(), "127.0.0.1"].map(String::from).into()
     }
 }
 
@@ -28,8 +36,16 @@ mod cmds {
     pub const SHELL: &str = r#"["sh", "-c"]"#;
     pub const OK: &str = "echo hello";
     pub const FAIL: &str = "echo 'error: the build broke'; exit 3";
+    pub const SH: [&str; 2] = ["sh", "-c"];
     pub fn sleep(s: u32) -> String {
         format!("sleep {s}")
+    }
+    /// The script for this platform's shell.
+    pub fn pick(unix: &str, _windows: &str) -> String {
+        unix.into()
+    }
+    pub fn sleep_argv(s: u32) -> Vec<String> {
+        ["sleep", &s.to_string()].map(String::from).into()
     }
 }
 
@@ -571,25 +587,26 @@ fn targets_say_what_each_place_has() {
 }
 
 #[test]
-#[cfg(not(windows))]
 fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
     let sb = Sandbox::new("exec");
     let work = sb.root.join("work");
-    let exec = |args: &[&str]| sb.cmd().current_dir(&work).arg("exec").args(args).output().unwrap();
+    let exec = |opts: &[&str], script: &str| {
+        sb.cmd().current_dir(&work).arg("exec").args(opts).arg("--").args(cmds::SH).arg(script).output().unwrap()
+    };
 
     // Output comes back on stdout and the command's own exit code is ours.
-    let o = exec(&["--", "sh", "-c", "echo out-line; echo err-line >&2; exit 0"]);
+    let o = exec(&[], &cmds::pick("echo out-line; echo err-line >&2; exit 0", "echo out-line& echo err-line 1>&2& exit /b 0"));
     let stdout = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     assert!(stdout.contains("out-line") && stdout.contains("err-line"), "{stdout}");
-    let o = exec(&["--", "sh", "-c", "echo broken; exit 3"]);
+    let o = exec(&[], &cmds::pick("echo broken; exit 3", "echo broken& exit /b 3"));
     assert_eq!(o.status.code(), Some(3), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("broken"));
 
     // It takes its turn on the main line behind a heavy build.
     sb.run("heavy-a");
     sb.wait_for("heavy-a", &["building"], 30);
-    let o = exec(&["--mem", "1G", "--", "sh", "-c", "echo after-the-build"]);
+    let o = exec(&["--mem", "1G"], "echo after-the-build");
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("queued on the main line"), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("after-the-build"));
@@ -607,10 +624,29 @@ fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
     assert_eq!(runs.len(), 3, "{h}");
     assert!(runs.iter().any(|r| r["outcome"] == "failed" && r["code"] == 3 && r["label"] == "work · echo broken"), "{h}");
 
+    // No shell comes between: arguments reach the program as they are, and a
+    // program that is not there is exit 127.
+    #[cfg(unix)]
+    {
+        let odd = ["it's", "a b", "$HOME", "%PATH%", "*", "\\", "semi;colon", "{x}"];
+        let o = sb.cmd().current_dir(&work).args(["exec", "--", "printf", "[%s]"]).args(odd).output().unwrap();
+        let want: String = odd.iter().map(|a| format!("[{a}]")).collect();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{o:?}");
+    }
+    let o = sb.cmd().current_dir(&work).args(["exec", "--", "no-such-program-here"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(127), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("no-such-program-here"), "{o:?}");
+
     // Killing the waiting command (a tool's timeout) stops the run too.
+    #[cfg(unix)]
+    a_terminated_exec_stops_its_run(&sb, &work);
+}
+
+#[cfg(unix)]
+fn a_terminated_exec_stops_its_run(sb: &Sandbox, work: &Path) {
     let mut child = sb
         .cmd()
-        .current_dir(&work)
+        .current_dir(work)
         .args(["exec", "--", "sh", "-c", &cmds::sleep(60)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -627,7 +663,6 @@ fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
 }
 
 #[test]
-#[cfg(not(windows))]
 fn identical_execs_queued_together_each_get_their_own_run() {
     let sb = Sandbox::new("exec-twins");
     // Two folders with the same name (two worktrees of one repo) and one of
@@ -643,7 +678,9 @@ fn identical_execs_queued_together_each_get_their_own_run() {
             .current_dir(dir)
             .env("WHO", who)
             .env("CODE", code)
-            .args(["exec", "--", "sh", "-c", "echo caller-$WHO; pwd; exit $CODE"])
+            .args(["exec", "--"])
+            .args(cmds::SH)
+            .arg(cmds::pick("echo caller-$WHO; pwd; exit $CODE", "echo caller-%WHO%& cd& exit /b %CODE%"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -657,13 +694,15 @@ fn identical_execs_queued_together_each_get_their_own_run() {
     sb.wait_for("exec.proj.echo-caller-who-3", &["queued", "waiting"], 30);
     assert_eq!(sb.task("light-a")["phase"], "building", "the line freed before all three queued");
 
-    for (child, who, code, dir) in [(first, "first", 0, &a), (same_dir, "same-dir", 4, &a), (other_dir, "other-dir", 5, &b)] {
+    for (child, who, code, dir) in
+        [(first, "first", 0, "a/proj"), (same_dir, "same-dir", 4, "a/proj"), (other_dir, "other-dir", 5, "b/proj")]
+    {
         let o = child.wait_with_output().unwrap();
         let out = String::from_utf8_lossy(&o.stdout).to_string();
         assert_eq!(o.status.code(), Some(code), "{who}: {o:?}");
         assert!(out.contains(&format!("caller-{who}")), "{who} lost its own output: {out}");
         assert_eq!(out.matches("caller-").count(), 1, "{who} got another caller's output: {out}");
-        assert!(out.contains(&dir.to_string_lossy().to_string()), "{who} ran elsewhere: {out}");
+        assert!(out.replace('\\', "/").contains(dir), "{who} ran elsewhere: {out}");
     }
 
     // Three runs in History, one per caller, each under its own name.
@@ -679,12 +718,13 @@ fn identical_execs_queued_together_each_get_their_own_run() {
         })
         .unwrap_or_default();
     runs.sort();
+    let label = format!("proj · {}", cmds::pick("echo caller-$WHO", "echo caller-%WHO%"));
     assert_eq!(
         runs,
         vec![
-            ("exec.proj.echo-caller-who".into(), "proj · echo caller-$WHO".into()),
-            ("exec.proj.echo-caller-who-2".into(), "proj · echo caller-$WHO (2)".into()),
-            ("exec.proj.echo-caller-who-3".into(), "proj · echo caller-$WHO (3)".into()),
+            ("exec.proj.echo-caller-who".into(), label.clone()),
+            ("exec.proj.echo-caller-who-2".into(), format!("{label} (2)")),
+            ("exec.proj.echo-caller-who-3".into(), format!("{label} (3)")),
         ],
         "{h}"
     );
@@ -735,7 +775,6 @@ fn only_one_of_many_daemons_started_at_once_runs() {
 }
 
 #[test]
-#[cfg(not(windows))]
 fn every_exec_caller_gets_its_own_exit_code_however_many_there_are() {
     let sb = Sandbox::new("exec-many");
     let work = sb.root.join("work");
@@ -753,7 +792,9 @@ fn every_exec_caller_gets_its_own_exit_code_however_many_there_are() {
                         .current_dir(work)
                         .env("WHO", format!("{round}-{who}"))
                         .env("CODE", code.to_string())
-                        .args(["exec", "--", "sh", "-c", "echo caller-$WHO; sleep 0.1; exit $CODE"])
+                        .args(["exec", "--"])
+                        .args(cmds::SH)
+                        .arg(cmds::pick("echo caller-$WHO; sleep 0.1; exit $CODE", "echo caller-%WHO%& exit /b %CODE%"))
                         .output()
                         .unwrap();
                     let out = String::from_utf8_lossy(&o.stdout).to_string();
@@ -792,14 +833,15 @@ fn stopping_a_queued_task_forgets_when_it_was_asked_for() {
 }
 
 #[test]
-#[cfg(not(windows))]
 fn a_queued_exec_leaves_when_stopped_or_when_its_caller_dies() {
     let sb = Sandbox::new("exec-queued");
     let work = sb.root.join("work");
     let spawn = |what: &str| {
         sb.cmd()
             .current_dir(&work)
-            .args(["exec", "--", "sh", "-c", &format!("touch ran-{what}; true {what}")])
+            .args(["exec", "--"])
+            .args(cmds::SH)
+            .arg(format!("mkdir ran-{what}"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -812,27 +854,99 @@ fn a_queued_exec_leaves_when_stopped_or_when_its_caller_dies() {
             std::thread::sleep(Duration::from_millis(150));
         }
     };
-    let blocker = sb.cmd().current_dir(&work).args(["exec", "--", "sleep", "120"]).stdout(Stdio::null()).spawn().unwrap();
-    sb.wait_for("exec.work.sleep-120", &["building"], 30);
+    let blocker = sb.cmd().current_dir(&work).args(["exec", "--"]).args(cmds::sleep_argv(120)).stdout(Stdio::null()).spawn().unwrap();
+    let blocking = cmds::pick("exec.work.sleep-120", "exec.work.ping-121");
+    sb.wait_for(&blocking, &["building"], 30);
 
     // Stopped from the board: the caller hears it, and nothing is left behind.
     let stopped = spawn("stopped");
-    sb.wait_for("exec.work.touch-ran-stopped", &["queued", "waiting"], 30);
-    sb.cmd().args(["stop", "exec.work.touch-ran-stopped"]).output().unwrap();
-    gone("exec.work.touch-ran-stopped", 5);
+    sb.wait_for("exec.work.mkdir-ran-stopped", &["queued", "waiting"], 30);
+    sb.cmd().args(["stop", "exec.work.mkdir-ran-stopped"]).output().unwrap();
+    gone("exec.work.mkdir-ran-stopped", 5);
     let o = stopped.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(130), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("removed from the queue"), "{o:?}");
 
     // Its caller killed outright, with no chance to say so.
     let mut killed = spawn("killed");
-    sb.wait_for("exec.work.touch-ran-killed", &["queued", "waiting"], 30);
+    sb.wait_for("exec.work.mkdir-ran-killed", &["queued", "waiting"], 30);
     killed.kill().unwrap();
     killed.wait().unwrap();
-    gone("exec.work.touch-ran-killed", 30);
+    gone("exec.work.mkdir-ran-killed", 30);
 
-    sb.cmd().args(["stop", "exec.work.sleep-120"]).output().unwrap();
+    sb.cmd().args(["stop", &blocking]).output().unwrap();
     assert_eq!(blocker.wait_with_output().unwrap().status.code(), Some(130));
     std::thread::sleep(Duration::from_millis(500));
     assert!(!work.join("ran-stopped").exists() && !work.join("ran-killed").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn an_exec_gets_its_callers_environment_as_it_is_and_nobody_else_does() {
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new("exec-env");
+    let work = sb.root.join("work");
+    let exec = || {
+        let mut c = sb.cmd();
+        c.current_dir(&work).stdout(Stdio::piped()).stderr(Stdio::piped()).arg("exec").arg("--");
+        c
+    };
+    // Verbatim: not trimmed, no ~ and no $VAR expanded. An exported bash
+    // function comes along; a value that is not UTF-8 is left out.
+    let o = exec()
+        .args(["sh", "-c", "printf '[%s]' \"$TILDE\" \"$DOLLAR\" \"$SPACES\" \"$RAW\"; env | grep -c '^BASH_FUNC_greet'"])
+        .env("TILDE", "~")
+        .env("DOLLAR", "$HOME/${USER}")
+        .env("SPACES", "  two  ")
+        .env("RAW", std::ffi::OsStr::from_bytes(b"\xff\xfe"))
+        .env("BASH_FUNC_greet%%", "() {  echo hi\n}")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.contains("[~][$HOME/${USER}][  two  ][]"), "{out}");
+
+    // A manifest's values are still written with ~ and $VAR.
+    std::fs::write(
+        sb.root.join("config/tasks.d/env.toml"),
+        "[task.env]\nsteps = ['echo \"home=$WHERE\"']\nenv = { WHERE = \"$HOME/x\" }\n",
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    sb.run("env");
+    sb.wait_for("env", &["ok", "idle"], 30);
+    let log = sb.cmd().args(["log", "env"]).output().unwrap();
+    let home = std::env::var("HOME").unwrap();
+    assert!(String::from_utf8_lossy(&log.stdout).contains(&format!("home={home}/x")), "{log:?}");
+
+    // While it runs, its secret is in no file of ours, no command line and no unit.
+    let secret = format!("s3cret-{}", std::process::id());
+    let child = exec().args(["sh", "-c", "test -n \"$TOKEN\" && sleep 4"]).env("TOKEN", &secret).spawn().unwrap();
+    sb.wait_for("exec.work.test-token", &["building"], 30);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut found = vec![];
+    let mut dirs = vec![sb.root.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if std::fs::read(&p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(&secret)) {
+                found.push(p.display().to_string());
+            }
+        }
+    }
+    assert!(found.is_empty(), "the secret is in {found:?}");
+    if cfg!(target_os = "linux") {
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let line = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&line).contains(&secret), "the secret is on the command line of {:?}", e.path());
+        }
+        let units = Command::new("systemctl").args(["--user", "show", "switchyard-exec_work_test-token-*"]).output();
+        if let Ok(u) = units {
+            assert!(!String::from_utf8_lossy(&u.stdout).contains(&secret), "the secret is in the unit's properties");
+        }
+    }
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "the command saw no TOKEN: {o:?}");
 }

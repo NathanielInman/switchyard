@@ -31,7 +31,6 @@ pub struct Spawn<'a> {
     pub name: String,
     pub description: String,
     pub dir: &'a Path,
-    pub env: &'a BTreeMap<String, String>,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub mem: Option<u64>,
@@ -183,9 +182,6 @@ pub mod systemd {
             }
             if s.idle {
                 c.args(["-p", "CPUWeight=idle", "-p", &format!("Nice={}", s.nice)]);
-            }
-            for (k, v) in s.env {
-                c.arg(format!("--setenv={k}={v}"));
             }
             c.arg("--").arg(&s.program).args(&s.args);
             c.stdin(std::process::Stdio::null());
@@ -360,7 +356,7 @@ pub mod process {
             } else {
                 Command::new(&s.program)
             };
-            c.args(&s.args).current_dir(s.dir).envs(s.env);
+            c.args(&s.args).current_dir(s.dir);
             c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             let nice = if s.idle { s.nice } else { 0 };
             unsafe {
@@ -555,7 +551,7 @@ pub mod job {
                 flags |= IDLE_PRIORITY_CLASS;
             }
             let mut c = Command::new(&s.program);
-            c.args(&s.args).current_dir(s.dir).envs(s.env).creation_flags(flags);
+            c.args(&s.args).current_dir(s.dir).creation_flags(flags);
             c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             let mut child = match c.spawn() {
                 Ok(c) => c,
@@ -647,14 +643,12 @@ mod tests {
     #[test]
     fn process_backend_runs_and_stops() {
         let mut p = process::Process::new();
-        let env = BTreeMap::new();
         let dir = std::env::temp_dir();
         let h = p
             .spawn(&Spawn {
                 name: "yard-test".into(),
                 description: "test".into(),
                 dir: &dir,
-                env: &env,
                 program: "sh".into(),
                 args: vec!["-c".into(), "sleep 30".into()],
                 mem: None,

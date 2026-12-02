@@ -1,7 +1,7 @@
 //! The daemon: one event loop that owns every task's state.
 
 use crate::history::{Delivered, History, Later};
-use crate::spec::{exit_file, spec_file, RunSpec};
+use crate::spec::{env_file, env_ok, exit_file, spec_file, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
 use crate::timers::{self, TimerState};
@@ -283,6 +283,11 @@ fn inspection_file() -> PathBuf {
 
 pub fn run() -> Result<()> {
     std::fs::create_dir_all(paths::runs_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(paths::runs_dir(), std::fs::Permissions::from_mode(0o700));
+    }
     let listener = std::sync::Arc::new(Listener::bind()?);
     #[cfg(unix)]
     unsafe {
@@ -1178,11 +1183,11 @@ impl Daemon {
         let mut steps = variant.and_then(|v| v.steps.clone()).unwrap_or_else(|| def.steps.clone());
         if p.clean {
             if let Some(c) = &def.clean {
-                steps.insert(0, Step { name: "clean".into(), cmd: c.clone() });
+                steps.insert(0, Step::shell("clean", c));
             }
         }
         if let Some(c) = &def.check {
-            steps.push(Step { name: "check".into(), cmd: c.clone() });
+            steps.push(Step::shell("check", c));
         }
         steps
     }
@@ -1301,8 +1306,7 @@ impl Daemon {
         for (k, v) in &p.params {
             params.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        let steps: Vec<Step> =
-            self.steps_for(def, &p).into_iter().map(|s| Step { name: s.name, cmd: substitute(&s.cmd, &params) }).collect();
+        let steps: Vec<Step> = self.steps_for(def, &p).into_iter().map(|s| Step { cmd: substitute(&s.cmd, &params), ..s }).collect();
         let run_cmd = variant.as_ref().and_then(|v| v.run.clone()).or_else(|| def.run.clone()).map(|r| substitute(&r, &params));
 
         self.history.record_start(&def.id, at);
@@ -1347,6 +1351,7 @@ impl Daemon {
             watch: def.watch.clone(),
             scratch: scratch.clone(),
             shell: self.shell.clone(),
+            env_file: true,
         };
         let heavy = def.heavy && !steps.is_empty();
         let rec = RunRec {
@@ -1388,8 +1393,7 @@ impl Daemon {
                 ..Default::default()
             });
         }
-        let _ = std::fs::create_dir_all(paths::runs_dir());
-        if let Err(e) = std::fs::write(spec_file(run), serde_json::to_string(&spec).unwrap_or_default()) {
+        if let Err(e) = write_private(&spec_file(run), &serde_json::to_string(&spec).unwrap_or_default()) {
             self.release_mainline(&def.id);
             self.fail_now(&def.id, format!("could not write the run spec: {e}"));
             return;
@@ -1418,18 +1422,28 @@ impl Daemon {
         let idle = build && def.idle_cpu.unwrap_or(rec.heavy && self.cfg.mainline.idle_cpu);
         let mut env = self.base_env.clone();
         for (k, v) in &def.env {
-            env.insert(k.clone(), paths::expand(v).to_string_lossy().to_string());
+            // A manifest's value is written for a person; an exec's is its
+            // caller's own, already what it means.
+            let v = if def.origin == manifest::Origin::Exec { v.clone() } else { paths::expand(v).to_string_lossy().to_string() };
+            env.insert(k.clone(), v);
         }
         env.insert("YARD_TASK".into(), def.id.clone());
         env.insert("YARD_RUN".into(), rec.id.to_string());
         env.insert("YARD_SCRATCH".into(), paths::runs_dir().join(format!("{}.scratch", rec.id)).to_string_lossy().to_string());
         env.insert("YARD_LOG".into(), def.log.to_string_lossy().to_string());
+        env.retain(|k, v| env_ok(k, v));
+        let written = write_private(&env_file(rec.id, phase_name), &serde_json::to_string(&env).unwrap_or_default());
+        if let Err(e) = written {
+            self.release_mainline(&def.id);
+            self.cleanup_run(rec.id);
+            self.fail_now(&def.id, format!("could not write the run's environment: {e}"));
+            return;
+        }
         let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yard"));
         let spawn = Spawn {
             name: format!("switchyard-{}-{}-{}", manifest::unit_safe(&def.id), rec.id, phase_name),
             description: format!("switchyard: {} {}", def.label, phase_name),
             dir: &def.dir,
-            env: &env,
             program: me,
             args: vec![format!("__{phase_name}"), spec_file(rec.id).to_string_lossy().to_string()],
             mem,
@@ -1440,6 +1454,7 @@ impl Daemon {
             Ok(h) => rec.handle = h,
             Err(e) => {
                 self.release_mainline(&def.id);
+                self.cleanup_run(rec.id);
                 self.fail_now(&def.id, e);
                 return;
             }
@@ -1578,6 +1593,9 @@ impl Daemon {
         let _ = std::fs::remove_file(spec_file(run));
         let _ = std::fs::remove_file(exit_file(run, "build"));
         let _ = std::fs::remove_file(exit_file(run, "launch"));
+        // The runner took these; a phase that never got going left one.
+        let _ = std::fs::remove_file(env_file(run, "build"));
+        let _ = std::fs::remove_file(env_file(run, "launch"));
         let _ = std::fs::remove_dir_all(paths::runs_dir().join(format!("{run}.scratch")));
     }
 

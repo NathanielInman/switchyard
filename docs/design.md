@@ -103,6 +103,11 @@ systemd-run --user --collect --unit switchyard-<task>-<run>-build \
   --working-directory <dir> --setenv ... -- yard __build <spec.json>
 ```
 
+The phase's environment is not on that command line, nor in the unit's
+properties, where others can read it: the daemon writes it to a file of mode
+0600 next to the spec, and the runner reads and deletes the file before it
+does anything else.
+
 Why supervised phases instead of plain child processes:
 
 - A restart of the bar or the daemon never kills a running game. The daemon
@@ -431,11 +436,16 @@ params or opens that run's own log.
 heavy work started from a terminal or by a coding agent (a test suite, an
 engine export, a release build, a batch sim) takes turns with the board's
 builds instead of running beside them. It behaves like running the command
-in place: it runs in the caller's directory with the caller's environment,
+in place: the program is started with its arguments as they are (no shell
+reads them again), in the caller's directory and with the caller's
+environment, value for value (a manifest's `env` is written with `~` and
+`$VAR`; a caller's is not). Variables the protocol cannot carry, those that
+are not UTF-8, are left out. A program that is not there is exit 127.
 its output (stdout and stderr, from the log) streams to stdout as it comes,
 and `yard exec` exits with the command's exit code. Waits for the main line
 or for memory are said on stderr. An interrupt (SIGINT, SIGTERM, SIGHUP:
-Ctrl-C, or a tool's timeout) stops the run and exits 128 plus the signal. It
+Ctrl-C, or a tool's timeout) stops the run and exits 128 plus the signal; on
+Windows Ctrl-C, Ctrl-Break or a closed console stops it and exits 130. It
 exits 130 when the run was stopped from elsewhere (the board, `yard stop`),
 and 125 when Switchyard could not run the command at all.
 

@@ -6,15 +6,30 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Instant;
 use yard_core::manifest::RetryOn;
 use yard_core::model::duration;
 use yard_core::protocol::{request, Request};
 
-fn load(path: &str) -> Result<RunSpec> {
+/// Reads the spec and takes on the phase's environment, which the steps
+/// inherit.
+fn load(path: &str, phase: &str) -> Result<RunSpec> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-    Ok(serde_json::from_str(&text)?)
+    let spec: RunSpec = serde_json::from_str(&text)?;
+    if spec.env_file {
+        match crate::spec::take_env(Path::new(path), spec.run, phase) {
+            Ok(env) => env.iter().filter(|(k, v)| crate::spec::env_ok(k, v)).for_each(|(k, v)| std::env::set_var(k, v)),
+            Err(e) => {
+                let mut log = open_log(&spec)?;
+                writeln!(log, "switchyard: could not read the run's environment: {e}")?;
+                finish(&spec, path, phase, 126, false);
+                return Err(e).context("reading the run's environment");
+            }
+        }
+    }
+    Ok(spec)
 }
 
 fn open_log(spec: &RunSpec) -> Result<File> {
@@ -55,13 +70,44 @@ fn oom_killed() -> bool {
     false
 }
 
-fn finish(spec: &RunSpec, phase: &str, code: i32, oom: bool) {
-    let _ = std::fs::write(spec.exit_file(phase), format!("{code} {}\n", oom as u8));
+fn finish(spec: &RunSpec, path: &str, phase: &str, code: i32, oom: bool) {
+    // Beside the spec, wherever that is: the environment may not be known.
+    let exit = Path::new(path).with_file_name(format!("{}.{phase}.exit", spec.run));
+    let _ = std::fs::write(exit, format!("{code} {}\n", oom as u8));
     let _ = request(&Request::Finished { run: spec.run, phase: phase.into(), code, oom });
 }
 
+/// Runs a program with its arguments as they are. On Windows PATHEXT applies,
+/// so `npm` finds npm.cmd as it would at a prompt.
+fn run_program(argv: &[String], out: File, err: File) -> std::io::Result<ExitStatus> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Err(std::io::Error::other("nothing to run"));
+    };
+    let start = |program: &std::ffi::OsStr, args: &[String], out: File, err: File| {
+        std::process::Command::new(program).args(args).stdin(Stdio::null()).stdout(out).stderr(err).status()
+    };
+    #[cfg(windows)]
+    {
+        let found = crate::supervise::which(prog).map(|p| p.into_os_string()).unwrap_or_else(|| prog.into());
+        start(&found, args, out, err)
+    }
+    #[cfg(unix)]
+    {
+        let (out2, err2) = (out.try_clone()?, err.try_clone()?);
+        match start(prog.as_ref(), args, out, err) {
+            // A script with no #! line: a shell would read it itself.
+            Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
+                let script = crate::supervise::which(prog).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| prog.clone());
+                let args: Vec<String> = std::iter::once(script).chain(args.iter().cloned()).collect();
+                start("sh".as_ref(), &args, out2, err2)
+            }
+            r => r,
+        }
+    }
+}
+
 pub fn build(path: &str) -> Result<i32> {
-    let spec = load(path)?;
+    let spec = load(path, "build")?;
     let mut log = open_log(&spec)?;
     let started = Instant::now();
     let total = spec.steps.len();
@@ -79,12 +125,21 @@ pub fn build(path: &str) -> Result<i32> {
             let _ = request(&Request::Progress { run: spec.run, index: n, total, name: step.name.clone(), attempt });
             let out = log.try_clone()?;
             let err = log.try_clone()?;
-            let status = spec.shell_command(&step.cmd).stdin(Stdio::null()).stdout(out).stderr(err).status();
+            let status = match &step.argv {
+                Some(argv) => run_program(argv, out, err),
+                None => spec.shell_command(&step.cmd).stdin(Stdio::null()).stdout(out).stderr(err).status(),
+            };
             code = match status {
                 Ok(s) => code_of(s),
                 Err(e) => {
-                    writeln!(log, "switchyard: could not start the shell: {e}")?;
-                    127
+                    let what = step.argv.as_ref().and_then(|a| a.first()).map(String::as_str).unwrap_or("the shell");
+                    writeln!(log, "switchyard: could not start {what}: {e}")?;
+                    // As a shell has it: not found, or found and not runnable.
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        127
+                    } else {
+                        126
+                    }
                 }
             };
             if code == 0 {
@@ -105,13 +160,13 @@ pub fn build(path: &str) -> Result<i32> {
             let why = if oom { " · out of memory" } else { "" };
             writeln!(log, "===== exit {code} · step {n} of {total} · stopped{why} =====")?;
             log.flush()?;
-            finish(&spec, "build", code, oom);
+            finish(&spec, path, "build", code, oom);
             return Ok(code);
         }
     }
     writeln!(log, "===== build ok · {} =====", duration(started.elapsed().as_secs_f64()))?;
     log.flush()?;
-    finish(&spec, "build", 0, false);
+    finish(&spec, path, "build", 0, false);
     Ok(0)
 }
 
@@ -124,7 +179,7 @@ struct WatchRule {
 }
 
 pub fn launch(path: &str) -> Result<i32> {
-    let spec = load(path)?;
+    let spec = load(path, "launch")?;
     let mut log = open_log(&spec)?;
     let cmd = spec.run_cmd.clone().unwrap_or_default();
     writeln!(log, "===== run: {cmd} =====")?;
@@ -200,6 +255,6 @@ pub fn launch(path: &str) -> Result<i32> {
     writeln!(log, "===== run ended · exit {code} =====")?;
     log.flush()?;
     let oom = code != 0 && oom_killed();
-    finish(&spec, "launch", code, oom);
+    finish(&spec, path, "launch", code, oom);
     Ok(code)
 }

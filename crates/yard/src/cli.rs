@@ -202,8 +202,8 @@ pub fn stop(rest: &[String]) -> Result<i32> {
     simple(Request::Stop { id: id.clone() })
 }
 
-/// Set by SIGINT, SIGTERM or SIGHUP while `yard exec` waits: stop the run.
-#[cfg(unix)]
+/// Set by SIGINT, SIGTERM or SIGHUP (on Windows Ctrl-C, Ctrl-Break or a closing
+/// console, counted as SIGINT) while `yard exec` waits: stop the run.
 static INTERRUPTED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 #[cfg(unix)]
@@ -211,15 +211,38 @@ extern "C" fn on_signal(sig: libc::c_int) {
     INTERRUPTED.store(sig, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(windows)]
+unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
+    INTERRUPTED.store(2, std::sync::atomic::Ordering::SeqCst);
+    if matches!(kind, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
+        // Windows ends the process once this returns: leave time to send the stop.
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    1
+}
+
 fn interrupted() -> i32 {
+    INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn catch_interrupts() {
     #[cfg(unix)]
-    {
-        INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    unsafe {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(sig, on_signal as *const () as libc::sighandler_t);
+        }
     }
-    #[cfg(not(unix))]
-    {
-        0
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console), 1);
     }
+}
+
+/// The caller's environment as the protocol can carry it. What it cannot (a
+/// value that is not UTF-8, Windows' hidden "=C:" entries) is left out.
+fn caller_env(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> BTreeMap<String, String> {
+    vars.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, v)| crate::spec::env_ok(k, v)).collect()
 }
 
 /// How long `yard exec` waits for a daemon that went away while it waited for
@@ -284,14 +307,9 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         eprintln!("usage: yard exec [--mem 16G] -- <command> [args...]");
         return Ok(2);
     }
-    #[cfg(unix)]
-    unsafe {
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::signal(sig, on_signal as *const () as libc::sighandler_t);
-        }
-    }
+    catch_interrupts();
     let dir = std::env::current_dir()?.to_string_lossy().to_string();
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let env = caller_env(std::env::vars_os());
     let ask = Request::Exec { dir, argv, env, mem, follow: true };
     if let Err(e) = ensure_daemon() {
         eprintln!("yard: {e:#}");
@@ -1100,6 +1118,15 @@ pub fn inspect(rest: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn an_environment_that_is_not_text_is_left_out() {
+        use std::os::unix::ffi::OsStringExt;
+        let v = |k: &str, b: &[u8]| (k.into(), std::ffi::OsString::from_vec(b.to_vec()));
+        let env = caller_env([v("A", b"1"), v("BAD", b"\xff"), v("BASH_FUNC_f%%", b"() { :; }")].into_iter());
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["A", "BASH_FUNC_f%%"]);
+    }
 
     #[test]
     fn a_log_is_bytes_not_text() {

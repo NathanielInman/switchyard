@@ -68,6 +68,17 @@ pub enum Origin {
 pub struct Step {
     pub name: String,
     pub cmd: String,
+    /// Run this program with these arguments, with no shell in between;
+    /// `cmd` is then only how it reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+}
+
+impl Step {
+    /// A step the configured shell runs.
+    pub fn shell(name: impl Into<String>, cmd: impl Into<String>) -> Step {
+        Step { name: name.into(), cmd: cmd.into(), argv: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -235,7 +246,7 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
         mem,
         idle_cpu: None,
         env,
-        steps: vec![Step { name: what, cmd: argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ") }],
+        steps: vec![Step { name: what, cmd: argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "), argv: Some(argv) }],
         run: None,
         log: exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(&id))),
         clean: None,
@@ -262,12 +273,18 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
 
 /// What a command runs, in two words: the program and its first argument
 /// that isn't a flag ("make test", "cargo build", "godot run_tests.gd"). A
-/// shell's `-c` script is named by its own first words.
+/// shell's script (`sh -c`, `cmd /C`) is named by its own first words.
 pub fn exec_name(argv: &[String]) -> String {
     let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).trim_end_matches([';', '&', '|']).to_string();
     let Some(prog) = argv.first() else { return "command".into() };
-    if ["sh", "bash", "zsh", "dash"].contains(&base(prog).as_str()) {
-        if let Some(i) = argv.iter().position(|a| a == "-c") {
+    let flag: &[&str] = match base(prog).to_lowercase().trim_end_matches(".exe") {
+        "sh" | "bash" | "zsh" | "dash" => &["-c"],
+        "cmd" => &["/c"],
+        "pwsh" | "powershell" => &["-c", "-command"],
+        _ => &[],
+    };
+    if !flag.is_empty() {
+        if let Some(i) = argv.iter().position(|a| flag.contains(&a.to_lowercase().as_str())) {
             let words: Vec<String> = argv.get(i + 1).map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
             if !words.is_empty() {
                 return exec_name(&words);
@@ -428,8 +445,8 @@ fn steps_from(raw: Vec<RawStep>) -> Vec<Step> {
     raw.into_iter()
         .enumerate()
         .map(|(i, s)| match s {
-            RawStep::Cmd(cmd) => Step { name: step_name(&cmd, i), cmd },
-            RawStep::Named { name, cmd } => Step { name: name.unwrap_or_else(|| step_name(&cmd, i)), cmd },
+            RawStep::Cmd(cmd) => Step::shell(step_name(&cmd, i), cmd),
+            RawStep::Named { name, cmd } => Step::shell(name.unwrap_or_else(|| step_name(&cmd, i)), cmd),
         })
         .collect()
 }
@@ -871,6 +888,9 @@ mod tests {
         assert_eq!(exec_name(&v(&["/scratch/godot/Godot_v4", "--headless", "--script", "tests/run_tests.gd"])), "Godot_v4 run_tests.gd");
         assert_eq!(exec_name(&v(&["bash", "-c", "make deploy; echo done"])), "make deploy");
         assert_eq!(exec_name(&v(&["sh", "-c", "echo hi"])), "echo hi");
+        assert_eq!(exec_name(&v(&["cmd", "/C", "echo hi& exit /b 3"])), "echo hi");
+        assert_eq!(exec_name(&v(&["C:\\Windows\\System32\\cmd.exe", "/c", "npm test"])), "npm test");
+        assert_eq!(exec_name(&v(&["pwsh", "-NoProfile", "-Command", "make deploy"])), "make deploy");
         let exec = |dir: &str, copy: u32, run: u64| {
             let x =
                 Exec { dir: dir.into(), argv: v(&["make", "test"]), repo: "Kepler452b".into(), copy, run, mem: None, env: BTreeMap::new() };
@@ -881,6 +901,7 @@ mod tests {
         assert_eq!(d.label, "Kepler452b · make test");
         assert!(d.heavy && d.origin == Origin::Exec);
         assert_eq!(d.steps[0].cmd, "make test");
+        assert_eq!(d.steps[0].argv, Some(v(&["make", "test"])));
         // A second copy queued beside the first is a job of its own, with its own log.
         let d2 = exec("/code/kepler-wt", 2, 8);
         assert_eq!(d2.id, "exec.kepler452b.make-test-2");

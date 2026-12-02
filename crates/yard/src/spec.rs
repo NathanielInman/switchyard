@@ -1,7 +1,8 @@
 //! The file the daemon hands to the runner inside a unit.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use yard_core::manifest::{Retry, Step, Watch};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +19,9 @@ pub struct RunSpec {
     /// Program and flag that run a command string, e.g. ["bash", "-c"].
     #[serde(default)]
     pub shell: Vec<String>,
+    /// The phase's environment is in a file beside this one.
+    #[serde(default)]
+    pub env_file: bool,
 }
 
 impl RunSpec {
@@ -46,16 +50,78 @@ pub fn shell_command(shell: &[String], cmd: &str) -> std::process::Command {
     c
 }
 
-impl RunSpec {
-    pub fn exit_file(&self, phase: &str) -> PathBuf {
-        exit_file(self.run, phase)
-    }
-}
-
 pub fn exit_file(run: u64, phase: &str) -> PathBuf {
     yard_core::paths::runs_dir().join(format!("{run}.{phase}.exit"))
 }
 
+/// A phase's environment: private to the user, read and deleted by the runner
+/// before it does anything else. The command line and a unit's properties can
+/// be read by others, and an environment is where secrets live.
+pub fn env_file(run: u64, phase: &str) -> PathBuf {
+    yard_core::paths::runs_dir().join(format!("{run}.{phase}.env"))
+}
+
+/// Takes a phase's environment out of its file, next to the spec at `spec`.
+pub fn take_env(spec: &Path, run: u64, phase: &str) -> std::io::Result<BTreeMap<String, String>> {
+    let path = spec.with_file_name(format!("{run}.{phase}.env"));
+    let text = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_str(&text?).map_err(std::io::Error::other)
+}
+
+/// Whether the system can hold this variable at all.
+pub fn env_ok(name: &str, value: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0')
+}
+
+/// Writes a file only the user can read, replacing any old one in one step.
+pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let done = o.open(&tmp).and_then(|mut f| f.write_all(text.as_bytes())).and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 pub fn spec_file(run: u64) -> PathBuf {
     yard_core::paths::runs_dir().join(format!("{run}.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_environment_is_private_and_taken_once() {
+        let d = std::env::temp_dir().join(format!("yard-env-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let spec = d.join("7.json");
+        let env: BTreeMap<String, String> =
+            [("PLAIN", "a b"), ("BASH_FUNC_x%%", "() {  echo hi\n}"), ("RAW", "  ~/x $HOME ")].map(|(k, v)| (k.into(), v.into())).into();
+        let file = d.join("7.build.env");
+        write_private(&file, &serde_json::to_string(&env).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(take_env(&spec, 7, "build").unwrap(), env);
+        assert!(!file.exists());
+        assert!(take_env(&spec, 7, "build").is_err());
+        assert!(env_ok("BASH_FUNC_x%%", "() { :; }") && env_ok("A", ""));
+        assert!(!env_ok("", "x") && !env_ok("=C:", "C:\\") && !env_ok("A", "\0"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
