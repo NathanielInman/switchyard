@@ -60,10 +60,7 @@ fn code_of(status: ExitStatus) -> i32 {
 fn oom_killed() -> bool {
     let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") else { return false };
     let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::")) else { return false };
-    let events = format!("/sys/fs/cgroup{}/memory.events", path.trim());
-    std::fs::read_to_string(events)
-        .map(|t| t.lines().any(|l| l.strip_prefix("oom_kill ").and_then(|n| n.trim().parse::<u64>().ok()).is_some_and(|n| n > 0)))
-        .unwrap_or(false)
+    crate::sys::cgroup_oom(Path::new(&format!("/sys/fs/cgroup{}", path.trim())))
 }
 
 /// Elsewhere the supervisor knows (it enforced the cap itself).
@@ -72,12 +69,43 @@ fn oom_killed() -> bool {
     false
 }
 
-fn finish(spec: &RunSpec, path: &str, phase: &str, code: i32, oom: bool) {
+fn finish(spec: &RunSpec, path: &str, phase: &str, code: i32, oom: bool) -> i32 {
     // Beside the spec, wherever that is: the environment may not be known.
     let exit = Path::new(path).with_file_name(format!("{}.{phase}.exit", spec.run));
-    let _ = std::fs::write(exit, format!("{code} {}\n", oom as u8));
-    let _ = request(&Request::Finished { run: spec.run, phase: phase.into(), code, oom });
+    let written = std::fs::write(exit, format!("{code} {}\n", oom as u8)).is_ok();
+    let told = request(&Request::Finished { run: spec.run, phase: phase.into(), code, oom }).is_ok();
+    // The result is handed over, so the unit itself ended well: systemd drops
+    // it at once, and keeps only one whose runner was killed.
+    if written || told {
+        0
+    } else {
+        code
+    }
 }
+
+/// Out of memory, the kernel takes a step before the runner: one kill may not
+/// free enough at once, and the next would be whatever is left in the unit.
+#[cfg(target_os = "linux")]
+fn killed_first(c: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let own = std::fs::read_to_string("/proc/self/oom_score_adj").ok().and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0);
+    let score = (own + 300).min(1000).to_string();
+    unsafe {
+        c.pre_exec(move || {
+            // Only calls that are safe between fork and exec. Raising one's own
+            // score is always allowed; if not, nothing is lost.
+            let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                libc::write(fd, score.as_ptr() as *const _, score.len());
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn killed_first(_c: &mut std::process::Command) {}
 
 /// Runs a program with its arguments as they are. On Windows PATHEXT applies,
 /// so `npm` finds npm.cmd as it would at a prompt.
@@ -86,7 +114,9 @@ fn run_program(argv: &[String], out: File, err: File) -> std::io::Result<ExitSta
         return Err(std::io::Error::other("nothing to run"));
     };
     let start = |program: &std::ffi::OsStr, args: &[String], out: File, err: File| {
-        std::process::Command::new(program).args(args).stdin(Stdio::null()).stdout(out).stderr(err).status()
+        let mut c = std::process::Command::new(program);
+        killed_first(&mut c);
+        c.args(args).stdin(Stdio::null()).stdout(out).stderr(err).status()
     };
     #[cfg(windows)]
     {
@@ -129,7 +159,11 @@ pub fn build(path: &str) -> Result<i32> {
             let err = log.try_clone()?;
             let status = match &step.argv {
                 Some(argv) => run_program(argv, out, err),
-                None => spec.shell_command(&step.cmd).stdin(Stdio::null()).stdout(out).stderr(err).status(),
+                None => {
+                    let mut c = spec.shell_command(&step.cmd);
+                    killed_first(&mut c);
+                    c.stdin(Stdio::null()).stdout(out).stderr(err).status()
+                }
             };
             code = match status {
                 Ok(s) => code_of(s),
@@ -162,14 +196,12 @@ pub fn build(path: &str) -> Result<i32> {
             let why = if oom { " · out of memory" } else { "" };
             writeln!(log, "===== exit {code} · step {n} of {total} · stopped{why} =====")?;
             log.flush()?;
-            finish(&spec, path, "build", code, oom);
-            return Ok(code);
+            return Ok(finish(&spec, path, "build", code, oom));
         }
     }
     writeln!(log, "===== build ok · {} =====", duration(started.elapsed().as_secs_f64()))?;
     log.flush()?;
-    finish(&spec, path, "build", 0, false);
-    Ok(0)
+    Ok(finish(&spec, path, "build", 0, false))
 }
 
 struct WatchRule {
@@ -257,6 +289,5 @@ pub fn launch(path: &str) -> Result<i32> {
     writeln!(log, "===== run ended · exit {code} =====")?;
     log.flush()?;
     let oom = code != 0 && oom_killed();
-    finish(&spec, path, "launch", code, oom);
-    Ok(code)
+    Ok(finish(&spec, path, "launch", code, oom))
 }

@@ -98,9 +98,10 @@ reopening the named job.
 On Linux with systemd a phase looks like this:
 
 ```
-systemd-run --user --collect --unit switchyard-<task>-<run>-build \
-  -p MemoryMax=12G -p MemorySwapMax=0 -p CPUWeight=idle --nice 19 \
-  --working-directory <dir> --setenv ... -- yard __build <spec.json>
+systemd-run --user --unit switchyard-<task>-<run>-build \
+  -p OOMPolicy=continue -p KillMode=control-group -p TimeoutStopSec=10 \
+  -p MemoryMax=12G -p MemorySwapMax=0 -p CPUWeight=idle -p Nice=19 \
+  --working-directory <dir> -- yard __build <spec.json>
 ```
 
 The phase's environment is not on that command line, nor in the unit's
@@ -129,10 +130,19 @@ next build.
 to the log (`===== step 2/3: import =====`), runs the command through the
 configured `shell` (bash on Linux and macOS; pwsh, powershell or cmd on
 Windows) with stdout and stderr appended to the log, applies the retry policy
-and reports progress over the socket. When it finishes it writes an exit file
-and reports the result. If it vanishes without an exit file, the daemon asks
-systemd for the unit's `Result`, which is how an out-of-memory kill becomes the
-message "killed: hit 12G memory cap" instead of a bare red lamp.
+and reports progress over the socket. An exec's command is run directly,
+program and arguments as given, with no shell in between. When the runner
+finishes it writes an exit file, reports the result and exits 0, so its unit
+ends well and systemd forgets it.
+
+With `OOMPolicy=continue` an out-of-memory kill takes the process that ran out
+(the compiler, the test), not the runner, which then reports it: that is how
+the lamp says "killed: hit 12G memory cap" instead of just turning red. The
+steps run with a higher `oom_score_adj` than the runner, so the kernel takes
+them first. If the runner itself vanishes without an exit file, the daemon
+asks systemd for the unit's `Result` and `OOMKills`. Such a unit stays in the
+failed state until then (there is no `--collect`), and the daemon clears it
+once it has read why.
 
 `yard __launch` runs the `run` command. It pipes the output through itself so
 it can apply **watch rules**: regexes that raise a throttled notification when

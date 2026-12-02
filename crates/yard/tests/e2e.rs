@@ -1173,3 +1173,65 @@ fn runs_an_older_daemon_left_are_picked_up() {
     assert_eq!(o.status.code(), Some(6), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("old-one"), "{o:?}");
 }
+
+/// Units of this sandbox's daemon the user manager still knows, whatever
+/// their state. Other tests' units are told apart by the task's name.
+#[cfg(target_os = "linux")]
+fn units_of(task: &str) -> Vec<String> {
+    let o = Command::new("systemctl")
+        .args(["--user", "list-units", "--all", "--plain", "--no-legend", &format!("switchyard-{task}-*")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_out_of_memory_kill_says_so_and_leaves_no_unit() {
+    let sb = Sandbox::new("oom");
+    let doctor = sb.cmd().arg("doctor").output().unwrap();
+    if !String::from_utf8_lossy(&doctor.stdout).contains("task backend: systemd") {
+        return;
+    }
+    let tag = format!("oom{}", std::process::id());
+    let work = sb.root.join("work").to_string_lossy().to_string();
+    std::fs::write(
+        sb.root.join("config/tasks.d/oom.toml"),
+        format!(
+            r#"
+[defaults]
+dir = "{work}"
+notify = "never"
+mem = "48M"
+[task.{tag}-step]
+steps = ["head -c 400M /dev/zero | tail > /dev/null"]
+[task.{tag}-runner]
+steps = ["kill -9 $PPID; sleep 5"]
+[task.{tag}-fail]
+steps = ["exit 3"]
+[task.{tag}-ok]
+steps = ["true"]
+"#
+        ),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    for (what, phases, message) in [
+        // The step is killed, the runner lives to tell.
+        ("step", vec!["failed"], "killed: hit the 48 MB memory cap"),
+        // The runner is killed: systemd knows.
+        ("runner", vec!["failed"], "step 1 of 1 crashed (signal 9)"),
+        ("fail", vec!["failed"], "exit 3 in step 1 of 1"),
+        ("ok", vec!["ok"], ""),
+    ] {
+        let id = format!("{tag}-{what}");
+        sb.run(&id);
+        let t = sb.wait_for(&id, &phases, 30);
+        assert!(t["message"].as_str().unwrap_or("").starts_with(message), "{what}: {t}");
+    }
+    let start = Instant::now();
+    while !units_of(&tag).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "units pile up: {:?}", units_of(&tag));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}

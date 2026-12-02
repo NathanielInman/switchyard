@@ -63,7 +63,8 @@ pub trait Supervisor {
     fn stop(&mut self, h: &Handle);
     /// Why a run vanished without writing its exit file.
     fn post_mortem(&mut self, h: &Handle) -> Ended;
-    /// The run is over; drop anything kept for it.
+    /// The run is over; drop anything kept for it. `failed`: its unit may not
+    /// have ended cleanly.
     fn forget(&mut self, h: &Handle, failed: bool);
 }
 
@@ -158,6 +159,8 @@ pub mod systemd {
         cgroup: Option<PathBuf>,
         tries: u32,
         cpu_prev: Option<(u64, Instant)>,
+        /// The kernel killed something in it for passing the cap.
+        oom: bool,
     }
 
     #[derive(Default)]
@@ -172,11 +175,19 @@ pub mod systemd {
 
         fn spawn(&mut self, s: &Spawn) -> Result<Handle, String> {
             let mut c = Command::new("systemd-run");
-            c.args(["--user", "--quiet", "--collect"]);
+            // No --collect: a failed unit has to stay until `post_mortem` has
+            // read why. The runner exits 0 once it has handed its result over,
+            // so only a unit whose runner was killed fails, and `forget`
+            // clears that one.
+            c.args(["--user", "--quiet"]);
             c.arg(format!("--unit={}", s.name));
             c.arg(format!("--description={}", s.description));
             c.arg(format!("--working-directory={}", s.dir.display()));
             c.args(["-p", "KillMode=control-group", "-p", "TimeoutStopSec=10"]);
+            // An out-of-memory kill takes the compiler or the test, not the
+            // runner, which then reports what happened. systemd's default would
+            // stop the whole unit first.
+            c.args(["-p", "OOMPolicy=continue"]);
             if let Some(m) = s.mem {
                 c.args(["-p", &format!("MemoryMax={}", yard_core::size::systemd(m)), "-p", "MemorySwapMax=0"]);
             }
@@ -188,7 +199,7 @@ pub mod systemd {
             match c.output() {
                 Ok(o) if o.status.success() => {
                     self.state.insert(s.name.clone(), State::default());
-                    Ok(Handle { name: s.name.clone(), pid: None, mem_cap: s.mem })
+                    Ok(Handle { name: s.name.clone(), mem_cap: s.mem, ..Default::default() })
                 }
                 Ok(o) => Err(format!("systemd-run failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
                 Err(e) => Err(format!("could not run systemd-run: {e}")),
@@ -206,6 +217,7 @@ pub mod systemd {
                 return Usage::default();
             }
             let mem = sys::read_u64(&cg.join("memory.current"));
+            st.oom |= sys::cgroup_oom(&cg);
             let mut cpu = None;
             if let Some(u) = sys::cpu_usage_usec(&cg) {
                 let now = Instant::now();
@@ -225,7 +237,7 @@ pub mod systemd {
         }
 
         fn post_mortem(&mut self, h: &Handle) -> Ended {
-            let props = sys::unit_properties(&h.name, &["ActiveState", "Result", "ExecMainStatus"]);
+            let props = sys::unit_properties(&h.name, &["ActiveState", "Result", "OOMKills", "ExecMainCode", "ExecMainStatus"]);
             let state = props.get("ActiveState").map(String::as_str).unwrap_or("");
             if matches!(state, "active" | "activating" | "reloading") {
                 // Still there: the cgroup lookup was wrong; try again.
@@ -235,12 +247,18 @@ pub mod systemd {
                 }
                 return Ended::Code(-1);
             }
-            if props.get("Result").is_some_and(|r| r == "oom-kill") {
+            // With OOMPolicy=continue a runner that was taken too ends as
+            // "signal"; newer systemd counts the kills.
+            let kills = props.get("OOMKills").and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+            if kills > 0 || props.get("Result").is_some_and(|r| r == "oom-kill") || self.state.get(&h.name).is_some_and(|s| s.oom) {
                 return Ended::Oom;
             }
-            match props.get("ExecMainStatus").and_then(|s| s.parse::<i32>().ok()) {
-                Some(c) if c != 0 => Ended::Code(c),
-                _ => Ended::Unknown,
+            let status = props.get("ExecMainStatus").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            match props.get("ExecMainCode").map(String::as_str) {
+                _ if status == 0 => Ended::Unknown,
+                // CLD_KILLED and CLD_DUMPED: the status is a signal.
+                Some("2" | "3") => Ended::Code(128 + status),
+                _ => Ended::Code(status),
             }
         }
 

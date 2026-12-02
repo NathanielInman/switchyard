@@ -275,6 +275,13 @@ pub fn cpu_usage_usec(cg: &Path) -> Option<u64> {
     t.lines().find_map(|l| l.strip_prefix("usage_usec ")).and_then(|v| v.trim().parse().ok())
 }
 
+/// The kernel has killed something in the cgroup for passing its cap.
+#[cfg(target_os = "linux")]
+pub fn cgroup_oom(cg: &Path) -> bool {
+    std::fs::read_to_string(cg.join("memory.events"))
+        .is_ok_and(|t| t.lines().any(|l| l.strip_prefix("oom_kill ").and_then(|n| n.trim().parse::<u64>().ok()).is_some_and(|n| n > 0)))
+}
+
 /// True when the cgroup still has processes in it.
 #[cfg(target_os = "linux")]
 pub fn cgroup_alive(cg: &Path) -> bool {

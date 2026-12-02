@@ -1602,7 +1602,7 @@ impl Daemon {
         let Some(rec) = self.runs.remove(&run) else { return };
         self.save_runs();
         let _ = std::fs::remove_file(exit_file(run, "build"));
-        self.sup.forget(&rec.handle, code != 0);
+        self.sup.forget(&rec.handle, code != 0 || rec.stopping);
         let task = rec.task.clone();
         match rec.phase {
             RunPhase::Build => self.end_build(rec, code, oom),
