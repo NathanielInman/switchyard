@@ -24,6 +24,21 @@ pub struct Handle {
     pub pid: Option<u32>,
     #[serde(default)]
     pub mem_cap: Option<u64>,
+    /// When that process started, in the kernel's own terms, and in which
+    /// boot: a number alone may be another process by the time it is read
+    /// back (process backend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+}
+
+impl Handle {
+    /// The run a unit or job is of: "switchyard-<task>-<run>-<phase>".
+    #[cfg(unix)]
+    fn run(&self) -> Option<&str> {
+        self.name.rsplit('-').nth(1)
+    }
 }
 
 #[allow(dead_code)]
@@ -296,10 +311,11 @@ impl Tree {
         self.sys.as_ref()?.process(sysinfo::Pid::from_u32(pid)).map(|p| p.memory())
     }
 
+    /// The process and its descendants that exist.
     #[allow(dead_code)]
-    fn usage(&self, root: u32) -> (u64, f32, usize) {
+    fn members(&self, root: u32) -> Vec<u32> {
         use sysinfo::Pid;
-        let Some(sys) = self.sys.as_ref() else { return (0, 0.0, 0) };
+        let Some(sys) = self.sys.as_ref() else { return vec![] };
         let procs = sys.processes();
         let mut children: BTreeMap<Pid, Vec<Pid>> = BTreeMap::new();
         for (pid, p) in procs {
@@ -307,19 +323,75 @@ impl Tree {
                 children.entry(parent).or_default().push(*pid);
             }
         }
-        let (mut mem, mut cpu, mut n) = (0u64, 0f32, 0usize);
+        let mut out = vec![];
         let mut stack = vec![Pid::from_u32(root)];
         while let Some(pid) = stack.pop() {
-            if let Some(p) = procs.get(&pid) {
-                mem += p.memory();
-                cpu += p.cpu_usage();
-                n += 1;
+            if procs.contains_key(&pid) {
+                out.push(pid.as_u32());
             }
             if let Some(c) = children.get(&pid) {
                 stack.extend(c.iter().copied());
             }
         }
-        (mem, cpu, n)
+        out
+    }
+
+    #[allow(dead_code)]
+    fn usage(&self, root: u32) -> (u64, f32, usize) {
+        let Some(sys) = self.sys.as_ref() else { return (0, 0.0, 0) };
+        let members = self.members(root);
+        let (mut mem, mut cpu) = (0u64, 0f32);
+        for p in members.iter().filter_map(|pid| sys.process(sysinfo::Pid::from_u32(*pid))) {
+            mem += p.memory();
+            cpu += p.cpu_usage();
+        }
+        (mem, cpu, members.len())
+    }
+}
+
+/// Who a process is, beyond its number.
+#[cfg(unix)]
+pub mod who {
+    /// When `pid` started: clock ticks since boot on Linux, microseconds on
+    /// macOS. None when there is no such process.
+    #[cfg(target_os = "linux")]
+    pub fn started(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name may hold anything; what follows its closing bracket does not.
+        stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn started(pid: u32) -> Option<u64> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let n = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut _, size) };
+        (n == size).then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn started(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    /// Names this boot; another boot's process numbers mean nothing in it.
+    #[cfg(target_os = "linux")]
+    pub fn boot() -> Option<String> {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn boot() -> Option<String> {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let r =
+            unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr() as *mut _, &mut len, std::ptr::null_mut(), 0) };
+        (r == 0).then(|| String::from_utf8_lossy(&buf[..len]).trim_end_matches('\0').to_string())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn boot() -> Option<String> {
+        None
     }
 }
 
@@ -329,21 +401,47 @@ pub mod process {
     use std::collections::HashMap;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct State {
         oom: bool,
+        /// Started by this daemon, or found to be what the handle says: its
+        /// group stays ours when the process that led it is gone.
+        ours: bool,
     }
 
     pub struct Process {
         tree: Tree,
-        last_refresh: Option<std::time::Instant>,
+        last_refresh: Option<Instant>,
         state: HashMap<String, State>,
     }
 
     impl Process {
         pub fn new() -> Process {
             Process { tree: Tree::new(), last_refresh: None, state: HashMap::new() }
+        }
+
+        /// The process group of a handle, when it lives and is still the one
+        /// the handle was made for.
+        fn group(&mut self, h: &Handle) -> Option<u32> {
+            let pid = h.pid.filter(|p| group_alive(*p))?;
+            if h.boot.is_some() && h.boot != who::boot() {
+                return None;
+            }
+            let known = self.state.get(&h.name).is_some_and(|s| s.ours);
+            let ours = match (who::started(pid), h.started) {
+                (Some(now), Some(then)) => now == then,
+                // The leader is gone: a group's number is not given out again
+                // while the group lives, so what we knew still holds.
+                (None, _) => known,
+                // From a daemon that did not note when it started.
+                (Some(_), None) => known || is_runner(pid),
+            };
+            if ours {
+                self.state.entry(h.name.clone()).or_default().ours = true;
+            }
+            ours.then_some(pid)
         }
     }
 
@@ -356,6 +454,73 @@ pub mod process {
         unsafe {
             libc::kill(-(pgid as i32), sig);
         }
+    }
+
+    /// A process and when it started, so a signal never reaches a later one.
+    #[derive(Clone, Copy, PartialEq)]
+    struct Proc {
+        pid: u32,
+        started: Option<u64>,
+    }
+
+    impl Proc {
+        fn of(pid: u32) -> Proc {
+            Proc { pid, started: who::started(pid) }
+        }
+        fn alive(&self) -> bool {
+            self.started.is_some() && who::started(self.pid) == self.started
+        }
+        fn signal(&self, sig: i32) {
+            if self.alive() {
+                unsafe {
+                    libc::kill(self.pid as i32, sig);
+                }
+            }
+        }
+    }
+
+    fn is_runner(pid: u32) -> bool {
+        let Ok(mut sys) = sysinfo::System::new() else { return false };
+        let id = sysinfo::Pid::from_u32(pid);
+        let kind = sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[id]), true, kind);
+        sys.process(id).is_some_and(|p| p.cmd().iter().any(|a| a == "__build" || a == "__launch"))
+    }
+
+    /// Everything a run started that a signal to its group would miss:
+    /// descendants in a session of their own, and processes cut loose from
+    /// the tree that still carry the run's environment.
+    fn strays(root: u32, run: Option<&str>) -> Vec<Proc> {
+        let Ok(mut sys) = sysinfo::System::new() else { return vec![] };
+        let kind = sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::Always);
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+        let tree = Tree { sys: Some(sys) };
+        let mut pids = tree.members(root);
+        if let Some(run) = run {
+            let mark = format!("YARD_RUN={run}");
+            let procs = tree.sys.as_ref().map(|s| s.processes());
+            pids.extend(procs.into_iter().flatten().filter(|(_, p)| p.environ().iter().any(|v| *v == *mark)).map(|(pid, _)| pid.as_u32()));
+        }
+        pids.sort();
+        pids.dedup();
+        pids.into_iter().filter(|p| *p != std::process::id() && *p > 1).map(Proc::of).collect()
+    }
+
+    /// Ends a group and its strays: asked first, killed after `patience`.
+    fn end(pid: u32, strays: &[Proc], patience: Duration) {
+        signal_group(pid, libc::SIGTERM);
+        strays.iter().for_each(|p| p.signal(libc::SIGTERM));
+        let start = Instant::now();
+        while start.elapsed() < patience {
+            if !group_alive(pid) && !strays.iter().any(Proc::alive) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if group_alive(pid) {
+            signal_group(pid, libc::SIGKILL);
+        }
+        strays.iter().for_each(|p| p.signal(libc::SIGKILL));
     }
 
     impl Supervisor for Process {
@@ -375,6 +540,13 @@ pub mod process {
                 Command::new(&s.program)
             };
             c.args(&s.args).current_dir(s.dir);
+            let mut handle = Handle { name: s.name.clone(), mem_cap: s.mem, ..Default::default() };
+            // What `strays` knows the run's processes by. The daemon may have
+            // been started inside another run; its variable stops here.
+            match handle.run() {
+                Some(run) => c.env("YARD_RUN", run),
+                None => c.env_remove("YARD_RUN"),
+            };
             c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             let nice = if s.idle { s.nice } else { 0 };
             unsafe {
@@ -388,42 +560,45 @@ pub mod process {
             }
             let mut child = c.spawn().map_err(|e| format!("could not start {}: {e}", s.program.display()))?;
             let pid = child.id();
+            // Not reaped yet, so the number is still its own.
+            handle.pid = Some(pid);
+            handle.started = who::started(pid);
+            handle.boot = who::boot();
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            self.state.insert(s.name.clone(), State::default());
-            Ok(Handle { name: s.name.clone(), pid: Some(pid), mem_cap: s.mem })
+            self.state.insert(s.name.clone(), State { ours: true, ..Default::default() });
+            Ok(handle)
         }
 
         fn poll(&mut self, h: &Handle) -> Usage {
-            let Some(pid) = h.pid else { return Usage::default() };
-            if !group_alive(pid) {
-                return Usage::default();
-            }
+            let Some(pid) = self.group(h) else { return Usage::default() };
             // One process table refresh per tick, shared by every run.
             if self.last_refresh.is_none_or(|t| t.elapsed().as_millis() > 500) {
                 self.tree.refresh();
-                self.last_refresh = Some(std::time::Instant::now());
+                self.last_refresh = Some(Instant::now());
             }
             let (mem, cpu, n) = self.tree.usage(pid);
             if let Some(cap) = h.mem_cap {
                 if mem > cap {
                     // The soft cap: the kernel will not do it here, so we do.
                     self.state.entry(h.name.clone()).or_default().oom = true;
+                    let members: Vec<Proc> = self.tree.members(pid).into_iter().map(Proc::of).collect();
                     signal_group(pid, libc::SIGKILL);
+                    members.iter().for_each(|p| p.signal(libc::SIGKILL));
                 }
             }
             Usage { alive: true, mem: (n > 0).then_some(mem), cpu: (n > 0).then_some(cpu) }
         }
 
         fn stop(&mut self, h: &Handle) {
-            let Some(pid) = h.pid else { return };
-            signal_group(pid, libc::SIGTERM);
+            let Some(pid) = self.group(h) else { return };
+            let run = h.run().map(String::from);
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(10));
-                if group_alive(pid) {
-                    signal_group(pid, libc::SIGKILL);
-                }
+                // Found before anything is signalled: a parent that dies takes
+                // the trail to its children with it.
+                let strays = strays(pid, run.as_deref());
+                end(pid, &strays, Duration::from_secs(10));
             });
         }
 
@@ -436,7 +611,21 @@ pub mod process {
         }
 
         fn forget(&mut self, h: &Handle, _failed: bool) {
+            let group = self.group(h);
             self.state.remove(&h.name);
+            // What a step left in the background goes with the phase, as in a
+            // systemd unit. The runner reports before it exits: let it.
+            let Some(pid) = group else { return };
+            let leader = Proc { pid, started: h.started.or_else(|| who::started(pid)) };
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while leader.alive() && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if group_alive(pid) {
+                    end(pid, &[], Duration::from_secs(5));
+                }
+            });
         }
     }
 }
@@ -595,7 +784,7 @@ pub mod job {
                 let _ = child.wait();
             });
             self.state.insert(s.name.clone(), State { job, cpu_prev: None });
-            Ok(Handle { name: s.name.clone(), pid: Some(pid), mem_cap: s.mem })
+            Ok(Handle { name: s.name.clone(), pid: Some(pid), mem_cap: s.mem, ..Default::default() })
         }
 
         fn poll(&mut self, h: &Handle) -> Usage {
@@ -667,27 +856,123 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn spawn(p: &mut process::Process, name: &str, script: &str) -> Handle {
+        let dir = std::env::temp_dir();
+        p.spawn(&Spawn {
+            name: name.into(),
+            description: "test".into(),
+            dir: &dir,
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            mem: None,
+            idle: true,
+            nice: 19,
+        })
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn pause(ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn process_backend_runs_and_stops() {
         let mut p = process::Process::new();
-        let dir = std::env::temp_dir();
-        let h = p
-            .spawn(&Spawn {
-                name: "yard-test".into(),
-                description: "test".into(),
-                dir: &dir,
-                program: "sh".into(),
-                args: vec!["-c".into(), "sleep 30".into()],
-                mem: None,
-                idle: true,
-                nice: 19,
-            })
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let h = spawn(&mut p, "yard-test", "sleep 30");
+        pause(300);
         assert!(p.poll(&h).alive);
         p.stop(&h);
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        pause(1000);
         assert!(!p.poll(&h).alive);
         assert_eq!(p.post_mortem(&h), Ended::Unknown);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn another_process_with_the_same_number_is_not_ours() {
+        let h = spawn(&mut process::Process::new(), "switchyard-t-91-build", "exec sleep 30");
+        pause(200);
+        assert!(h.started.is_some() && h.boot.is_some());
+        let alive = |h: &Handle| process::Process::new().poll(h).alive;
+        assert!(alive(&h), "a daemon that comes later finds it");
+        let reused = Handle { started: h.started.map(|s| s + 1), ..h.clone() };
+        let rebooted = Handle { boot: Some("another boot".into()), ..h.clone() };
+        // As an older daemon saved it: only a runner of ours will do.
+        let old = Handle { started: None, boot: None, ..h.clone() };
+        for (what, not) in [("reused", reused), ("rebooted", rebooted), ("old", old)] {
+            assert!(!alive(&not), "{what}");
+            process::Process::new().stop(&not);
+            pause(400);
+            assert!(alive(&h), "{what}: stopping it hit the wrong process");
+        }
+        process::Process::new().stop(&h);
+        pause(1500);
+        assert!(!alive(&h));
+    }
+
+    #[cfg(unix)]
+    fn pid_from(path: &Path) -> i32 {
+        for _ in 0..50 {
+            if let Some(p) = std::fs::read_to_string(path).ok().and_then(|t| t.trim().parse().ok()) {
+                return p;
+            }
+            pause(100);
+        }
+        panic!("{} never came", path.display());
+    }
+
+    #[cfg(unix)]
+    fn gone(pid: i32) -> bool {
+        (0..50).any(|_| {
+            pause(100);
+            unsafe { libc::kill(pid, 0) != 0 }
+        })
+    }
+
+    /// A child left in the background ends with its phase.
+    #[cfg(unix)]
+    #[test]
+    fn process_backend_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("yard-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("bg");
+        let mut p = process::Process::new();
+        let h = spawn(&mut p, "switchyard-t-92-build", &format!("sleep 60 & echo $! > '{}'", f.display()));
+        let bg = pid_from(&f);
+        assert!(p.poll(&h).alive, "the group lives on in the background child");
+        p.forget(&h, false);
+        assert!(gone(bg), "the background child outlived the phase");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stopping reaches a child that left for a session of its own, and one
+    /// that cut itself loose from the tree as well.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_backend_stops_children_in_other_sessions() {
+        if which("setsid").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("yard-setsid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kept, loose) = (dir.join("kept"), dir.join("loose"));
+        let mut p = process::Process::new();
+        let run = 930_000 + std::process::id() as u64;
+        let h = spawn(
+            &mut p,
+            &format!("switchyard-t-{run}-build"),
+            &format!(
+                "setsid sh -c 'echo $$ > {}; exec sleep 60' & (setsid sh -c 'echo $$ > {}; exec sleep 60' &) ; wait",
+                kept.display(),
+                loose.display()
+            ),
+        );
+        let (kept, loose) = (pid_from(&kept), pid_from(&loose));
+        p.stop(&h);
+        assert!(gone(kept), "the child in its own session outlived the stop");
+        assert!(gone(loose), "the child cut loose outlived the stop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

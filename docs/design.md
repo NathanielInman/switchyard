@@ -93,7 +93,15 @@ with `SWITCHYARD_BACKEND=process` on Linux):
 
 Every backend leaves tasks running if the daemon exits, and the daemon picks
 them up again from the runs file: by unit name, by process group, or by
-reopening the named job.
+reopening the named job (whose name lives as long as a handle to it does, so
+the runner holds one). A process group is only taken for ours when the process
+that leads it started when the runs file says, in the same boot: its number
+alone may belong to something else by then.
+
+When a phase ends, what it left running ends with it: the unit's cgroup, or on
+the process backend its process group. Stopping on the process backend also
+reaches children that moved to a session of their own, as far as they can be
+found (by parentage, or by the run's `YARD_RUN` in their environment).
 
 On Linux with systemd a phase looks like this:
 
