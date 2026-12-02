@@ -2,6 +2,7 @@
 //! most needs you, tag chips to narrow the list, and a card per repo with
 //! its details and the clean-up actions.
 
+use crate::historyview::{state_lamp, Shape, CAUTION, DIM, FROST, GO, IDLE, STOP};
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -11,13 +12,6 @@ use std::time::Instant;
 use yard_core::inspect::{span, ActionKind, InspectionData, Lamp, Repo, Severity};
 use yard_core::model::ago;
 use yard_core::size::human;
-
-const GO: (f64, f64, f64) = (0.639, 0.745, 0.549);
-const STOP: (f64, f64, f64) = (0.749, 0.380, 0.416);
-const CAUTION: (f64, f64, f64) = (0.922, 0.796, 0.545);
-const FROST: (f64, f64, f64) = (0.533, 0.753, 0.816);
-const IDLE: (f64, f64, f64) = (0.333, 0.357, 0.392);
-const DIM: (f64, f64, f64) = (0.486, 0.514, 0.557);
 
 /// How long an action key or button has to be held.
 const HOLD_MS: f64 = 1200.0;
@@ -46,36 +40,14 @@ fn label(text: &str, class: &str) -> gtk::Label {
     l
 }
 
-fn lamp_color(l: Lamp) -> (f64, f64, f64) {
-    match l {
-        Lamp::Act => STOP,
-        Lamp::Tidy => CAUTION,
-        Lamp::Clear => GO,
-        Lamp::Quiet => IDLE,
-    }
-}
-
 fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
-    let a = gtk::DrawingArea::new();
-    a.set_content_width(14);
-    a.set_content_height(14);
-    a.set_valign(gtk::Align::Center);
-    a.set_draw_func(move |_, cr, w, h| {
-        let (cx, cy, r) = (w as f64 / 2.0, h as f64 / 2.0, 4.6);
-        let c = lamp_color(lamp);
-        if lamp != Lamp::Quiet {
-            let g = cairo::RadialGradient::new(cx, cy, 0.0, cx, cy, r * 1.9);
-            g.add_color_stop_rgba(0.0, c.0, c.1, c.2, 0.4);
-            g.add_color_stop_rgba(1.0, c.0, c.1, c.2, 0.0);
-            let _ = cr.set_source(&g);
-            cr.arc(cx, cy, r * 1.9, 0.0, 2.0 * PI);
-            let _ = cr.fill();
-        }
-        cr.set_source_rgb(c.0, c.1, c.2);
-        cr.arc(cx, cy, r, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-    });
-    a
+    let (c, shape, word) = match lamp {
+        Lamp::Act => (STOP, Shape::Cross, "act on this"),
+        Lamp::Tidy => (CAUTION, Shape::Triangle, "tidy this"),
+        Lamp::Clear => (GO, Shape::Dot, "clear"),
+        Lamp::Quiet => (IDLE, Shape::Ring, "quiet"),
+    };
+    state_lamp(c, shape, lamp != Lamp::Quiet, word)
 }
 
 /// Commits per month: an area under a line, the last month marked.
@@ -537,6 +509,7 @@ impl InspectView {
         let open = |text: &str, which: u8| {
             let b = gtk::Button::with_label(text);
             b.set_focusable(false);
+            crate::board::name_key_button(&b, text);
             b.add_css_class("hist-btn");
             let w = Rc::downgrade(self);
             let dir = r.dir.clone();
@@ -556,10 +529,11 @@ impl InspectView {
     /// A hold-to-confirm button: press and hold (mouse or its key) until the
     /// bar fills.
     fn action_button(self: &Rc<Self>, r: &Repo, kind: ActionKind, key: char, text: &str) -> gtk::Box {
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).accessible_role(gtk::AccessibleRole::Button).build();
         b.add_css_class("insp-act");
         let l = label(&format!("{key}  {text} · hold"), "");
         b.append(&l);
+        b.update_property(&[gtk::accessible::Property::Label(&format!("{text}, hold"))]);
         let bar = gtk::ProgressBar::new();
         bar.add_css_class("insp-hold");
         bar.set_fraction(0.0);

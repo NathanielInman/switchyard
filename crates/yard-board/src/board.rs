@@ -132,6 +132,11 @@ pub struct Board {
     stage: Stage,
     spring: Spring,
     tabs_box: gtk::Box,
+    tabs_scroller: gtk::ScrolledWindow,
+    /// What the tab row shows, so it is rebuilt only when that changes.
+    tabs_shown: RefCell<(Vec<grid::TabLabel>, usize)>,
+    offline: gtk::Label,
+    panel: gtk::Box,
     search: gtk::Entry,
     problems: gtk::Label,
     line: Rc<crate::lineview::LineView>,
@@ -147,6 +152,7 @@ pub struct Board {
     inspect: Rc<crate::inspectview::InspectView>,
     inspect_rev: Cell<u64>,
     recent: gtk::Box,
+    recent_shown: RefCell<Vec<(String, String)>>,
     footer: gtk::Label,
     menu_holder: gtk::Box,
     tx: async_channel::Sender<Msg>,
@@ -198,18 +204,39 @@ impl Board {
         window.set_exclusive_zone(0);
 
         // ---- header
-        let tabs_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let tabs_box =
+            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(2).accessible_role(gtk::AccessibleRole::TabList).build();
         tabs_box.add_css_class("tabs");
-        tabs_box.set_hexpand(true);
+        // More tabs than fit scroll, by wheel and to the active one.
+        let tabs_scroller = gtk::ScrolledWindow::new();
+        tabs_scroller.set_child(Some(&tabs_box));
+        tabs_scroller.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        tabs_scroller.set_hexpand(true);
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let adj = tabs_scroller.hadjustment();
+        wheel.connect_scroll(move |_, _, dy| {
+            adj.set_value(adj.value() + dy * 40.0);
+            glib::Propagation::Stop
+        });
+        tabs_scroller.add_controller(wheel);
         let search = gtk::Entry::new();
         search.add_css_class("search");
         search.set_placeholder_text(Some("/  to filter"));
-        search.set_width_chars(16);
+        search.set_width_chars(13);
         search.set_focusable(true);
+        search.update_property(&[gtk::accessible::Property::Label("Filter")]);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        header.append(&tabs_box);
+        header.append(&tabs_scroller);
         header.append(&search);
 
+        let offline = gtk::Label::builder()
+            .label("Not connected to the Switchyard daemon. This is the last it said; reconnecting.")
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .accessible_role(gtk::AccessibleRole::Alert)
+            .build();
+        offline.add_css_class("offline");
         let problems = label("", "problems");
         problems.set_visible(false);
         problems.set_wrap(true);
@@ -276,6 +303,7 @@ impl Board {
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.append(&header);
+        body.append(&offline);
         body.append(&problems);
         body.append(&line.root);
         body.append(&stack);
@@ -307,6 +335,10 @@ impl Board {
             stage,
             spring,
             tabs_box,
+            tabs_scroller,
+            tabs_shown: RefCell::new((vec![], usize::MAX)),
+            offline,
+            panel,
             search,
             problems,
             line,
@@ -322,6 +354,7 @@ impl Board {
             inspect,
             inspect_rev: Cell::new(u64::MAX),
             recent,
+            recent_shown: RefCell::new(vec![]),
             footer,
             menu_holder,
             tx,
@@ -476,15 +509,8 @@ impl Board {
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
             Msg::OtherDrawerOpened => self.hide(),
-            Msg::Connected => {
-                self.connected.set(true);
-            }
-            Msg::Disconnected => {
-                if self.connected.get() {
-                    self.toast("lost the daemon; reconnecting", true);
-                }
-                self.connected.set(false);
-            }
+            Msg::Connected => self.set_connected(true),
+            Msg::Disconnected => self.set_connected(false),
             Msg::Reply(r) => {
                 if let Some(e) = r.error {
                     self.toast(&e, true);
@@ -518,7 +544,32 @@ impl Board {
         }
     }
 
-    fn send(&self, req: Request) {
+    fn set_connected(&self, on: bool) {
+        self.connected.set(on);
+        self.offline.set_visible(!on);
+        if on {
+            self.panel.remove_css_class("stale-data");
+        } else {
+            self.panel.add_css_class("stale-data");
+            self.let_go();
+        }
+    }
+
+    /// Whether a request can be made now. Says so when it can't: what the
+    /// board shows may be long out of date.
+    fn online(&self) -> bool {
+        let on = self.connected.get();
+        if !on {
+            self.toast("Not connected to the daemon. Nothing ran.", true);
+        }
+        on
+    }
+
+    /// Returns false when there is nobody to send it to.
+    fn send(&self, req: Request) -> bool {
+        if !self.online() {
+            return false;
+        }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = yard_core::protocol::request(&req).unwrap_or_else(|e| Reply::err(format!("{e:#}")));
@@ -527,6 +578,7 @@ impl Board {
                 let _ = tx.send_blocking(Msg::Reply(r));
             }
         });
+        true
     }
 
     fn send_quiet(&self, req: Request) {
@@ -618,16 +670,19 @@ impl Board {
         use crate::inspectview::Action;
         match a {
             Action::Act(dir, action) => {
-                self.toast("Working…", false);
-                self.send(Request::InspectAct { dir, action });
+                if self.send(Request::InspectAct { dir, action }) {
+                    self.toast("Working…", false);
+                }
             }
             Action::Terminal(dir) => {
-                self.send(Request::Open { what: OpenWhat::Terminal, id: None, file: None, line: None, tool: None, dir: Some(dir) });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Terminal, id: None, file: None, line: None, tool: None, dir: Some(dir) }) {
+                    self.hide();
+                }
             }
             Action::Editor(dir) => {
-                self.send(Request::Open { what: OpenWhat::Editor, id: None, file: None, line: None, tool: None, dir: Some(dir) });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Editor, id: None, file: None, line: None, tool: None, dir: Some(dir) }) {
+                    self.hide();
+                }
             }
         }
     }
@@ -647,15 +702,16 @@ impl Board {
                 self.run_with(&r.task, run, confirm);
             }
             Action::OpenLog(r) => {
-                self.send(Request::Open {
+                if self.send(Request::Open {
                     what: OpenWhat::Log,
                     id: Some(r.task.clone()),
                     file: r.log.clone(),
                     line: None,
                     tool: None,
                     dir: None,
-                });
-                self.hide();
+                }) {
+                    self.hide();
+                }
             }
             Action::CopyError(r) => {
                 if let Some(e) = &r.error {
@@ -852,33 +908,60 @@ impl Board {
     }
 
     fn render_tabs(self: &Rc<Self>) {
+        let labels = {
+            let snap = self.snap.borrow();
+            let Some(s) = snap.as_ref() else { return };
+            grid::tab_labels(s, self.shelf.borrow().as_ref().map(|d| d.tools.len()).unwrap_or(0))
+        };
+        let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
+        // Rebuilding on every snapshot would take the button from under a click.
+        let (rebuild, moved) = {
+            let shown = self.tabs_shown.borrow();
+            (shown.0 != labels, shown.1 != active)
+        };
+        if rebuild {
+            self.build_tabs(&labels);
+        }
+        if rebuild || moved {
+            let mut i = 0;
+            let mut c = self.tabs_box.first_child();
+            while let Some(b) = c {
+                if i == active {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+                b.update_state(&[gtk::accessible::State::Selected(Some(i == active))]);
+                c = b.next_sibling();
+                i += 1;
+            }
+            // Once the new widths are laid out.
+            let w = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                if let Some(b) = w.upgrade() {
+                    b.reveal_tab();
+                }
+            });
+        }
+        *self.tabs_shown.borrow_mut() = (labels, active);
+    }
+
+    fn build_tabs(self: &Rc<Self>, labels: &[grid::TabLabel]) {
         while let Some(c) = self.tabs_box.first_child() {
             self.tabs_box.remove(&c);
         }
-        let snap = self.snap.borrow();
-        let Some(s) = snap.as_ref() else { return };
-        let entries = grid::tab_labels(s, self.shelf.borrow().as_ref().map(|d| d.tools.len()).unwrap_or(0));
-        drop(snap);
-        let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-        for (i, t) in entries.into_iter().enumerate() {
-            let b = gtk::Button::new();
+        for (i, t) in labels.iter().enumerate() {
+            let b = gtk::Button::builder().accessible_role(gtk::AccessibleRole::Tab).focusable(false).build();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             row.append(&gtk::Label::new(Some(&t.name)));
             if t.count > 0 {
-                let c = gtk::Label::new(Some(&t.count.to_string()));
-                c.add_css_class("count");
-                row.append(&c);
+                row.append(&label(&t.count.to_string(), "count"));
             }
             if t.failed > 0 {
-                let c = gtk::Label::new(Some(&format!("✕{}", t.failed)));
-                c.add_css_class("failed");
-                row.append(&c);
+                row.append(&label(&format!("✕{}", t.failed), "failed"));
             }
             b.set_child(Some(&row));
-            b.set_focusable(false);
-            if i == active {
-                b.add_css_class("active");
-            }
+            b.update_property(&[gtk::accessible::Property::Label(&t.spoken())]);
             let w = Rc::downgrade(self);
             b.connect_clicked(move |_| {
                 if let Some(b) = w.upgrade() {
@@ -886,6 +969,21 @@ impl Board {
                 }
             });
             self.tabs_box.append(&b);
+        }
+    }
+
+    /// Scrolls the tab row to the active tab.
+    fn reveal_tab(&self) {
+        let mut c = self.tabs_box.first_child();
+        while let Some(b) = c {
+            c = b.next_sibling();
+            if b.has_css_class("active") {
+                if let Some(r) = b.compute_bounds(&self.tabs_box) {
+                    let adj = self.tabs_scroller.hadjustment();
+                    let (left, right) = (r.x() as f64, (r.x() + r.width()) as f64);
+                    adj.set_value(grid::reveal(adj.value(), adj.page_size(), left, right));
+                }
+            }
         }
     }
 
@@ -1105,9 +1203,6 @@ impl Board {
     }
 
     fn render_recent(self: &Rc<Self>) {
-        while let Some(c) = self.recent.first_child() {
-            self.recent.remove(&c);
-        }
         let in_grid = *self.mode.borrow() == Mode::Grid && self.search.text().is_empty();
         if !in_grid {
             self.recent.set_visible(false);
@@ -1121,11 +1216,26 @@ impl Board {
             return;
         }
         self.recent.set_visible(true);
+        // As with the tabs: not from under a click.
+        let shown: Vec<(String, String)> = recent.iter().map(|t| (t.id.clone(), t.label.clone())).collect();
+        if *self.recent_shown.borrow() == shown {
+            return;
+        }
+        *self.recent_shown.borrow_mut() = shown;
+        while let Some(c) = self.recent.first_child() {
+            self.recent.remove(&c);
+        }
         let l = label("Recent", "dim");
         self.recent.append(&l);
         for t in recent {
-            let b = gtk::Button::with_label(&t.label);
+            let l = gtk::Label::new(Some(&t.label));
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            l.set_max_width_chars(20);
+            let b = gtk::Button::new();
+            b.set_child(Some(&l));
             b.set_focusable(false);
+            b.set_tooltip_text(Some(&t.label));
+            b.update_property(&[gtk::accessible::Property::Label(&format!("Run {}", t.label))]);
             let id = t.id.clone();
             let w = Rc::downgrade(self);
             b.connect_clicked(move |_| {
@@ -1332,8 +1442,9 @@ impl Board {
             Some(ShelfRow::Task(id)) if !man => self.activate(&id, None),
             Some(ShelfRow::Tool(name)) => {
                 let what = if man { OpenWhat::Man } else { OpenWhat::Tool };
-                self.send(Request::Open { what, id: None, file: None, line: None, tool: Some(name), dir: None });
-                self.hide();
+                if self.send(Request::Open { what, id: None, file: None, line: None, tool: Some(name), dir: None }) {
+                    self.hide();
+                }
             }
             _ => {}
         }
@@ -1361,7 +1472,9 @@ impl Board {
 
     fn run(&self, id: &str, run: RunArgs) {
         let RunArgs { variant, params, clean } = run;
-        self.send(Request::Run { id: id.to_string(), params, variant, clean });
+        if !self.send(Request::Run { id: id.to_string(), params, variant, clean }) {
+            return;
+        }
         if let Some(t) = self.tiles.borrow().get(id) {
             t.spring.set_motion(Motion { from_scale: 0.94, from_dy: 0.0, stiffness: 600.0, damping: 18.0 });
             t.spring.play_in(0);
@@ -1379,6 +1492,9 @@ impl Board {
 
     fn start_hold(&self, id: &str, run: RunArgs, key: Option<u32>, row: Option<usize>) {
         self.let_go();
+        if !self.online() {
+            return;
+        }
         *self.hold.borrow_mut() = Some(Hold::new(id, run, key, row, Instant::now()));
     }
 
@@ -1453,10 +1569,14 @@ impl Board {
             }
             'e' => {
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
-                self.send(Request::Open { what: OpenWhat::Editor, id: Some(id.clone()), file, line, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id.clone()), file, line, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             'r' => {
+                if !self.online() {
+                    return;
+                }
                 self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) });
                 self.set_mode(Mode::Grid);
                 self.render(false);
@@ -1464,13 +1584,16 @@ impl Board {
             }
             'f' => self.log.toggle_follow(),
             'a' => {
-                self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) });
+                if !self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) }) {
+                    return;
+                }
                 self.set_mode(Mode::Grid);
                 self.render(false);
             }
             't' => {
-                self.send(Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             '\u{1b}' => {
                 self.set_mode(Mode::Grid);
@@ -1862,13 +1985,15 @@ impl Board {
             Action::Log => self.open_log(&id),
             Action::Editor => {
                 self.close_menu();
-                self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file: None, line: None, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file: None, line: None, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             Action::Terminal => {
                 self.close_menu();
-                self.send(Request::Open { what: OpenWhat::Terminal, id: Some(id), file: None, line: None, tool: None, dir: None });
-                self.hide();
+                if self.send(Request::Open { what: OpenWhat::Terminal, id: Some(id), file: None, line: None, tool: None, dir: None }) {
+                    self.hide();
+                }
             }
             Action::CopyCommand => {
                 self.close_menu();
@@ -1879,6 +2004,9 @@ impl Board {
             }
             Action::Shelve(on) => {
                 self.close_menu();
+                if !self.online() {
+                    return;
+                }
                 self.send_quiet(Request::Shelve { id: id.clone(), shelved: on });
                 self.toast(if on { "Moved to the Shelf" } else { "Back on the board" }, false);
             }
@@ -1891,7 +2019,7 @@ impl Board {
             let Some(m) = m.as_ref() else { return };
             (m.id.clone(), m.items.get(m.selected()).and_then(|i| i.star.clone()))
         };
-        if let Some((param, value, starred)) = star {
+        if let Some((param, value, starred)) = star.filter(|_| self.online()) {
             self.send_quiet(Request::Star { id: id.clone(), param, value, starred: !starred });
             self.toast(if starred { "Unstarred" } else { "Starred: it stays in the list" }, false);
             self.close_menu();
@@ -2076,7 +2204,7 @@ impl Board {
                 }
             }
             Act::InspectHold(c) => {
-                if let Some(code) = key {
+                if let Some(code) = key.filter(|_| self.online()) {
                     self.inspect.key_down(c, code);
                 }
             }
@@ -2086,7 +2214,9 @@ impl Board {
                     self.inspect_action(if c == 't' { Action::Terminal(dir) } else { Action::Editor(dir) });
                 }
             }
-            Act::InspectRefresh => self.send(Request::InspectRefresh),
+            Act::InspectRefresh => {
+                self.send(Request::InspectRefresh);
+            }
             Act::LogScroll(p) => self.log.scroll_by(p),
             Act::LogKey(c) => self.log_key(c),
         }
@@ -2169,6 +2299,16 @@ pub fn reveal(scroller: &gtk::ScrolledWindow, w: &impl IsA<gtk::Widget>, content
     adj.set_value(grid::reveal(adj.value(), adj.page_size(), top, bottom));
 }
 
+/// Names a button whose label starts with its key ("y  copy error").
+pub fn name_key_button(b: &gtk::Button, text: &str) {
+    match text.split_once("  ") {
+        Some((key, name)) => {
+            b.update_property(&[gtk::accessible::Property::Label(name.trim()), gtk::accessible::Property::KeyShortcuts(key)]);
+        }
+        None => b.update_property(&[gtk::accessible::Property::Label(text)]),
+    }
+}
+
 /// Whether a gesture's pointer is over the widget it started on.
 pub fn inside(g: &gtk::GestureClick, seq: Option<&gdk::EventSequence>) -> bool {
     let (Some((x, y)), Some(w)) = (g.point(seq), g.widget()) else { return false };
@@ -2215,4 +2355,42 @@ fn find_monitor(name: &str) -> Option<gdk::Monitor> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use yard_core::palette::{self, Rgb};
+
+    /// The stylesheet's token, as the palette has it.
+    fn token(name: &str) -> Rgb {
+        let css = include_str!("style.css");
+        let line = css.lines().find(|l| l.starts_with(&format!("@define-color {name} "))).unwrap_or_else(|| panic!("no {name}"));
+        let hex = line.split_once('#').unwrap().1.trim_end_matches(';');
+        let v = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+        (v(0), v(2), v(4))
+    }
+
+    #[test]
+    fn the_stylesheet_uses_the_palette() {
+        for (name, want) in [
+            ("yard_border", palette::BORDER),
+            ("yard_fg", palette::FG),
+            ("yard_bright", palette::BRIGHT),
+            ("yard_dim", palette::DIM),
+            ("yard_tile", palette::TILE),
+            ("yard_tile_hover", palette::TILE_HOVER),
+            ("yard_accent", palette::ACCENT),
+            ("yard_go", palette::GO),
+            ("yard_caution", palette::CAUTION),
+            ("yard_stop", palette::STOP),
+            ("yard_frost", palette::FROST),
+            ("yard_violet", palette::VIOLET),
+            ("yard_idle", palette::IDLE),
+            ("yard_hint", palette::HINT),
+            ("yard_menu", palette::MENU),
+            ("yard_ink", palette::INK),
+        ] {
+            assert_eq!(token(name), want, "{name}");
+        }
+    }
 }

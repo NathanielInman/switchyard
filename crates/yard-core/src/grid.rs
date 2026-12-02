@@ -22,7 +22,7 @@ pub fn in_tab(t: &TaskView, tab: &TabConfig) -> bool {
 
 /// A tab's tiles: pinned ones in place, the rest by name, and passing execs
 /// after them all so they take no other tile's letter.
-pub fn tab_order<'a>(s: &'a Snapshot, tab: usize) -> Vec<&'a TaskView> {
+pub fn tab_order(s: &Snapshot, tab: usize) -> Vec<&TaskView> {
     let tab = s.tabs.get(tab).or_else(|| s.tabs.first());
     let mut list: Vec<&TaskView> = s.tasks.iter().filter(|t| tab.is_none_or(|tab| in_tab(t, tab))).collect();
     list.sort_by_cached_key(|t| (is_exec(t), t.pin.is_none(), t.pin.unwrap_or(0), t.label.to_lowercase(), t.id.clone()));

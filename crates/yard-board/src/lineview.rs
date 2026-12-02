@@ -4,7 +4,7 @@
 //! timeline draws the last hour of heavy runs and the projected queue. A
 //! two-way switch in the header (or ctrl+l) flips between them.
 
-use crate::historyview::{CAUTION, DIM, FROST, GO, STOP};
+use crate::historyview::{CAUTION, DIM, FG, FROST, GO, STOP};
 use gtk::cairo;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -17,6 +17,9 @@ const ROW_H: f64 = 16.0;
 const AXIS_H: f64 = 16.0;
 const LABEL_W: f64 = 230.0;
 const RIGHT_PAD: f64 = 44.0;
+
+/// The widest title that has to fit.
+const MAIN_LINE: &str = "Main line idle";
 
 type OpenFn = Rc<RefCell<Option<Box<dyn Fn(String)>>>>;
 
@@ -72,8 +75,10 @@ impl LineView {
         let lamp = gtk::Label::new(Some("●"));
         lamp.add_css_class("lamp");
         lamp.add_css_class("building");
+        // The stats give way first: the title keeps "Main line idle".
         let title = label("", "");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_width_chars(MAIN_LINE.len() as i32);
         title.set_hexpand(true);
         let gauge = gtk::DrawingArea::new();
         gauge.add_css_class("gauge");
@@ -81,6 +86,7 @@ impl LineView {
         gauge.set_content_width(90);
         gauge.set_valign(gtk::Align::Center);
         let text = label("", "dim");
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let seg = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         seg.add_css_class("seg");
         seg.set_valign(gtk::Align::Center);
@@ -89,6 +95,7 @@ impl LineView {
         for b in [&train_btn, &tl_btn] {
             b.set_focusable(false);
             b.set_tooltip_text(Some("ctrl+l switches the main line view"));
+            b.update_property(&[gtk::accessible::Property::KeyShortcuts("Control+L")]);
             seg.append(b);
         }
         head.append(&lamp);
@@ -215,6 +222,8 @@ impl LineView {
         self.cars_scroll.set_visible(!on && !self.idle.get());
         self.timeline.set_visible(on);
         for (b, active) in [(&self.train_btn, !on), (&self.tl_btn, on)] {
+            let pressed = if active { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
+            b.update_state(&[gtk::accessible::State::Pressed(pressed)]);
             if active {
                 b.add_css_class("on");
             } else {
@@ -256,24 +265,24 @@ impl LineView {
         let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
         let head = || plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
         if plan.idle() {
-            self.label.set_text("Main line idle");
+            self.label.set_text(MAIN_LINE);
             self.gauge.set_visible(false);
-            self.text.set_text(&plan.idle_summary());
+            self.set_stats(&plan.idle_summary());
         } else if m.current.is_some() {
             let used = m.current_mem.unwrap_or(0);
             self.label.set_text("Main line");
             self.gauge_frac.set((used as f64 / m.cap.max(1) as f64).clamp(0.0, 1.0));
             self.gauge.set_visible(true);
-            self.text.set_text(&join(format!("{} of {}", human(used), human(m.cap))));
+            self.set_stats(&join(format!("{} of {}", human(used), human(m.cap))));
         } else if m.waiting_memory {
             self.label.set_text(&format!("Main line: {} waiting for memory", head()));
             self.gauge_frac.set(1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64));
             self.gauge.set_visible(true);
-            self.text.set_text(&join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))));
+            self.set_stats(&join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))));
         } else {
             self.label.set_text(&format!("Main line: {} next", head()));
             self.gauge.set_visible(false);
-            self.text.set_text(&summary);
+            self.set_stats(&summary);
         }
         self.gauge.queue_draw();
         self.render_cars(&plan.cars);
@@ -281,6 +290,11 @@ impl LineView {
         self.chart.set_content_height((AXIS_H + plan.rows.len() as f64 * ROW_H + 4.0) as i32);
         *self.plan.borrow_mut() = plan;
         self.chart.queue_draw();
+    }
+
+    fn set_stats(&self, text: &str) {
+        self.text.set_text(text);
+        self.text.set_tooltip_text(Some(text));
     }
 
     fn render_cars(&self, cars: &[Car]) {
@@ -316,6 +330,7 @@ impl LineView {
                 w.root.remove_css_class("long");
             }
             w.root.set_tooltip_text(Some(&format!("{}\nclick for its log", c.detail())));
+            w.root.update_property(&[gtk::accessible::Property::Label(&c.detail())]);
             w.frac.set(c.progress());
             w.bar.set_visible(c.progress().is_some());
             w.bar.queue_draw();
@@ -323,7 +338,8 @@ impl LineView {
     }
 
     fn car_widget(&self, c: &Car) -> CarW {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        let root =
+            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(1).accessible_role(gtk::AccessibleRole::Button).build();
         root.add_css_class("car");
         if c.place.is_none() {
             root.add_css_class("engine");
@@ -366,7 +382,10 @@ impl LineView {
         let click = gtk::GestureClick::new();
         let id = c.id.clone();
         let open = self.on_open.clone();
-        click.connect_released(move |_, _, _, _| {
+        click.connect_released(move |g, _, x, y| {
+            if !g.widget().is_some_and(|w| w.contains(x, y)) {
+                return;
+            }
             if let Some(f) = open.borrow().as_ref() {
                 f(id.clone());
             }
@@ -430,7 +449,7 @@ fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
         if text.chars().count() > 32 {
             text = text.chars().take(31).collect::<String>() + "…";
         }
-        set(cr, if r.kind == RowKind::Next { DIM } else { (0.773, 0.784, 0.776) }, 1.0);
+        set(cr, if r.kind == RowKind::Next { DIM } else { FG }, 1.0);
         let width = cr.text_extents(&text).map(|e| e.width()).unwrap_or(0.0);
         cr.move_to(LABEL_W - 10.0 - width, mid + 3.5);
         let _ = cr.show_text(&text);

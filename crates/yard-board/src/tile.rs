@@ -49,7 +49,8 @@ fn set_phase_class(w: &impl IsA<gtk::Widget>, phase: &str) {
 
 impl Tile {
     pub fn new(view: &TaskView) -> Rc<Tile> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let root =
+            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).accessible_role(gtk::AccessibleRole::Button).build();
         root.add_css_class("tile");
         root.set_size_request(132, 84);
 
@@ -264,6 +265,7 @@ impl Tile {
         match h {
             Some(c) => {
                 self.hint.set_text(&c.to_string());
+                self.root.update_property(&[gtk::accessible::Property::KeyShortcuts(&c.to_string())]);
                 self.hint.set_visible(true);
             }
             None => self.hint.set_visible(false),
@@ -271,6 +273,7 @@ impl Tile {
     }
 
     pub fn set_selected(&self, on: bool) {
+        self.root.update_state(&[gtk::accessible::State::Selected(Some(on))]);
         if on {
             self.root.add_css_class("selected");
         } else {
@@ -313,6 +316,10 @@ impl Tile {
         self.sub.set_text(&status::subtitle(v));
         self.status.set_text(&status::status_line(v, now));
         self.root.set_tooltip_text(Some(&tooltip(v)));
+        self.root.update_property(&[
+            gtk::accessible::Property::Label(&status::spoken(v, now)),
+            gtk::accessible::Property::Description(&v.description),
+        ]);
         let building = v.phase == Phase::Building;
         self.progress.set_visible(building);
         let show_spark = matches!(v.phase, Phase::Building | Phase::Running) && v.mem_history.len() >= 2;

@@ -9,15 +9,24 @@ use std::f64::consts::PI;
 use std::rc::Rc;
 use yard_core::history::{Episode, Lamp, RunRecord, Trigger};
 use yard_core::model::{duration, Outcome};
+use yard_core::palette;
 use yard_core::protocol::HistoryData;
 use yard_core::size::human;
 
-pub(crate) const GO: (f64, f64, f64) = (0.639, 0.745, 0.549);
-pub(crate) const STOP: (f64, f64, f64) = (0.749, 0.380, 0.416);
-pub(crate) const CAUTION: (f64, f64, f64) = (0.922, 0.796, 0.545);
-pub(crate) const FROST: (f64, f64, f64) = (0.533, 0.753, 0.816);
-const VIOLET: (f64, f64, f64) = (0.706, 0.557, 0.678);
-pub(crate) const DIM: (f64, f64, f64) = (0.486, 0.514, 0.557);
+/// A palette color as cairo takes it.
+pub(crate) const fn color(c: palette::Rgb) -> (f64, f64, f64) {
+    (c.0 as f64 / 255.0, c.1 as f64 / 255.0, c.2 as f64 / 255.0)
+}
+
+pub(crate) const GO: (f64, f64, f64) = color(palette::GO);
+pub(crate) const STOP: (f64, f64, f64) = color(palette::STOP);
+pub(crate) const CAUTION: (f64, f64, f64) = color(palette::CAUTION);
+pub(crate) const FROST: (f64, f64, f64) = color(palette::FROST);
+pub(crate) const IDLE: (f64, f64, f64) = color(palette::IDLE);
+pub(crate) const DIM: (f64, f64, f64) = color(palette::DIM);
+pub(crate) const FG: (f64, f64, f64) = color(palette::FG);
+const VIOLET: (f64, f64, f64) = color(palette::VIOLET);
+const INK: (f64, f64, f64) = color(palette::INK);
 
 pub enum Action {
     OpenStrip(String),
@@ -43,50 +52,95 @@ fn label(text: &str, class: &str) -> gtk::Label {
     l
 }
 
-fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
-    let a = gtk::DrawingArea::new();
+/// The shape a state has besides its color.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Shape {
+    Dot,
+    /// A dot with a cross cut out of it: something failed.
+    Cross,
+    /// Worth a look.
+    Triangle,
+    /// Half failed, half ok: broken, then fixed.
+    Halves,
+    Ring,
+}
+
+/// A lamp whose state shows by shape and by name as well as by color.
+pub(crate) fn state_lamp(c: (f64, f64, f64), shape: Shape, glow: bool, word: &str) -> gtk::DrawingArea {
+    let a = gtk::DrawingArea::builder().accessible_role(gtk::AccessibleRole::Img).build();
+    a.update_property(&[gtk::accessible::Property::Label(word)]);
+    a.set_tooltip_text(Some(word));
     a.set_content_width(14);
     a.set_content_height(14);
     a.set_valign(gtk::Align::Center);
     a.set_draw_func(move |_, cr, w, h| {
         let (cx, cy, r) = (w as f64 / 2.0, h as f64 / 2.0, 4.6);
-        let glow = |cr: &cairo::Context, c: (f64, f64, f64)| {
+        if glow {
             let g = cairo::RadialGradient::new(cx, cy, 0.0, cx, cy, r * 1.9);
             g.add_color_stop_rgba(0.0, c.0, c.1, c.2, 0.4);
             g.add_color_stop_rgba(1.0, c.0, c.1, c.2, 0.0);
             let _ = cr.set_source(&g);
             cr.arc(cx, cy, r * 1.9, 0.0, 2.0 * PI);
             let _ = cr.fill();
-        };
-        match lamp {
-            Lamp::Fix => {
-                glow(cr, GO);
-                cr.set_source_rgb(STOP.0, STOP.1, STOP.2);
-                cr.arc(cx, cy, r, PI / 2.0, 1.5 * PI);
-                let _ = cr.fill();
-                cr.set_source_rgb(GO.0, GO.1, GO.2);
-                cr.arc(cx, cy, r, -PI / 2.0, PI / 2.0);
-                let _ = cr.fill();
-            }
-            _ => {
-                let c = match lamp {
-                    Lamp::Go => GO,
-                    Lamp::Stop => STOP,
-                    Lamp::Caution => CAUTION,
-                    _ => FROST,
-                };
-                glow(cr, c);
-                cr.set_source_rgb(c.0, c.1, c.2);
+        }
+        cr.set_source_rgb(c.0, c.1, c.2);
+        match shape {
+            Shape::Dot | Shape::Cross | Shape::Halves => {
                 cr.arc(cx, cy, r, 0.0, 2.0 * PI);
                 let _ = cr.fill();
             }
+            Shape::Triangle => {
+                cr.move_to(cx, cy - r - 0.4);
+                cr.line_to(cx + r + 0.6, cy + r - 0.4);
+                cr.line_to(cx - r - 0.6, cy + r - 0.4);
+                cr.close_path();
+                let _ = cr.fill();
+            }
+            Shape::Ring => {
+                cr.set_line_width(2.0);
+                cr.arc(cx, cy, r - 1.0, 0.0, 2.0 * PI);
+                let _ = cr.stroke();
+            }
+        }
+        if shape == Shape::Halves {
+            cr.set_source_rgb(STOP.0, STOP.1, STOP.2);
+            cr.arc(cx, cy, r, PI / 2.0, 1.5 * PI);
+            let _ = cr.fill();
+        }
+        if shape == Shape::Cross {
+            cross(cr, cx, cy, 2.0, INK, 1.6);
         }
     });
     a
 }
 
+fn cross(cr: &cairo::Context, x: f64, y: f64, d: f64, c: (f64, f64, f64), width: f64) {
+    cr.set_source_rgb(c.0, c.1, c.2);
+    cr.set_line_width(width);
+    for s in [1.0, -1.0] {
+        cr.move_to(x - d, y - d * s);
+        cr.line_to(x + d, y + d * s);
+    }
+    let _ = cr.stroke();
+}
+
+fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
+    let (c, shape) = match lamp {
+        Lamp::Go => (GO, Shape::Dot),
+        Lamp::Stop => (STOP, Shape::Cross),
+        Lamp::Fix => (GO, Shape::Halves),
+        Lamp::Caution => (CAUTION, Shape::Triangle),
+        Lamp::Frost => (FROST, Shape::Ring),
+    };
+    state_lamp(c, shape, true, lamp.word())
+}
+
+/// A bar per run: the worse it went, the taller.
 fn marks_widget(marks: &[String]) -> gtk::DrawingArea {
-    let a = gtk::DrawingArea::new();
+    let a = gtk::DrawingArea::builder().accessible_role(gtk::AccessibleRole::Img).build();
+    let spoken = yard_core::history::marks_spoken(marks);
+    a.update_property(&[gtk::accessible::Property::Label(&spoken)]);
+    a.set_tooltip_text(Some(&spoken));
     let marks = marks.to_vec();
     a.set_content_width((marks.len() as i32 * 10).max(10));
     a.set_content_height(14);
@@ -95,11 +149,23 @@ fn marks_widget(marks: &[String]) -> gtk::DrawingArea {
         for (i, m) in marks.iter().enumerate() {
             let c = mark_color(m);
             cr.set_source_rgb(c.0, c.1, c.2);
-            crate::tile::rounded(cr, i as f64 * 10.0, 0.0, 7.0, h as f64, 2.0);
+            let tall = h as f64 * mark_height(m);
+            crate::tile::rounded(cr, i as f64 * 10.0, h as f64 - tall, 7.0, tall, 2.0);
             let _ = cr.fill();
+            if m == "stop" {
+                cross(cr, i as f64 * 10.0 + 3.5, h as f64 / 2.0, 1.8, INK, 1.4);
+            }
         }
     });
     a
+}
+
+fn mark_height(m: &str) -> f64 {
+    match m {
+        "stop" => 1.0,
+        "retry" => 0.75,
+        _ => 0.5,
+    }
 }
 
 pub struct HistoryView {
@@ -143,6 +209,7 @@ impl HistoryView {
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let strip_lamp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let strip_title = label("", "hist-name");
+        strip_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let strip_sub = label("", "dim");
         let strip_callout = label("", "hist-callout");
         strip_callout.set_hexpand(true);
@@ -152,7 +219,7 @@ impl HistoryView {
         head.append(&strip_title);
         head.append(&strip_sub);
         head.append(&strip_callout);
-        let strip_area = gtk::DrawingArea::new();
+        let strip_area = gtk::DrawingArea::builder().accessible_role(gtk::AccessibleRole::Img).build();
         strip_area.set_content_height(150);
         strip_area.set_hexpand(true);
         let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -335,6 +402,7 @@ impl HistoryView {
             more.append(&det);
             let btn = gtk::Button::with_label(&format!("o  open {}'s runs", e.who));
             btn.set_focusable(false);
+            crate::board::name_key_button(&btn, &format!("o  open {}'s runs", e.who));
             btn.set_halign(gtk::Align::Start);
             btn.add_css_class("hist-btn");
             let w = Rc::downgrade(self);
@@ -448,6 +516,9 @@ impl HistoryView {
             None => Lamp::Frost,
         };
         self.strip_lamp.append(&lamp_widget(lamp));
+        let marks: Vec<String> = runs.iter().map(|r| r.mark().to_string()).collect();
+        let spoken = format!("{label_text}: {}", yard_core::history::marks_spoken(&marks));
+        self.strip_area.update_property(&[gtk::accessible::Property::Label(&spoken)]);
         let callout = self
             .episodes()
             .into_iter()
@@ -537,6 +608,16 @@ impl HistoryView {
             let bw = (step * 0.64).max(2.0);
             crate::tile::rounded(cr, x + (step - bw) / 2.0, y(r.work_secs()), bw, base - y(r.work_secs()), 2.0);
             let _ = cr.fill();
+            // Not by color alone: a cross over a failure, a dot over a retry.
+            let (mx, my) = (x + step / 2.0, (y(r.work_secs()) - 6.0).max(top));
+            match r.mark() {
+                "stop" => cross(cr, mx, my, 2.2, STOP, 1.6),
+                "retry" => {
+                    cr.arc(mx, my, 2.0, 0.0, 2.0 * PI);
+                    let _ = cr.fill();
+                }
+                _ => {}
+            }
         }
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
         cr.move_to(left, base + 0.5);
@@ -610,7 +691,7 @@ impl HistoryView {
                     } else {
                         format!("{} {}", s.name, duration(s.secs))
                     };
-                    cr.set_source_rgb(0.106, 0.114, 0.125);
+                    cr.set_source_rgb(INK.0, INK.1, INK.2);
                     cr.set_font_size(11.0);
                     if let Ok(ext) = cr.text_extents(&text) {
                         if ext.width() + 12.0 < sw {
@@ -700,6 +781,7 @@ impl HistoryView {
         let mk = |text: &str, primary: bool, a: fn(RunRecord) -> Action| {
             let b = gtk::Button::with_label(text);
             b.set_focusable(false);
+            crate::board::name_key_button(&b, text);
             if primary {
                 b.add_css_class("frost");
             }

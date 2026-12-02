@@ -390,7 +390,9 @@ config (0.55) the surface takes the pointer everywhere: it closes on a click on
 its own monitor and that click is spent.
 
 With `yard toggle
---center`, or on a compositor other than Hyprland, the panel opens centered.
+--center` the panel opens centered on the monitor the cursor is on, which need
+not be the focused one. On a compositor other than Hyprland it opens centered
+wherever the compositor puts it.
 
 ### Board
 
@@ -410,12 +412,31 @@ without touching the rest.
 (Metal, DirectX 12). The tray icon reports its own rectangle on click, so the
 board opens above a bottom taskbar or below the menu bar, centered on the icon
 and clamped to the screen. The window is exactly the size of the panel and
-grows away from its anchor. It hides when it loses focus, like any menu.
+grows away from its anchor. It hides when it loses focus, like any menu, and,
+when the system never gave it focus to lose, on a press anywhere else.
 One `yard-tray` runs per user: it holds a lock on `tray.lock` in the runtime
 directory, and a second launch (a taskbar pin, the Start menu) asks the
 daemon to show the running one's board, then exits. On Windows the exe
 carries the signal icon and a version resource whose description is
 "Switchyard", and `yard setup` adds a Start menu shortcut by that name.
+
+Both boards share, from `yard-core`, what is not drawing: the tile order and
+selection (`grid`), the keymap (`keys`), presses and holds (`press`), status
+words (`status`), log reading (`logtail`) and colors (`palette`).
+
+- **Disconnected.** When the daemon's socket closes the board stays up with a
+  banner, dims what it last heard and refuses to run anything until it is
+  connected again. A hold in progress ends.
+- **Narrow panels.** Tabs that don't fit scroll (by wheel, and to the active
+  one), the filter keeps its width, and the main line's stats give way before
+  its title does.
+- **Color.** Text keeps a contrast of 4.5:1 and lamps and marks 3:1 against
+  every background they sit on; tests in `palette` and the GTK stylesheet hold
+  them to it. Amber means building, so letter hints are neutral. History and
+  Inspection say a state by shape as well: a cross for failed, a triangle for
+  worth a look, a ring for stopped or quiet, taller bars for worse runs.
+- **Screen readers.** Tiles, tabs, buttons, menu rows and lamps carry names,
+  roles and states, through GTK on Linux and AccessKit on macOS and Windows.
 
 ## History
 

@@ -1,21 +1,26 @@
 /* Switchyard board default theme. Override any of it in
    ~/.config/switchyard/style.css; redefine the @define-color tokens to
-   recolor everything at once. */
+   recolor everything at once. Text keeps 4.5:1 and lamps 3:1 on every
+   background here (yard_core::palette, which a test holds these to). */
 
 @define-color yard_panel rgba(30, 32, 36, 0.96);
 @define-color yard_border #41464e;
 @define-color yard_fg #c5c8c6;
-@define-color yard_dim #7c838e;
+@define-color yard_bright #eceeed;
+@define-color yard_dim #9ea6b2;
 @define-color yard_tile #2a2d32;
 @define-color yard_tile_hover #33373d;
 @define-color yard_well #15171a;
 @define-color yard_accent #88c0d0;
 @define-color yard_go #a3be8c;
 @define-color yard_caution #ebcb8b;
-@define-color yard_stop #bf616a;
+@define-color yard_stop #ea858e;
 @define-color yard_frost #88c0d0;
 @define-color yard_violet #b48ead;
-@define-color yard_idle #555b64;
+@define-color yard_idle #8a919c;
+@define-color yard_hint #4b515b;
+@define-color yard_menu #1f2226;
+@define-color yard_ink #1b1d20;
 
 window.switchyard {
   background: transparent;
@@ -64,6 +69,7 @@ entry.search {
   box-shadow: none;
   outline: none;
 }
+entry.search text placeholder, .menu entry text placeholder { color: @yard_dim; opacity: 1; }
 entry.search:focus-within { border-color: @yard_accent; }
 
 /* ---- strips ---- */
@@ -107,6 +113,16 @@ entry.search:focus-within { border-color: @yard_accent; }
 .coupler { background: @yard_border; min-height: 2px; min-width: 10px; }
 .line-stats, .line-legend { font-size: 11.5px; }
 
+.offline {
+  color: @yard_ink;
+  background: @yard_caution;
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-weight: bold;
+}
+/* What the board last heard, while it hears nothing. */
+.panel.stale-data .tile, .panel.stale-data .mainline, .panel.stale-data .recent { opacity: 0.45; }
+
 .problems {
   color: @yard_caution;
   background: alpha(@yard_caution, 0.06);
@@ -131,7 +147,8 @@ entry.search:focus-within { border-color: @yard_accent; }
 .tile.queued, .tile.waiting { border-color: alpha(@yard_caution, 0.22); }
 .tile.running { border-color: alpha(@yard_frost, 0.40); }
 .tile.ok { border-color: alpha(@yard_go, 0.45); }
-.tile.stale { opacity: 0.7; }
+.tile.stale { background: transparent; border: 1px dashed @yard_border; }
+.tile.stale .name { color: @yard_dim; }
 .tile .name { font-weight: bold; font-size: 13.5px; }
 .tile .sub { color: @yard_dim; font-size: 11px; }
 .tile .status { font-size: 11.5px; color: @yard_dim; }
@@ -140,8 +157,8 @@ entry.search:focus-within { border-color: @yard_accent; }
 .tile.running .status { color: @yard_frost; }
 .tile.ok .status { color: @yard_go; }
 .tile .hint {
-  background: @yard_caution;
-  color: #1b1d20;
+  background: @yard_hint;
+  color: @yard_bright;
   font-weight: bold;
   font-size: 10.5px;
   border-radius: 4px;
@@ -223,12 +240,12 @@ textview.log, textview.log text {
   font-size: 11.5px;
 }
 .actions button:hover { border-color: @yard_accent; }
-.actions button.primary { background: @yard_stop; border-color: @yard_stop; color: #1b1d20; font-weight: bold; }
+.actions button.primary { background: @yard_stop; border-color: @yard_stop; color: @yard_ink; font-weight: bold; }
 .actions button.active { border-color: @yard_frost; color: @yard_frost; }
 
 /* ---- menus ---- */
 .menu {
-  background: #1f2226;
+  background: @yard_menu;
   border: 1px solid @yard_border;
   border-radius: 11px;
   padding: 6px;
@@ -271,8 +288,8 @@ textview.log, textview.log text {
 .shelf row:selected label.dim { color: @yard_dim; }
 .shelf .section { color: @yard_dim; font-size: 11px; padding: 8px 6px 2px 6px; }
 .shelf .name { min-width: 120px; }
-.shelf .tags { color: alpha(@yard_dim, 0.7); font-size: 11.5px; }
-.shelf row:selected label.tags { color: alpha(@yard_dim, 0.85); }
+.shelf .tags { color: @yard_dim; font-size: 10.5px; font-style: italic; }
+.shelf row:selected label.tags { color: @yard_dim; }
 
 scrollbar { background: transparent; }
 scrolledwindow undershoot.top, scrolledwindow undershoot.bottom,
@@ -302,13 +319,13 @@ scrollbar slider { background: alpha(@yard_fg, 0.18); min-width: 4px; }
 .hist-fact .b { font-size: 12.5px; }
 .hist-fact .dim { font-size: 11px; }
 button.hist-btn, .actions button.frost {
-  background: @yard_frost; color: #1b1d20; border: none; border-radius: 7px; padding: 2px 10px; min-height: 0; font-weight: bold; box-shadow: none;
+  background: @yard_frost; color: @yard_ink; border: none; border-radius: 7px; padding: 2px 10px; min-height: 0; font-weight: bold; box-shadow: none;
 }
 button.hist-btn { background: transparent; color: @yard_fg; border: 1px solid @yard_border; font-weight: normal; }
 
 /* ---- inspection ---- */
 .insp-tags { margin: 0 2px; }
-.insp-tags flowboxchild, .hist-row flowboxchild { padding: 0; min-width: 0; min-height: 0; }
+.insp-tags flowboxchild, .actions flowboxchild, .hist-row flowboxchild { padding: 0; min-width: 0; min-height: 0; }
 button.insp-tag {
   background: transparent; color: @yard_dim; border: 1px solid @yard_border; border-radius: 7px;
   padding: 0 8px; min-height: 0; font-size: 11.5px; box-shadow: none;

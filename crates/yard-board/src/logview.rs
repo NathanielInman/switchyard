@@ -1,5 +1,6 @@
 //! The log page: a task's log, opened on its first real error.
 
+use crate::board::name_key_button;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -28,7 +29,14 @@ pub struct LogView {
 fn button(label: &str) -> gtk::Button {
     let b = gtk::Button::with_label(label);
     b.set_focusable(false);
+    name_key_button(&b, label);
     b
+}
+
+/// A button whose label starts with its key, which can change.
+fn relabel(b: &gtk::Button, label: &str) {
+    b.set_label(label);
+    name_key_button(b, label);
 }
 
 impl LogView {
@@ -36,7 +44,7 @@ impl LogView {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         head.add_css_class("loghead");
-        let lamp = gtk::Label::new(Some("●"));
+        let lamp = gtk::Label::builder().label("●").accessible_role(gtk::AccessibleRole::Presentation).build();
         lamp.add_css_class("lamp");
         let name = gtk::Label::new(None);
         name.add_css_class("name");
@@ -79,7 +87,13 @@ impl LogView {
         path.set_xalign(0.0);
         path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
 
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // Wraps on a narrow panel.
+        let actions = gtk::FlowBox::new();
+        actions.set_selection_mode(gtk::SelectionMode::None);
+        actions.set_max_children_per_line(6);
+        actions.set_column_spacing(6);
+        actions.set_row_spacing(6);
+        actions.set_halign(gtk::Align::Start);
         actions.add_css_class("actions");
         let copy_btn = button("y  copy error");
         let open_btn = button("e  open");
@@ -88,7 +102,10 @@ impl LogView {
         let ack_btn = button("a  acknowledge");
         let back_btn = button("esc  back");
         for b in [&copy_btn, &open_btn, &run_btn, &follow_btn, &ack_btn, &back_btn] {
-            actions.append(b);
+            actions.insert(b, -1);
+            if let Some(c) = b.parent() {
+                c.set_focusable(false);
+            }
         }
 
         root.append(&head);
@@ -139,7 +156,7 @@ impl LogView {
             self.highlight(0);
         }
         let has_err = v.error.is_some();
-        self.copy_btn.set_label(if has_err { "y  copy error" } else { "y  copy tail" });
+        relabel(&self.copy_btn, if has_err { "y  copy error" } else { "y  copy tail" });
         if has_err {
             self.copy_btn.add_css_class("primary");
         } else {
@@ -147,10 +164,12 @@ impl LogView {
         }
         let loc = v.error.as_ref().and_then(|e| e.line.map(|l| (e.file.clone(), l)));
         match loc {
-            Some((_, l)) => self.open_btn.set_label(&format!("e  open :{l}")),
-            None => self.open_btn.set_label("e  open repo"),
+            Some((_, l)) => relabel(&self.open_btn, &format!("e  open :{l}")),
+            None => relabel(&self.open_btn, "e  open repo"),
         }
-        self.ack_btn.set_visible(matches!(v.phase, Phase::Failed | Phase::Seen));
+        if let Some(c) = self.ack_btn.parent() {
+            c.set_visible(matches!(v.phase, Phase::Failed | Phase::Seen));
+        }
         if self.follow.get() {
             self.follow_btn.add_css_class("active");
         } else {
