@@ -950,3 +950,205 @@ fn an_exec_gets_its_callers_environment_as_it_is_and_nobody_else_does() {
     let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(0), "the command saw no TOKEN: {o:?}");
 }
+
+impl Sandbox {
+    /// `yard exec` of a script, in the background.
+    fn spawn_exec(&self, script: &str, env: &[(&str, &str)]) -> Child {
+        self.cmd()
+            .current_dir(self.root.join("work"))
+            .envs(env.iter().copied())
+            .args(["exec", "--"])
+            .args(cmds::SH)
+            .arg(script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Ends the daemon the hard way.
+    fn kill_daemon(&mut self) {
+        let mut d = self.daemon.take().unwrap();
+        d.kill().unwrap();
+        d.wait().unwrap();
+    }
+}
+
+#[test]
+fn execs_wait_through_a_daemon_restart() {
+    let mut sb = Sandbox::new("exec-restart");
+    // One runs, two wait behind it, each with an environment of its own.
+    let running = sb.spawn_exec(
+        &cmds::pick(
+            "echo run-$WHO; sleep 5; echo done-$WHO; exit 7",
+            "echo run-%WHO%& ping -n 6 127.0.0.1 > nul& echo done-%WHO%& exit /b 7",
+        ),
+        &[("WHO", "one")],
+    );
+    sb.wait_for("exec.work.echo-run-who", &["building"], 30);
+    let script = cmds::pick("echo got-$WHO; exit $CODE", "echo got-%WHO%& exit /b %CODE%");
+    let a = sb.spawn_exec(&script, &[("WHO", "a ~ $X"), ("CODE", "4")]);
+    sb.wait_for("exec.work.echo-got-who", &["queued", "waiting"], 30);
+    let b = sb.spawn_exec(&script, &[("WHO", "b"), ("CODE", "5")]);
+    sb.wait_for("exec.work.echo-got-who-2", &["queued", "waiting"], 30);
+
+    // What waits is on disk with its environment, for the user's eyes only.
+    let queue = sb.root.join("run/runs/queue.json");
+    assert!(std::fs::read_to_string(&queue).unwrap().contains("a ~ $X"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in std::fs::read_dir(sb.root.join("run/runs")).unwrap().flatten().filter(|f| f.path().is_file()) {
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o077, 0, "{:?} is not private", f.path());
+        }
+    }
+
+    // Once killed outright and once shut down, with a moment of nobody there.
+    sb.kill_daemon();
+    std::thread::sleep(Duration::from_millis(600));
+    sb.start();
+    assert_eq!(sb.task("exec.work.echo-run-who")["phase"], "building");
+    assert_eq!(sb.task("exec.work.echo-got-who")["queue_pos"], 0);
+    assert_eq!(sb.task("exec.work.echo-got-who-2")["queue_pos"], 1);
+    std::thread::sleep(Duration::from_millis(600));
+    sb.stop_daemon();
+    sb.start();
+
+    for (child, code, want) in [(running, 7, "done-one"), (a, 4, "got-a ~ $X"), (b, 5, "got-b")] {
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(code), "{want}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stdout).contains(want), "{want}: {o:?}");
+    }
+    let start = Instant::now();
+    while std::fs::read_to_string(&queue).unwrap().contains("a ~ $X") {
+        assert!(start.elapsed() < Duration::from_secs(5), "the environment stayed in queue.json");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // One record each, the running one with its step.
+    let h = sb.cmd().args(["history", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    let recs = h["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 3, "{h}");
+    let first = recs.iter().find(|r| r["task"] == "exec.work.echo-run-who").unwrap();
+    assert_eq!(first["message"], "exit 7 in step 1 of 1", "{first}");
+    assert_eq!(first["steps"].as_array().unwrap().len(), 1, "{first}");
+}
+
+#[test]
+fn a_caller_that_does_not_come_back_after_a_restart_loses_its_place() {
+    let mut sb = Sandbox::new("exec-orphan");
+    let running = sb.spawn_exec(&cmds::sleep(14), &[]);
+    sb.wait_for(&cmds::pick("exec.work.sleep-14", "exec.work.ping-15"), &["building"], 30);
+    let mut dead = sb.spawn_exec("mkdir ran-dead", &[]);
+    let mut live = sb.spawn_exec("mkdir ran-live", &[]);
+    sb.wait_for("exec.work.mkdir-ran-dead", &["queued", "waiting"], 30);
+    sb.wait_for("exec.work.mkdir-ran-live", &["queued", "waiting"], 30);
+    sb.stop_daemon();
+    dead.kill().unwrap();
+    dead.wait().unwrap();
+    sb.start();
+    assert_eq!(sb.task("exec.work.mkdir-ran-dead")["phase"], "queued");
+    let start = Instant::now();
+    while sb.task("exec.work.mkdir-ran-dead") != Value::Null {
+        assert!(start.elapsed() < Duration::from_secs(30), "the orphan stayed queued");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(live.wait().unwrap().success());
+    running.wait_with_output().unwrap();
+    assert!(sb.root.join("work/ran-live").exists() && !sb.root.join("work/ran-dead").exists());
+}
+
+#[test]
+fn a_delivery_that_spans_a_restart_is_recorded() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let mut sb = Sandbox::new("restart-deploy");
+    let repo = sb.root.join("repos/game");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(git(&repo, &["init", "-q"]));
+    std::fs::write(repo.join("f.txt"), "one").unwrap();
+    assert!(git(&repo, &["add", "."]));
+    assert!(git(&repo, &["commit", "-q", "-m", "one"]));
+    std::fs::write(
+        sb.root.join("config/tasks.d/ship.toml"),
+        format!(
+            "[task.ship]\ndir = \"{}\"\nsteps = [\"{}\"]\ntarget = \"deck\"\n",
+            repo.to_string_lossy().replace('\\', "/"),
+            cmds::sleep(4)
+        ),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let o = sb.cmd().args(["run", "ship", "--at", "in 1s"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    sb.wait_for("ship", &["building"], 20);
+    sb.kill_daemon();
+    sb.start();
+    sb.wait_for("ship", &["building"], 10);
+    sb.wait_for("ship", &["ok", "idle"], 30);
+    let o = sb.cmd().args(["where", "--json"]).output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v[0]["targets"][0]["state"], "head", "{v}");
+    let h = sb.cmd().args(["history", "ship", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    assert_eq!(h["records"][0]["trigger"], "schedule", "{h}");
+    assert_eq!(h["records"][0]["git"]["branch"], "main", "{h}");
+}
+
+#[test]
+fn a_broken_config_at_start_keeps_what_runs_and_waits() {
+    let mut sb = Sandbox::new("broken-config");
+    sb.run("server");
+    sb.wait_for("server", &["running"], 30);
+    sb.run("light-a");
+    sb.wait_for("light-a", &["building"], 30);
+    sb.run("heavy-b");
+    assert_eq!(sb.task("heavy-b")["phase"], "queued");
+    sb.stop_daemon();
+    let overlay = sb.root.join("config/tasks.d/e2e.toml");
+    let good = std::fs::read_to_string(&overlay).unwrap();
+    std::fs::write(&overlay, "[task.oops\n").unwrap();
+    sb.start();
+    assert_eq!(sb.task("good"), Value::Null, "the overlay still parses");
+    assert_eq!(sb.task("server")["phase"], "running");
+    assert_eq!(sb.task("light-a")["phase"], "building");
+    assert_eq!(sb.task("heavy-b")["phase"], "queued");
+    sb.wait_for("heavy-b", &["building"], 30);
+    sb.wait_for("heavy-b", &["ok", "idle"], 30);
+    sb.cmd().args(["stop", "server"]).output().unwrap();
+    sb.wait_for("server", &["idle"], 30);
+    std::fs::write(&overlay, good).unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    assert_eq!(sb.task("good")["phase"], "idle");
+    let h = sb.cmd().args(["history", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    let outcome = |id: &str| h["records"].as_array().unwrap().iter().find(|r| r["task"] == id).map(|r| r["outcome"].clone());
+    assert_eq!(outcome("server"), Some("stopped".into()), "{h}");
+    assert_eq!(outcome("light-a"), Some("ok".into()), "{h}");
+    assert_eq!(outcome("heavy-b"), Some("ok".into()), "{h}");
+}
+
+#[test]
+fn runs_an_older_daemon_left_are_picked_up() {
+    let mut sb = Sandbox::new("old-runs");
+    let child = sb.spawn_exec(&cmds::pick("echo old-one; sleep 5; exit 6", "echo old-one& ping -n 6 127.0.0.1 > nul& exit /b 6"), &[]);
+    sb.wait_for("exec.work.echo-old-one", &["building"], 30);
+    sb.stop_daemon();
+    // Older daemons wrote neither a run's definition nor its meta, and no queue.
+    let active = sb.root.join("run/runs/active.json");
+    let mut recs: Value = serde_json::from_str(&std::fs::read_to_string(&active).unwrap()).unwrap();
+    for r in recs.as_array_mut().unwrap() {
+        for k in ["meta", "def"] {
+            r.as_object_mut().unwrap().remove(k).unwrap();
+        }
+    }
+    std::fs::write(&active, recs.to_string()).unwrap();
+    std::fs::remove_file(sb.root.join("run/runs/queue.json")).unwrap();
+    sb.start();
+    let t = sb.task("exec.work.echo-old-one");
+    assert_eq!((t["phase"].as_str(), t["label"].as_str()), (Some("building"), Some("work · echo old-one")), "{t}");
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(6), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("old-one"), "{o:?}");
+}

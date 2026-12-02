@@ -115,10 +115,13 @@ Run heavy one-off work (test suites, engine exports, release builds, batch
 sims) with `yard exec [--mem 16G] -- <command>` instead of running it
 directly: it queues on the main line, waits for free memory, runs capped, and
 lands in History with its log. Output and exit code come back as if the
-command ran in place; an interrupt or timeout stops the run. Stdin is not
-passed through, so commands fed by a pipe or heredoc run directly. Inside a
-Switchyard task's steps (`YARD_TASK` set) run commands directly: queuing
-again would wait behind your own task.
+command ran in place, also when the daemon restarts meanwhile; an interrupt or
+timeout stops the run, and a caller killed outright loses its place in the
+queue. The arguments reach the program as they are, so a pipeline or `&&`
+needs `-- sh -c '...'`. Exit 125 means Switchyard could not run it, 130 that
+it was stopped. Stdin is not passed through, so commands fed by a pipe or
+heredoc run directly. Inside a Switchyard task's steps (`YARD_TASK` set) run
+commands directly: queuing again would wait behind your own task.
 
 ## Where each build is
 

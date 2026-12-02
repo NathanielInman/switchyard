@@ -460,6 +460,15 @@ caller is gone (killed outright, say) does not start, and leaves the queue
 after ten seconds unless the caller is back. A run that already started goes
 on without its caller.
 
+A daemon that restarts meanwhile is waited for (ten minutes at most): the
+caller connects again and follows the same run. What is going on and what
+waits is on disk in the runtime directory, private to the user: for each run
+its task's definition and all its History record needs (the commit it started
+on, its trigger, its steps so far), so a run whose manifest is gone or does
+not parse just then is kept too, and for each queued run its parameters,
+variant, trigger, and for an exec its environment, which leaves the disk when
+the run starts.
+
 Each exec is a task of its own while it is queued or building: heavy, tagged
 `exec`, with the main line's memory cap or `--mem`, `notify = "never"`, and
 the id `exec.<repo>.<what>`, where `<repo>` is the git repository's folder
@@ -683,7 +692,9 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
 | `$XDG_RUNTIME_DIR/switchyard/yard.sock` | Daemon socket (macOS: under `$TMPDIR`; Windows: `yard.port`, a localhost port and token). |
 | `$XDG_RUNTIME_DIR/switchyard/daemon.lock` | Held by the running daemon, so two started at once cannot both serve. |
-| `$XDG_RUNTIME_DIR/switchyard/runs/` | Run specs, exit files, scratch directories. |
+| `$XDG_RUNTIME_DIR/switchyard/runs/` | Run specs, exit files, scratch directories, and a phase's environment until its runner takes it. Mode 0700, the files that hold definitions or environments 0600. |
+| `$XDG_RUNTIME_DIR/switchyard/runs/active.json` | The runs going on, for the next daemon. |
+| `$XDG_RUNTIME_DIR/switchyard/runs/queue.json` | The main line's queue, for the next daemon. |
 | `$XDG_RUNTIME_DIR/switchyard/tray.lock` | Held by the running `yard-tray`, so a second launch opens its board instead. |
 
 ## Config reference

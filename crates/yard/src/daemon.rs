@@ -105,7 +105,8 @@ enum RunPhase {
     Launch,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Pending {
     params: BTreeMap<String, String>,
     variant: Option<String>,
@@ -135,10 +136,44 @@ struct RunRec {
     had_steps: bool,
     #[serde(default)]
     stopping: bool,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     restart: Option<Pending>,
+    /// On disk only: what the record of the run needs when it ends...
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    meta: Option<RunMeta>,
+    /// ...and its task, which no manifest may have by then.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    def: Option<TaskDef>,
     #[serde(skip)]
     gone_since: Option<Instant>,
+}
+
+/// `queue.json`: the main line's queue, for the daemon that comes next.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct QueueFile {
+    queue: Vec<QueueRec>,
+    /// Execs that left the queue without a run, which the history has no
+    /// record of: their callers may still ask.
+    #[serde(deserialize_with = "lenient")]
+    cancelled: Option<Vec<RunView>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct QueueRec {
+    task: String,
+    #[serde(default)]
+    pending: Pending,
+    #[serde(default)]
+    requested: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    def: Option<TaskDef>,
+}
+
+/// Reads what another version wrote: a value of a shape this one does not
+/// know counts as none, and does not take the rest of the file with it.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
 }
 
 #[derive(Debug, Default)]
@@ -167,7 +202,8 @@ struct TaskRt {
 }
 
 /// What the history needs to know about the run in flight.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct RunMeta {
     run: u64,
     requested: f64,
@@ -175,6 +211,8 @@ struct RunMeta {
     launch_started: Option<f64>,
     build_secs: f64,
     cur: Option<(usize, String, f64, u32)>,
+    /// How many steps there are, once the runner said.
+    total: usize,
     steps: Vec<StepTime>,
     peak: Option<u64>,
     /// The most cores the build has used, averaged over `CPU_WINDOW`.
@@ -221,6 +259,8 @@ pub struct Daemon {
     runs: BTreeMap<u64, RunRec>,
     next_run: u64,
     queue: VecDeque<String>,
+    /// The queue file is behind.
+    queue_dirty: bool,
     /// Heavy builds on the main line now, oldest first.
     mainline: Vec<String>,
     /// Main line runs that ended in the last hour, for the boards' timeline.
@@ -326,6 +366,7 @@ pub fn run() -> Result<()> {
     d.history.save();
     d.inspect_save();
     d.save_runs();
+    d.save_queue();
     listener.cleanup();
     Ok(())
 }
@@ -496,6 +537,7 @@ impl Daemon {
             runs: BTreeMap::new(),
             next_run: first_run_id(now()),
             queue: VecDeque::new(),
+            queue_dirty: false,
             mainline: Vec::new(),
             line_runs: VecDeque::new(),
             history: History::load(),
@@ -637,6 +679,7 @@ impl Daemon {
         let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(watched).collect();
         self.rt.retain(|k, _| ids.contains(k));
         self.queue.retain(|k| ids.contains(k));
+        self.queue_dirty = true;
         self.plan(!self.planned);
         self.planned = true;
         self.base_env = self.compute_env();
@@ -809,6 +852,7 @@ impl Daemon {
                     let r = self.rt(&task);
                     if let Some(m) = r.meta.as_mut() {
                         let t = now();
+                        m.total = total;
                         match m.cur.as_mut() {
                             Some(c) if c.0 == index => c.3 = attempt,
                             _ => {
@@ -819,6 +863,7 @@ impl Daemon {
                     }
                     r.step = Some(StepInfo { index, total, name, attempt });
                     self.dirty = true;
+                    self.save_runs();
                 }
                 Reply::ok()
             }
@@ -1138,6 +1183,7 @@ impl Daemon {
             if !self.queue.contains(&def.id) {
                 self.queue.push_back(def.id.clone());
             }
+            self.queue_dirty = true;
             let r = self.rt(id);
             r.set(Phase::Queued);
             r.pending = Some(p);
@@ -1225,6 +1271,7 @@ impl Daemon {
                 break;
             }
             self.queue.pop_front();
+            self.queue_dirty = true;
             self.mainline.push(head.clone());
             let p = self.rt(&head).pending.take().unwrap_or_default();
             let def = self.def(&head).cloned().unwrap();
@@ -1367,6 +1414,8 @@ impl Daemon {
             had_steps: !steps.is_empty(),
             stopping: false,
             restart: None,
+            meta: None,
+            def: None,
             gone_since: None,
         };
         let git = self.git_ref(&def.dir);
@@ -1494,6 +1543,7 @@ impl Daemon {
         match phase {
             Phase::Queued | Phase::Waiting => {
                 self.queue.retain(|q| q != id);
+                self.queue_dirty = true;
                 let r = self.rt(id);
                 r.set(Phase::Idle);
                 let run = r.pending.take().and_then(|p| p.run);
@@ -2037,6 +2087,10 @@ impl Daemon {
         }
         if !self.runs.is_empty() && sample {
             self.dirty = true;
+        }
+        if !self.runs.is_empty() && self.ticks.is_multiple_of(10) {
+            // What was measured since, in case the daemon is killed.
+            self.save_runs();
         }
         self.scan_captures();
         self.fire_due(t);
@@ -2696,6 +2750,9 @@ impl Daemon {
     }
 
     fn flush(&mut self) {
+        if self.queue_dirty {
+            self.save_queue();
+        }
         self.tell_followers();
         if !self.dirty || self.subs.is_empty() {
             self.dirty = false;
@@ -2992,25 +3049,62 @@ impl Daemon {
 
     // ----------------------------------------------------------- persistence
 
+    /// The runs going on, with all a later daemon needs to finish them.
     fn save_runs(&self) {
-        let path = paths::runs_dir().join("active.json");
-        let recs: Vec<&RunRec> = self.runs.values().collect();
-        let _ = std::fs::write(path, serde_json::to_string(&recs).unwrap_or_default());
+        let recs: Vec<RunRec> = self
+            .runs
+            .values()
+            .map(|r| RunRec {
+                meta: self.rt.get(&r.task).and_then(|t| t.meta.clone()).filter(|m| m.run == r.id),
+                def: self.def(&r.task).cloned().map(|d| match d.origin {
+                    // Its environment was handed over when it started; it has no second phase.
+                    manifest::Origin::Exec => TaskDef { env: BTreeMap::new(), ..d },
+                    _ => d,
+                }),
+                ..r.clone()
+            })
+            .collect();
+        save_json(&active_file(), &recs);
+    }
+
+    /// The queue, execs with their environment (the file is private), so a
+    /// restart only delays what waits.
+    fn save_queue(&mut self) {
+        self.queue_dirty = false;
+        let queue = self
+            .queue
+            .iter()
+            .filter_map(|id| {
+                let r = self.rt.get(id)?;
+                Some(QueueRec {
+                    task: id.clone(),
+                    pending: r.pending.clone().unwrap_or_default(),
+                    requested: r.requested,
+                    def: self.def(id).cloned(),
+                })
+            })
+            .collect();
+        let cancelled = Some(self.ended.iter().filter(|v| v.log.is_empty()).cloned().collect());
+        save_json(&queue_file(), &QueueFile { queue, cancelled });
     }
 
     /// Picks up units that kept running while the daemon was down.
     fn adopt(&mut self) {
-        let path = paths::runs_dir().join("active.json");
-        let Ok(text) = std::fs::read_to_string(&path) else { return };
-        let Ok(recs) = serde_json::from_str::<Vec<RunRec>>(&text) else { return };
-        for mut rec in recs {
+        let recs: Vec<serde_json::Value> = load_json(&active_file()).unwrap_or_default();
+        for mut rec in recs.into_iter().filter_map(|v| serde_json::from_value::<RunRec>(v).ok()) {
             if rec.handle.name.is_empty() {
                 rec.handle.name = std::mem::take(&mut rec.unit);
             }
             self.next_run = self.next_run.max(rec.id + 1);
+            let (meta, def) = (rec.meta.take(), rec.def.take());
             if self.def(&rec.task).is_none() {
-                self.cleanup_run(rec.id);
-                continue;
+                // An exec, or a manifest that is gone or does not parse just
+                // now. The run goes on either way, so its task stays too.
+                let Some(def) = def.or_else(|| self.def_from_spec(&rec)) else {
+                    self.cleanup_run(rec.id);
+                    continue;
+                };
+                self.tasks.push(def);
             }
             let since = match rec.phase {
                 RunPhase::Launch => rec.started + rec.build_secs,
@@ -3019,8 +3113,9 @@ impl Daemon {
             let r = self.rt(&rec.task);
             r.run = Some(rec.id);
             r.since = since;
-            // Enough to record the run when it ends; step times are lost.
-            r.meta = Some(RunMeta {
+            // Older daemons saved no meta: enough to record the run when it
+            // ends, without its step times.
+            let meta = meta.unwrap_or_else(|| RunMeta {
                 run: rec.id,
                 requested: rec.started,
                 started: rec.started,
@@ -3029,6 +3124,13 @@ impl Daemon {
                 mem_cap: rec.handle.mem_cap,
                 ..Default::default()
             });
+            r.step = match (&meta.cur, rec.phase) {
+                (Some((index, name, _, attempt)), RunPhase::Build) => {
+                    Some(StepInfo { index: *index, total: meta.total, name: name.clone(), attempt: *attempt })
+                }
+                _ => None,
+            };
+            r.meta = Some(meta);
             r.phase = match rec.phase {
                 RunPhase::Build => Phase::Building,
                 RunPhase::Launch => Phase::Running,
@@ -3036,10 +3138,88 @@ impl Daemon {
             if rec.heavy && rec.phase == RunPhase::Build && !self.mainline.contains(&rec.task) {
                 self.mainline.push(rec.task.clone());
             }
+            if rec.stopping {
+                // The daemon may have died before this reached it.
+                self.sup.stop(&rec.handle);
+            }
             self.runs.insert(rec.id, rec);
         }
+        let file: QueueFile = load_json(&queue_file()).unwrap_or_default();
+        for q in file.queue {
+            if let Some(run) = q.pending.run {
+                self.next_run = self.next_run.max(run + 1);
+            }
+            if self.rt.get(&q.task).is_some_and(|r| r.phase.active()) {
+                // It started just before the old daemon went.
+                continue;
+            }
+            if self.def(&q.task).is_none() {
+                let Some(def) = q.def else { continue };
+                self.tasks.push(def);
+            }
+            if let (true, Some(run)) = (q.pending.followed, q.pending.run) {
+                // Its caller is on its way back.
+                self.lost.insert(run, Instant::now());
+            }
+            let r = self.rt(&q.task);
+            r.set(Phase::Queued);
+            r.requested = q.requested;
+            r.pending = Some(q.pending);
+            self.queue.push_back(q.task);
+        }
+        self.ended.extend(file.cancelled.unwrap_or_default());
+        self.save_runs();
+        self.queue_dirty = true;
         self.dirty = true;
         let _ = self.tx.send(Msg::Wake);
+    }
+
+    /// A run's task as its spec tells it, for a run that a daemon from before
+    /// definitions were saved left going. None when there is nothing of the
+    /// run left: no spec and nothing alive.
+    fn def_from_spec(&mut self, rec: &RunRec) -> Option<TaskDef> {
+        let exec = rec.task.starts_with("exec.");
+        let spec: Option<RunSpec> = load_json(&spec_file(rec.id));
+        if spec.is_none() && !self.sup.poll(&rec.handle).alive {
+            return None;
+        }
+        let log = self.cfg.log_dir().join(format!("{}.log", manifest::unit_safe(&rec.task)));
+        let (label, log) = spec.as_ref().map(|s| (s.label.clone(), s.log.clone())).unwrap_or((rec.task.clone(), log));
+        Some(TaskDef {
+            mem: rec.handle.mem_cap,
+            steps: spec.map(|s| s.steps).unwrap_or_default(),
+            run: rec.run_cmd.clone(),
+            tags: if exec { vec!["exec".into()] } else { vec![] },
+            notify: if exec { NotifyMode::Never } else { NotifyMode::default() },
+            origin: if exec { manifest::Origin::Exec } else { manifest::Origin::Overlay },
+            ..TaskDef::adopted(&rec.task, &label, &paths::home(), log, rec.heavy)
+        })
+    }
+}
+
+fn active_file() -> PathBuf {
+    paths::runs_dir().join("active.json")
+}
+
+fn queue_file() -> PathBuf {
+    paths::runs_dir().join("queue.json")
+}
+
+fn save_json<T: Serialize>(path: &Path, value: &T) {
+    let done = serde_json::to_string(value).map_err(std::io::Error::other).and_then(|t| write_private(path, &t));
+    if let Err(e) = done {
+        eprintln!("switchyard: could not write {}: {e}", path.display());
+    }
+}
+
+fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("switchyard: {} does not parse: {e}", path.display());
+            None
+        }
     }
 }
 

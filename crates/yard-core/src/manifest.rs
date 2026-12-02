@@ -159,6 +159,44 @@ pub struct TaskDef {
 }
 
 impl TaskDef {
+    /// A task known only from a run it left going: what a restarted daemon
+    /// makes of one whose definition is nowhere to be found.
+    pub fn adopted(id: &str, label: &str, dir: &Path, log: PathBuf, heavy: bool) -> TaskDef {
+        TaskDef {
+            id: id.to_string(),
+            label: label.to_string(),
+            description: String::new(),
+            dir: dir.to_path_buf(),
+            tags: vec![],
+            pin: None,
+            heavy,
+            mem: None,
+            idle_cpu: None,
+            env: BTreeMap::new(),
+            steps: vec![],
+            run: None,
+            log,
+            clean: None,
+            check: None,
+            errors: vec![],
+            error_regex: None,
+            confirm: Confirm::None,
+            notify: NotifyMode::default(),
+            notify_tail: 0,
+            shelf: false,
+            retry: None,
+            params: vec![],
+            variants: vec![],
+            watch: vec![],
+            rerun: Rerun::default(),
+            schedule: None,
+            catch_up: false,
+            target: None,
+            source: dir.to_path_buf(),
+            origin: Origin::Overlay,
+        }
+    }
+
     pub fn variant(&self, name: &str) -> Option<&Variant> {
         self.variants.iter().find(|v| v.name == name)
     }
@@ -235,39 +273,18 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
     let Exec { dir, argv, repo, copy, run, mem, env } = x;
     let what = exec_name(&argv);
     let id = exec_id(&argv, &repo, copy);
+    let label = if copy > 1 { format!("{repo} · {what} ({copy})") } else { format!("{repo} · {what}") };
+    let log = exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(&id)));
     TaskDef {
-        id: id.clone(),
-        label: if copy > 1 { format!("{repo} · {what} ({copy})") } else { format!("{repo} · {what}") },
         description: argv.join(" "),
-        dir: dir.clone(),
         tags: vec!["exec".into()],
-        pin: None,
-        heavy: true,
         mem,
-        idle_cpu: None,
         env,
         steps: vec![Step { name: what, cmd: argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "), argv: Some(argv) }],
-        run: None,
-        log: exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(&id))),
-        clean: None,
-        check: None,
-        errors: vec![],
-        error_regex: None,
-        confirm: Confirm::None,
         // Whoever ran it is watching its output; a failing test run is not news.
         notify: NotifyMode::Never,
-        notify_tail: 0,
-        shelf: false,
-        retry: None,
-        params: vec![],
-        variants: vec![],
-        watch: vec![],
-        rerun: Rerun::default(),
-        schedule: None,
-        catch_up: false,
-        target: None,
-        source: dir,
         origin: Origin::Exec,
+        ..TaskDef::adopted(&id, &label, &dir, log, true)
     }
 }
 
