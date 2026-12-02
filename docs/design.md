@@ -568,8 +568,8 @@ where` counts fresh each time it runs. A target is then one of:
 
 Each `TaskView` carries its own `target` and `repo_targets`, the targets of
 every task in the same directory. Both boards draw a task's own target as a
-chip along the bottom of its tile ("web ●", "deck 23▼", "deck ✕",
-"steam –"), with a tooltip naming the commit and its age, and while the task
+chip along the bottom of its tile ("web ●", "deck 23▼", "deck ✕", a dash
+for nothing yet), with a tooltip naming the commit and its age, and while the task
 itself is idle the tile's edge takes its state: amber for behind, red for
 failed. A tile without a target shows none, whatever the rest of its repo has.
 `yard where` prints one row per repo and one column per target name;
