@@ -159,14 +159,16 @@ pub fn when_after<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Result<DateTi
         let d = d.trim();
         let split = d.find(|c: char| !c.is_ascii_digit()).unwrap_or(d.len());
         let n: i64 = d[..split].parse().map_err(|_| bad())?;
-        let secs = match d[split..].trim() {
-            "s" | "sec" | "secs" | "second" | "seconds" => n,
-            "m" | "min" | "mins" | "minute" | "minutes" => n * 60,
-            "h" | "hr" | "hour" | "hours" => n * 3600,
-            "d" | "day" | "days" => n * 86400,
+        let unit = match d[split..].trim() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86400,
             _ => return Err(bad()),
         };
-        return Ok(now.clone() + TimeDelta::seconds(secs));
+        let at = n.checked_mul(unit).and_then(TimeDelta::try_seconds).and_then(|d| now.clone().checked_add_signed(d));
+        // Past the calendar's end, and past a four-digit year, is a slip.
+        return at.filter(|a| a.year() <= 9999).ok_or_else(|| format!("\"{}\" is too far off", text.trim()));
     }
     let tz = now.timezone();
     let local = |n: NaiveDateTime| match tz.from_local_datetime(&n) {
@@ -423,6 +425,10 @@ mod tests {
         assert_eq!(when("in 30m", "2026-11-23 09:00"), "2026-11-23 09:30 Mon");
         assert_eq!(when("+2h", "2026-11-23 09:00"), "2026-11-23 11:00 Mon");
         assert_eq!(when("in 1d", "2026-11-23 09:00"), "2026-11-24 09:00 Tue");
+        for far in ["in 99999999999d", "in 9223372036854775807s", "+9223372036854775807d", "in 999999999999999s"] {
+            let e = when_after(far, &at("2026-11-23 09:00")).unwrap_err();
+            assert!(e.contains("too far off"), "{e}");
+        }
         for bad in ["", "later", "today 08:00", "2026-11-22 08:00", "in 5 fortnights", "blursday 08:00", "25:00"] {
             assert!(when_after(bad, &at("2026-11-23 09:00")).is_err(), "{bad:?} parsed");
         }
