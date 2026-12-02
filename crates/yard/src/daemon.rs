@@ -69,6 +69,12 @@ enum Msg {
     Closed(u64),
     Tick,
     Git(Vec<(PathBuf, Option<GitInfo>)>),
+    /// The commit a run starts on, read before anything of it runs.
+    Begin(u64, Option<GitRef>),
+    /// The installed programs, for the Shelf.
+    Tools(Vec<ShelfItem>),
+    /// A watched timer's finished run, with its journal.
+    Journal(Box<TimerRun>),
     /// Targets: commits each task's delivered one is behind its repo's head,
     /// from the refresh numbered first (a forced refresh can overtake an
     /// earlier one, whose older counts are then dropped).
@@ -85,6 +91,16 @@ enum Msg {
     /// The `on_finish` hook ran: `None` when it passed, else why not.
     Hook(Option<String>),
     Wake,
+}
+
+/// A watched timer's run that finished.
+struct TimerRun {
+    timer: TimerConfig,
+    state: TimerState,
+    outcome: Outcome,
+    message: String,
+    exited: f64,
+    journal: String,
 }
 
 struct Sub {
@@ -149,6 +165,10 @@ struct RunRec {
     def: Option<TaskDef>,
     #[serde(skip)]
     gone_since: Option<Instant>,
+    /// Asked for and on its way: its commit is being read, no unit yet. What
+    /// to ask for again should the daemon go before there is one.
+    #[serde(skip)]
+    starting: Option<Pending>,
 }
 
 /// `queue.json`: the main line's queue, for the daemon that comes next.
@@ -287,7 +307,8 @@ pub struct Daemon {
     behind_from: u64,
     git_at: Option<Instant>,
     git_busy: bool,
-    shelf: Option<(ShelfData, Instant)>,
+    /// The Shelf's programs, and when they were listed.
+    shelf: Option<(Vec<ShelfItem>, Instant)>,
     ticks: u64,
     dirty: bool,
     history_rev: u64,
@@ -298,6 +319,8 @@ pub struct Daemon {
     /// Watched timers from the config that are usable (valid, unique ids).
     watch: Vec<TimerConfig>,
     tstate: HashMap<String, TimerState>,
+    /// Watched timers whose last run's journal is being read.
+    journals: std::collections::HashSet<String>,
     timers_at: Option<Instant>,
     timers_busy: bool,
     /// The last `on_finish` hook failure, shown as a problem until one passes.
@@ -366,6 +389,7 @@ pub fn run() -> Result<()> {
     d.seed_line();
     eprintln!("switchyard: {} tasks, {} backend, {}", d.tasks.len(), d.sup.name(), yard_core::transport::endpoint().display());
     d.event_loop(rx);
+    d.begin_all();
     d.history.save();
     d.inspect_save();
     d.save_runs();
@@ -509,6 +533,7 @@ fn line_run(r: &RunRecord) -> LineRun {
     LineRun { task: r.task.clone(), label: r.label.clone(), asked: r.requested, started: r.started, ended, outcome: r.outcome }
 }
 
+/// Where a watched timer's last run's journal is written.
 fn timer_log(id: &str) -> PathBuf {
     paths::state_dir().join("timers").join(format!("{}.log", manifest::unit_safe(id)))
 }
@@ -598,6 +623,7 @@ impl Daemon {
             planned: false,
             watch: vec![],
             tstate: HashMap::new(),
+            journals: Default::default(),
             timers_at: None,
             timers_busy: false,
             hook_problem: None,
@@ -628,6 +654,12 @@ impl Daemon {
                         }
                     }
                     self.dirty = true;
+                }
+                Msg::Begin(run, git) => self.begin(run, git),
+                Msg::Tools(tools) => self.shelf = Some((tools, Instant::now())),
+                Msg::Journal(r) => {
+                    self.journals.remove(&r.timer.id());
+                    self.timer_finished(*r);
                 }
                 Msg::Behind(gen, r) => {
                     if gen >= self.behind_from {
@@ -818,7 +850,10 @@ impl Daemon {
             Request::History { id, limit } => {
                 Reply { ok: true, history: Some(Box::new(self.history_data(id.as_deref(), limit.unwrap_or(600)))), ..Default::default() }
             }
-            Request::Shelf => Reply { ok: true, shelf: Some(self.shelf_data()), ..Default::default() },
+            Request::Shelf => {
+                self.shelf_data(stream);
+                return;
+            }
             Request::Reload => {
                 self.reload(true);
                 Reply::msg(format!("{} tasks, {} problems", self.tasks.len(), self.problems.len()))
@@ -1203,8 +1238,10 @@ impl Daemon {
                 if let Some(rec) = run.and_then(|r| self.runs.get_mut(&r)) {
                     rec.stopping = true;
                     rec.restart = Some(p);
-                    let h = rec.handle.clone();
-                    self.sup.stop(&h);
+                    if rec.starting.is_none() {
+                        let h = rec.handle.clone();
+                        self.sup.stop(&h);
+                    }
                     self.dirty = true;
                     return Reply::msg(format!("restarting {}", def.label));
                 }
@@ -1463,8 +1500,8 @@ impl Daemon {
             meta: None,
             def: None,
             gone_since: None,
+            starting: Some(p.clone()),
         };
-        let git = self.git_ref(&def.dir);
         let mem_cap = if heavy { Some(def.mem.unwrap_or(self.cfg.mainline.mem_bytes())) } else { def.mem };
         {
             let r = self.rt(&def.id);
@@ -1482,7 +1519,6 @@ impl Daemon {
                 launch_started: steps.is_empty().then_some(at),
                 params: params.clone(),
                 variant: variant.as_ref().map(|v| v.name.clone()),
-                git,
                 mem_cap,
                 scheduled: p.scheduled,
                 ..Default::default()
@@ -1493,7 +1529,71 @@ impl Daemon {
             self.fail_now(&def.id, format!("could not write the run spec: {e}"));
             return;
         }
-        self.launch_unit(def, rec);
+        self.show_phase(&def.id, &rec);
+        self.runs.insert(run, rec);
+        self.dirty = true;
+        // The commit comes first, so that no step can move it, and git can
+        // take its time: the unit starts when the answer is in.
+        let (tx, dir) = (self.tx.clone(), def.dir.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Begin(run, git_head(&dir)));
+        });
+    }
+
+    /// The second half of `start`, once the commit is known.
+    fn begin(&mut self, run: u64, git: Option<GitRef>) {
+        if !self.runs.get(&run).is_some_and(|r| r.starting.is_some()) {
+            return;
+        }
+        let Some(mut rec) = self.runs.remove(&run) else { return };
+        rec.starting = None;
+        self.queue_dirty = true;
+        let Some(def) = self.def(&rec.task).cloned() else {
+            self.release_mainline(&rec.task);
+            self.cleanup_run(run);
+            return;
+        };
+        if rec.stopping {
+            self.release_mainline(&def.id);
+            self.cleanup_run(run);
+            self.stopped(&def, rec.restart.take());
+            self.drop_exec(&def.id);
+        } else {
+            let dirty = self.git.get(&def.dir).map(|g| g.dirty).unwrap_or(0);
+            if let Some(m) = self.rt(&def.id).meta.as_mut() {
+                m.git = git.map(|g| GitRef { dirty, ..g });
+            }
+            self.launch_unit(&def, rec);
+        }
+        self.dirty = true;
+        self.schedule();
+    }
+
+    /// Starts what is on its way, for a daemon that is about to go.
+    fn begin_all(&mut self) {
+        let due: Vec<(u64, String)> = self.runs.values().filter(|r| r.starting.is_some()).map(|r| (r.id, r.task.clone())).collect();
+        // Nothing more off the queue: the next daemon does that.
+        let queue = std::mem::take(&mut self.queue);
+        for (run, task) in due {
+            let git = self.def(&task).and_then(|d| git_head(&d.dir));
+            self.begin(run, git);
+        }
+        self.queue = queue;
+    }
+
+    fn show_phase(&mut self, id: &str, rec: &RunRec) {
+        let r = self.rt(id);
+        r.run = Some(rec.id);
+        match rec.phase {
+            RunPhase::Build => {
+                r.set(Phase::Building);
+                r.step = Some(StepInfo { index: 0, total: 0, name: "starting".into(), attempt: 1 });
+            }
+            RunPhase::Launch => {
+                r.set(Phase::Running);
+                r.step = None;
+            }
+        }
     }
 
     fn launch_unit(&mut self, def: &TaskDef, mut rec: RunRec) {
@@ -1554,18 +1654,7 @@ impl Daemon {
                 return;
             }
         }
-        let r = self.rt(&def.id);
-        r.run = Some(rec.id);
-        match rec.phase {
-            RunPhase::Build => {
-                r.set(Phase::Building);
-                r.step = Some(StepInfo { index: 0, total: 0, name: "starting".into(), attempt: 1 });
-            }
-            RunPhase::Launch => {
-                r.set(Phase::Running);
-                r.step = None;
-            }
-        }
+        self.show_phase(&def.id, &rec);
         self.runs.insert(rec.id, rec);
         self.save_runs();
         self.dirty = true;
@@ -1610,8 +1699,10 @@ impl Daemon {
                 if let Some(rec) = run.and_then(|r| self.runs.get_mut(&r)) {
                     rec.stopping = true;
                     rec.restart = None;
-                    let h = rec.handle.clone();
-                    self.sup.stop(&h);
+                    if rec.starting.is_none() {
+                        let h = rec.handle.clone();
+                        self.sup.stop(&h);
+                    }
                 }
                 Reply::msg(format!("stopping {label}"))
             }
@@ -1886,29 +1977,8 @@ impl Daemon {
     }
 
     fn git_ref(&self, dir: &Path) -> Option<GitRef> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["log", "-1", "--format=%h%n%D"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut it = text.lines();
-        let sha = it.next()?.trim().to_string();
-        // "HEAD -> main, origin/main" names the branch after the arrow.
-        let refs = it.next().unwrap_or("");
-        let branch = refs
-            .split(", ")
-            .find_map(|r| r.strip_prefix("HEAD -> "))
-            .unwrap_or(if refs.starts_with("HEAD") { "detached" } else { "" })
-            .to_string();
         let dirty = self.git.get(dir).map(|g| g.dirty).unwrap_or(0);
-        Some(GitRef { sha, branch, dirty })
+        git_head(dir).map(|g| GitRef { dirty, ..g })
     }
 
     /// Loads the last hour of main line runs from the history, so a restarted
@@ -2331,21 +2401,30 @@ impl Daemon {
             if seen.is_some_and(|a| exited <= a + 0.5) {
                 continue;
             }
-            self.timer_finished(&w, &s, outcome, message, exited);
+            if !self.journals.insert(id) {
+                continue;
+            }
+            // The journal can be long: read it off the event loop.
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let started = s.started.unwrap_or(exited);
+                let journal = timers::journal(s.scope.unwrap_or(timers::Scope::User), &s.service, started, exited);
+                let _ = tx.send(Msg::Journal(Box::new(TimerRun { timer: w, state: s, outcome, message, exited, journal })));
+            });
         }
     }
 
-    fn timer_finished(&mut self, w: &TimerConfig, s: &TimerState, outcome: Outcome, message: String, exited: f64) {
+    fn timer_finished(&mut self, run: TimerRun) {
+        let TimerRun { timer: w, state: s, outcome, message, exited, journal } = run;
         let id = w.id();
         let label = w.label.clone().unwrap_or_else(|| w.name().to_string());
         let started = s.started.unwrap_or(exited);
-        let scope = s.scope.unwrap_or(timers::Scope::User);
         let log = timer_log(&id);
         if let Some(d) = log.parent() {
             let _ = std::fs::create_dir_all(d);
         }
         let mut text = format!("===== switchyard · {label} · {} =====\n", local_time(started));
-        text.push_str(&timers::journal(scope, &s.service, started, exited));
+        text.push_str(&journal);
         let _ = std::fs::write(&log, &text);
         let error = (outcome == Outcome::Failed).then(|| find_first_error(&text.lines().collect::<Vec<_>>(), &[], None)).flatten();
         let message = (!message.is_empty()).then_some(message);
@@ -2466,7 +2545,7 @@ impl Daemon {
     }
 
     fn watch_run(&mut self, id: u64, sample: bool) {
-        let Some(rec) = self.runs.get(&id) else { return };
+        let Some(rec) = self.runs.get(&id).filter(|r| r.starting.is_none()) else { return };
         let handle = rec.handle.clone();
         let task = rec.task.clone();
         let building = rec.phase == RunPhase::Build;
@@ -2850,35 +2929,33 @@ impl Daemon {
         }
     }
 
-    fn shelf_data(&mut self) -> ShelfData {
+    /// Answers a Shelf request, off the event loop: it asks the package
+    /// manager and the compositor.
+    fn shelf_data(&self, mut stream: Stream) {
         // Binds are one socket round trip, so they are read on every request
         // and a compositor config reload shows on the next Shelf open. Tools
         // can mean querying every installed package, so they stay cached.
-        let binds = self.shelf_binds();
-        if let Some((d, at)) = &self.shelf {
-            if at.elapsed() < Duration::from_secs(600) {
-                return ShelfData { tools: d.tools.clone(), binds };
-            }
-        }
-        let mut tools: Vec<ShelfItem> =
-            self.cfg.shelf.extra.iter().map(|t| ShelfItem { name: t.name.clone(), desc: t.desc.clone(), cmd: t.cmd.clone() }).collect();
-        if self.cfg.shelf.tools == "pacman" {
-            for t in sys::pacman_tools() {
-                if !tools.iter().any(|x| x.name == t.name) {
-                    tools.push(t);
+        let cached = self.shelf.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(600)).map(|(t, _)| t.clone());
+        let (cfg, tx) = (self.cfg.shelf.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let tools = cached.unwrap_or_else(|| {
+                let mut tools: Vec<ShelfItem> =
+                    cfg.extra.iter().map(|t| ShelfItem { name: t.name.clone(), desc: t.desc.clone(), cmd: t.cmd.clone() }).collect();
+                if cfg.tools == "pacman" {
+                    for t in sys::pacman_tools() {
+                        if !tools.iter().any(|x| x.name == t.name) {
+                            tools.push(t);
+                        }
+                    }
                 }
-            }
-        }
-        let d = ShelfData { tools, binds };
-        self.shelf = Some((d.clone(), Instant::now()));
-        d
-    }
-
-    fn shelf_binds(&self) -> Vec<ShelfItem> {
-        if !self.cfg.shelf.binds {
-            return vec![];
-        }
-        yard_core::hypr::binds().into_iter().map(|(k, d)| ShelfItem { name: k, desc: d, cmd: None }).collect()
+                let _ = tx.send(Msg::Tools(tools.clone()));
+                tools
+            });
+            let binds = if cfg.binds { yard_core::hypr::binds() } else { vec![] };
+            let binds = binds.into_iter().map(|(k, d)| ShelfItem { name: k, desc: d, cmd: None }).collect();
+            let reply = Reply { ok: true, shelf: Some(ShelfData { tools, binds }), ..Default::default() };
+            write_line(&mut stream, &serde_json::to_string(&reply).unwrap_or_default());
+        });
     }
 
     fn open(
@@ -2961,7 +3038,7 @@ impl Daemon {
                     let cmd = self
                         .shelf
                         .as_ref()
-                        .and_then(|(d, _)| d.tools.iter().find(|t| t.name == name).and_then(|t| t.cmd.clone()))
+                        .and_then(|(tools, _)| tools.iter().find(|t| t.name == name).and_then(|t| t.cmd.clone()))
                         .unwrap_or(name);
                     argv.extend(["bash".to_string(), "-lc".to_string(), cmd]);
                 }
@@ -3116,6 +3193,8 @@ impl Daemon {
         let recs: Vec<RunRec> = self
             .runs
             .values()
+            // One without a unit yet is still the queue file's.
+            .filter(|r| r.starting.is_none())
             .map(|r| RunRec {
                 meta: self.rt.get(&r.task).and_then(|t| t.meta.clone()).filter(|m| m.run == r.id),
                 def: self.def(&r.task).cloned().map(|d| match d.origin {
@@ -3133,19 +3212,17 @@ impl Daemon {
     /// restart only delays what waits.
     fn save_queue(&mut self) {
         self.queue_dirty = false;
-        let queue = self
-            .queue
-            .iter()
-            .filter_map(|id| {
-                let r = self.rt.get(id)?;
-                Some(QueueRec {
-                    task: id.clone(),
-                    pending: r.pending.clone().unwrap_or_default(),
-                    requested: r.requested,
-                    def: self.def(id).cloned(),
-                })
-            })
-            .collect();
+        let starting = self.runs.values().filter(|r| r.heavy).filter_map(|r| {
+            let pending = r.starting.clone()?;
+            let requested = self.rt.get(&r.task).and_then(|t| t.meta.as_ref()).map(|m| m.requested);
+            Some(QueueRec { task: r.task.clone(), pending, requested, def: self.def(&r.task).cloned() })
+        });
+        let waiting = self.queue.iter().filter_map(|id| {
+            let r = self.rt.get(id)?;
+            let pending = r.pending.clone().unwrap_or_default();
+            Some(QueueRec { task: id.clone(), pending, requested: r.requested, def: self.def(id).cloned() })
+        });
+        let queue = starting.chain(waiting).collect();
         let cancelled = Some(self.ended.iter().filter(|v| v.log.is_empty()).cloned().collect());
         save_json(&queue_file(), &QueueFile { queue, cancelled });
     }
@@ -3257,6 +3334,32 @@ impl Daemon {
             ..TaskDef::adopted(&rec.task, &label, &paths::home(), log, rec.heavy)
         })
     }
+}
+
+/// The commit and branch checked out in `dir`.
+fn git_head(dir: &Path) -> Option<GitRef> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["log", "-1", "--format=%h%n%D"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text.lines();
+    let sha = it.next()?.trim().to_string();
+    // "HEAD -> main, origin/main" names the branch after the arrow.
+    let refs = it.next().unwrap_or("");
+    let branch = refs
+        .split(", ")
+        .find_map(|r| r.strip_prefix("HEAD -> "))
+        .unwrap_or(if refs.starts_with("HEAD") { "detached" } else { "" })
+        .to_string();
+    Some(GitRef { sha, branch, dirty: 0 })
 }
 
 fn active_file() -> PathBuf {

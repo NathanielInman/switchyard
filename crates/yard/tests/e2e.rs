@@ -11,6 +11,8 @@ const YARD: &str = env!("CARGO_BIN_EXE_yard");
 struct Sandbox {
     root: PathBuf,
     daemon: Option<Child>,
+    /// A PATH of the test's own, for the daemon too.
+    path: Option<String>,
 }
 
 #[cfg(windows)]
@@ -119,7 +121,7 @@ run = "{beat}"
             ),
         )
         .unwrap();
-        let mut sb = Sandbox { root, daemon: None };
+        let mut sb = Sandbox { root, daemon: None, path: None };
         sb.start();
         sb
     }
@@ -129,6 +131,9 @@ run = "{beat}"
         c.env("SWITCHYARD_CONFIG_DIR", self.root.join("config"))
             .env("SWITCHYARD_STATE_DIR", self.root.join("state"))
             .env("SWITCHYARD_RUNTIME_DIR", self.root.join("run"));
+        if let Some(p) = &self.path {
+            c.env("PATH", p);
+        }
         c
     }
 
@@ -1236,4 +1241,62 @@ steps = ["true"]
         assert!(start.elapsed() < Duration::from_secs(10), "units pile up: {:?}", units_of(&tag));
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn slow_tools_do_not_hold_up_the_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sb = Sandbox::new("slow");
+    sb.stop_daemon();
+    // A git that takes its time over a run's commit, and a pacman that does too.
+    let bin = sb.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, script) in
+        [("git", "case \"$*\" in *'log -1'*) sleep 3; printf 'abc1234\\nHEAD -> main\\n'; exit;; esac; exit 1"), ("pacman", "sleep 3")]
+    {
+        let f = bin.join(name);
+        std::fs::write(&f, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sb.path = Some(format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    let cfg = sb.root.join("config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("[shelf]\n", "[shelf]\ntools = \"pacman\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    sb.start();
+    let quick = |what: &str| {
+        let start = Instant::now();
+        assert!(sb.request(r#"{"cmd":"ping"}"#).is_some_and(|r| r.contains("switchyard")));
+        assert!(start.elapsed() < Duration::from_millis(1500), "{what}: the daemon took {:?} to answer", start.elapsed());
+    };
+    let begun = Instant::now();
+    sb.run("good");
+    quick("a start");
+    assert_eq!(sb.task("good")["phase"], "building");
+    let mut shelf = sb.cmd().args(["__request", r#"{"cmd":"shelf"}"#]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    quick("the shelf");
+    // Stopped before its unit is there: it never runs.
+    sb.run("heavy-a");
+    sb.wait_for("heavy-a", &["building"], 5);
+    sb.cmd().args(["stop", "heavy-a"]).output().unwrap();
+    quick("a stop");
+    // The commit still comes first.
+    sb.wait_for("good", &["ok", "idle"], 30);
+    assert!(begun.elapsed() >= Duration::from_secs(3));
+    let t = sb.wait_for("heavy-a", &["idle"], 30);
+    assert_eq!(t["last"]["outcome"], "stopped", "{t}");
+    assert!(shelf.wait().unwrap().success());
+    let h = sb.cmd().args(["history", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    let rec = |id: &str| h["records"].as_array().unwrap().iter().find(|r| r["task"] == id).unwrap().clone();
+    assert_eq!(rec("good")["git"]["sha"], "abc1234");
+    assert!(rec("heavy-a")["steps"].as_array().unwrap().is_empty(), "a stopped start ran: {h}");
+    // A run that had no unit when the daemon was killed starts with the next one.
+    sb.run("heavy-b");
+    sb.wait_for("heavy-b", &["building"], 5);
+    sb.kill_daemon();
+    sb.start();
+    sb.wait_for("heavy-b", &["ok", "idle"], 30);
+    assert_eq!(sb.task("heavy-b")["last"]["outcome"], "ok");
 }
