@@ -1,0 +1,156 @@
+//! The words both boards use for a task: its status line, subtitle and the
+//! short code of an error.
+
+use crate::manifest::Confirm;
+use crate::model::{ago, clock, duration, Outcome, Phase, TargetView, TaskView};
+use crate::size::human;
+
+/// A tile's status line: "cargo build 2/3 (try 2) · 1:04", "failed 6m · E0425".
+pub fn status_line(v: &TaskView, now: f64) -> String {
+    let elapsed = now - v.since;
+    match v.phase {
+        Phase::Building => {
+            let step = v
+                .step
+                .as_ref()
+                .filter(|s| s.total > 0)
+                .map(|s| {
+                    let attempt = if s.attempt > 1 { format!(" (try {})", s.attempt) } else { String::new() };
+                    if s.total > 1 {
+                        format!("{} {}/{}{attempt}", s.name, s.index, s.total)
+                    } else {
+                        format!("{}{attempt}", s.name)
+                    }
+                })
+                .unwrap_or_else(|| "starting".into());
+            format!("{step} · {}", clock(elapsed))
+        }
+        Phase::Running => match v.mem {
+            Some(m) => format!("running {} · {}", clock(elapsed), human(m)),
+            None => format!("running {}", clock(elapsed)),
+        },
+        Phase::Queued => format!("queued #{}{}", v.queue_pos.unwrap_or(0) + 1, if v.heavy { " · heavy" } else { "" }),
+        Phase::Waiting => "waiting for memory".into(),
+        Phase::Ok => match &v.last {
+            Some(l) if l.duration >= 1.0 => format!("ok · {}", duration(l.duration)),
+            _ => "ok".into(),
+        },
+        Phase::Failed | Phase::Seen => {
+            let what = v.error.as_ref().and_then(|e| error_code(&e.text)).or_else(|| v.message.clone()).unwrap_or_else(|| "failed".into());
+            format!("failed {} · {what}", ago(now - v.since).replace(" ago", ""))
+        }
+        Phase::Idle => match &v.last {
+            Some(l) => {
+                let o = match l.outcome {
+                    Outcome::Ok => "ok",
+                    Outcome::Failed => "failed",
+                    Outcome::Stopped => "stopped",
+                };
+                if v.stale {
+                    format!("unused {} · Shelf?", ago(now - v.last_used.unwrap_or(l.at)))
+                } else if let Some(n) = &v.next_label {
+                    format!("{o} {} · next {n}", ago(now - l.at))
+                } else {
+                    format!("idle · {o} {}", ago(now - l.at))
+                }
+            }
+            None => match &v.next_label {
+                Some(n) => format!("idle · next {n}"),
+                None => "idle · never run".into(),
+            },
+        },
+    }
+}
+
+/// The line under a tile's name: its latest parameter value ("seed 7731904"),
+/// or its description.
+pub fn subtitle(v: &TaskView) -> String {
+    if v.last.is_some() && matches!(v.phase, Phase::Running | Phase::Ok | Phase::Idle) {
+        if let Some((n, h)) = v.params.iter().find_map(|p| p.history.first().map(|h| (&p.name, &h.value))) {
+            return format!("{n} {h}");
+        }
+    }
+    v.description.clone()
+}
+
+/// What a screen reader says for a tile: its name, state and how to run it.
+pub fn spoken(v: &TaskView, now: f64) -> String {
+    let guard = match v.confirm {
+        Confirm::Hold => ", hold to run",
+        Confirm::Type => ", type its name to run",
+        Confirm::None => "",
+    };
+    let place = v.target.as_ref().map(|t| format!(", {} {}", t.name, t.state())).unwrap_or_default();
+    format!("{}, {}{place}{guard}", v.label, status_line(v, now))
+}
+
+/// The target a tile shows, as a chip and on its edge: the task's own. Other
+/// tasks of the same repo show theirs.
+pub fn tile_target(v: &TaskView) -> Option<&TargetView> {
+    v.target.as_ref()
+}
+
+/// How the tile's edge reads its target ("behind", "failed" or ""), while the
+/// task itself has nothing louder to say.
+pub fn target_edge(v: &TaskView) -> &'static str {
+    match tile_target(v) {
+        Some(t) if matches!(v.phase, Phase::Idle | Phase::Ok) => TargetView::worst(std::slice::from_ref(t)),
+        _ => "",
+    }
+}
+
+/// The confirmation a run needs: its variant's, else the task's.
+pub fn confirm_for(v: &TaskView, variant: Option<&str>) -> Confirm {
+    variant.and_then(|n| v.variants.iter().find(|x| x.name == n)).map(|x| x.confirm).unwrap_or(v.confirm)
+}
+
+/// "CS0103", "TS2304", "E0425": the short code a build tool gives an error.
+pub fn error_code(text: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"\b((?:CS|CA|TS|MSB|NU|E|F)\d{3,5})\b").unwrap());
+    re.captures(text).map(|c| c[1].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{StepInfo, VariantView};
+
+    #[test]
+    fn a_retried_step_says_which_try() {
+        let mut v = TaskView { phase: Phase::Building, ..Default::default() };
+        v.step = Some(StepInfo { index: 2, total: 3, name: "bundle".into(), attempt: 2 });
+        assert_eq!(status_line(&v, 64.0), "bundle 2/3 (try 2) · 1:04");
+        v.step = Some(StepInfo { index: 1, total: 1, name: "bundle".into(), attempt: 1 });
+        assert_eq!(status_line(&v, 64.0), "bundle · 1:04");
+    }
+
+    #[test]
+    fn only_the_task_that_fills_a_target_shows_it() {
+        let failed = TargetView { name: "deck".into(), failed: Some("asleep".into()), ..Default::default() };
+        let test = TaskView { repo_targets: vec![failed.clone()], ..Default::default() };
+        assert_eq!((tile_target(&test), target_edge(&test)), (None, ""));
+        let mut deploy = TaskView { target: Some(failed.clone()), repo_targets: vec![failed], ..Default::default() };
+        assert_eq!(target_edge(&deploy), "failed");
+        deploy.phase = Phase::Building;
+        assert_eq!(target_edge(&deploy), "");
+    }
+
+    #[test]
+    fn a_variant_brings_its_own_guard() {
+        let v = TaskView {
+            variants: vec![VariantView { name: "wipe".into(), label: "Wipe".into(), confirm: Confirm::Hold }],
+            ..Default::default()
+        };
+        assert_eq!(confirm_for(&v, None), Confirm::None);
+        assert_eq!(confirm_for(&v, Some("wipe")), Confirm::Hold);
+        assert_eq!(confirm_for(&v, Some("gone")), Confirm::None);
+    }
+
+    #[test]
+    fn error_codes() {
+        assert_eq!(error_code("a.cs(1,2): error CS0103: no").as_deref(), Some("CS0103"));
+        assert_eq!(error_code("HTTP500 from SHA256"), None);
+    }
+}

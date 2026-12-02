@@ -8,6 +8,7 @@
 
 use crate::errors::ErrorHit;
 use crate::model::{duration, Outcome};
+use crate::status::error_code;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -375,14 +376,6 @@ fn broken(task: &str, fails: &[&RunRecord], fix: Option<&RunRecord>, now: f64) -
             ended: last.ended,
         },
     }
-}
-
-/// "CS0103", "TS2339", "E0425": the short code a compiler gives an error.
-pub fn error_code(text: &str) -> Option<String> {
-    use std::sync::OnceLock;
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"\b([A-Z]{1,4}\d{3,5})\b").unwrap());
-    re.captures(text).map(|c| c[1].to_string())
 }
 
 fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord]) -> Episode {

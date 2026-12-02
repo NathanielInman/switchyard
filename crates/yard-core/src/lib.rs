@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod errors;
+pub mod grid;
 pub mod history;
 pub mod hypr;
 pub mod inspect;
@@ -15,6 +16,7 @@ pub mod protocol;
 pub mod schedule;
 pub mod search;
 pub mod size;
+pub mod status;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
