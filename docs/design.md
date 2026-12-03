@@ -215,7 +215,9 @@ running when all of these hold:
 - those loads, plus the most cores the head used on its recent good builds
   (none on record counts as nothing), come to at most `mainline.share_cores`;
 - `MemAvailable` covers `min_free`, plus the head's memory cap, plus what each
-  build on the line may still grow by (its cap less what it uses now).
+  build on the line may still grow by: up to twice the most it has used, in
+  this run or a recent good one, and never past its cap (the whole cap while
+  it has no good build on record and has run under two minutes).
 
 A newcomer is too new to judge, so jobs join one at a time. A single-threaded
 test suite no longer holds a four-second test and a release script behind

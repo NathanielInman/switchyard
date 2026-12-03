@@ -562,10 +562,19 @@ fn run_hook_command(h: &Hook) -> Option<String> {
 }
 
 /// Memory that has to be available before a build may start beside others:
-/// what is always kept free, its own cap, and what the ones running (cap, use
-/// now) may still grow by.
+/// what is always kept free, its own cap, and what the ones running (what they
+/// may come to use, use now) may still grow by.
 fn share_needs(min_free: u64, cap: u64, running: &[(u64, u64)]) -> u64 {
     running.iter().fold(min_free.saturating_add(cap), |sum, (cap, used)| sum.saturating_add(cap.saturating_sub(*used)))
+}
+
+/// What a build may come to use: see `line_mem`.
+fn expected_mem(cap: u64, seen: u64, known: Option<u64>, settled: bool) -> u64 {
+    match known {
+        Some(known) => known.max(seen).saturating_mul(2).min(cap),
+        None if settled && seen > 0 => seen.saturating_mul(2).min(cap),
+        None => cap,
+    }
 }
 
 /// A finished run as the main line saw it: a task that launches something
@@ -1619,11 +1628,18 @@ impl Daemon {
         load + self.history.busiest(&self.stats_of(head)).unwrap_or(0.0) <= cfg.share_cores
     }
 
-    /// A main line build's memory cap and what it uses of it now.
+    /// What a main line build may come to use, as far as anyone can tell, and
+    /// what it uses now. Twice the most it has used, in this run or a recent
+    /// good one, and never past its cap; the whole cap while it is too new to
+    /// say. A build that outgrows this is still held to its cap, and
+    /// `min_free` is there for it.
     fn line_mem(&self, id: &str) -> (u64, u64) {
         let r = self.rt.get(id);
-        let cap = r.and_then(|r| r.meta.as_ref()?.mem_cap).unwrap_or(self.cfg.mainline.mem_bytes());
-        (cap, r.and_then(|r| r.mem).unwrap_or(0))
+        let meta = r.and_then(|r| r.meta.as_ref());
+        let cap = meta.and_then(|m| m.mem_cap).unwrap_or(self.cfg.mainline.mem_bytes());
+        let seen = meta.and_then(|m| m.peak).unwrap_or(0);
+        let settled = meta.is_some_and(|m| now() - m.started >= SETTLE_SECS);
+        (expected_mem(cap, seen, self.history.largest(&self.stats_of(id)), settled), r.and_then(|r| r.mem).unwrap_or(0))
     }
 
     /// Cores a build on the main line uses, as far as anyone can tell: the
@@ -2081,6 +2097,9 @@ impl Daemon {
                     sys::notify(&def.label, &format!("Built in {}, launching", duration(secs)), "low");
                 }
                 self.rt(&def.id).clear_live();
+            if let Some(p) = self.rt(&def.id).meta.as_ref().and_then(|m| m.peak) {
+                self.history.record_mem(def.stats_id(), p);
+            }
                 self.launch_unit(&def, rec);
             } else {
                 self.cleanup_run(rec.id);
@@ -3914,6 +3933,17 @@ mod tests {
         assert_eq!(env.get("MINE").map(String::as_str), Some("x"));
         assert!(!env.contains_key("SWITCHYARD_RUNTIME_DIR"), "{env:?}");
         let env = task_env(&cfg, |k| (k == "SWITCHYARD_RUNTIME_DIR").then(|| "/iso".into()));
+    #[test]
+    fn a_light_build_does_not_hold_its_whole_cap() {
+        const G: u64 = 1 << 30;
+        assert_eq!(expected_mem(16 * G, G, None, false), 16 * G, "too new to say");
+        assert_eq!(expected_mem(16 * G, G, None, true), 2 * G);
+        assert_eq!(expected_mem(16 * G, 0, None, true), 16 * G, "never measured");
+        assert_eq!(expected_mem(16 * G, 0, Some(3 * G), false), 6 * G);
+        assert_eq!(expected_mem(16 * G, 5 * G, Some(3 * G), false), 10 * G);
+        assert_eq!(expected_mem(16 * G, 12 * G, Some(3 * G), true), 16 * G, "never past the cap");
+    }
+
         assert_eq!(env.get("SWITCHYARD_RUNTIME_DIR").map(String::as_str), Some("/iso"));
     }
 

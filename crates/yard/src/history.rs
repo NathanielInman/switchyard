@@ -26,6 +26,10 @@ pub struct TaskHist {
     /// last: what the main line expects of the task before it shares.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cpus: Vec<f32>,
+    /// Memory each good build used at its most, newest last: how much more
+    /// the main line expects of one that runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mems: Vec<u64>,
     #[serde(default)]
     pub last: Option<LastRun>,
     #[serde(default)]
@@ -256,6 +260,20 @@ impl History {
         }
     }
 
+    pub fn record_mem(&mut self, id: &str, peak: u64) {
+        let t = self.task(id);
+        t.mems.push(peak);
+        if t.mems.len() > KEEP_DURATIONS {
+            let drop = t.mems.len() - KEEP_DURATIONS;
+            t.mems.drain(..drop);
+        }
+    }
+
+    /// The most memory the task's recent good builds used, if any were seen.
+    pub fn largest(&self, id: &str) -> Option<u64> {
+        self.tasks.get(id)?.mems.iter().copied().max()
+    }
+
     /// The most cores the task's recent good builds used, if any were seen.
     pub fn busiest(&self, id: &str) -> Option<f32> {
         self.tasks.get(id)?.cpus.iter().copied().reduce(f32::max)
@@ -387,6 +405,19 @@ mod tests {
             h.record_cpu("t", 1.0);
         }
         assert_eq!(h.busiest("t"), Some(1.0));
+    }
+
+    #[test]
+    fn largest_is_the_most_of_recent_builds() {
+        let mut h = History::default();
+        assert_eq!(h.largest("t"), None);
+        h.record_mem("t", 5);
+        h.record_mem("t", 9);
+        assert_eq!(h.largest("t"), Some(9));
+        for _ in 0..KEEP_DURATIONS {
+            h.record_mem("t", 4);
+        }
+        assert_eq!(h.largest("t"), Some(4));
     }
 
     #[test]
