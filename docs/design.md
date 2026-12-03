@@ -42,6 +42,7 @@ tour; this is the spec.
 | Task | A named unit of work with a working directory, optional build steps and an optional long-running `run` command. |
 | Steps | Commands run in order before `run`. A failing step stops the task. Steps are the "build" phase. |
 | Run | An optional long-running command after the steps succeed, such as the game window or a dev server. |
+| Exec | A command run with `yard exec`: a heavy task of its own while it waits and runs. |
 | Heavy | A task whose steps need the main line. Heavy builds run one at a time unless the ones running are light. |
 | Main line | Where heavy builds take turns, guarded by a free-memory check and a shared core budget. |
 | Schedule | When a task runs on its own: `hourly`, `03:00`, five cron fields. |
@@ -51,6 +52,7 @@ tour; this is the spec.
 | Watched timer | A systemd timer someone else installed, shown as a read-only tile. |
 | Acknowledge (ack) | Saying you have seen a failure, which puts its red lamp out. |
 | Board | The panel window. |
+| Strip | One task's runs as bars, in History. (Also the row of recent tasks, and the main line above the tiles.) |
 | Shelf | A dense list for tasks you rarely run, CLI tools and key binds. |
 | Inspection | The optional tab with one row per repo under `inspection.roots`. |
 | Finding | One thing a repo needs from you, from one rule, at one severity: `act`, `tidy` or `info`. |
@@ -190,7 +192,7 @@ idle -> queued -> waiting (memory) -> building -> running -> ok -> idle
   moment does not put the lamp out. An acknowledged tile is idle with "failed
   6m ago" as its last result, and a click runs it again.
 - Clicking a task that is building does nothing but say so. Clicking a task
-  that is running restarts it.
+  that is running restarts it, or with `rerun = "ignore"` says that it runs.
 
 ### The main line
 
@@ -387,7 +389,8 @@ problem on the board.
 
 `hooks.on_finish` in the config is a command the daemon runs, through the
 configured shell, after every run that finished ok or failed (not one that
-was stopped): tasks, scheduled and one-off runs, and watched timers alike. It
+was stopped, nor one that was missed): tasks, scheduled and one-off runs, `yard
+exec` runs, `yard mark`s and watched timers alike. It
 is how a result leaves the board, for example to file a todo when a nightly
 job fails and close it when the job passes again. Only the global config can
 set it, never a repo's manifest.
@@ -398,7 +401,7 @@ The command gets the daemon's environment plus:
 |---|---|
 | `YARD_TASK`, `YARD_LABEL` | the task id and its tile name |
 | `YARD_OUTCOME` | `ok` or `failed` |
-| `YARD_TRIGGER` | `manual` (the board, the CLI), `schedule` (a `schedule` or `--at`) or `timer` (a watched timer) |
+| `YARD_TRIGGER` | `manual` (the board, the CLI, `yard exec`), `schedule` (a `schedule` or `--at`), `timer` (a watched timer) or `mark` (`yard mark`). An exec's `YARD_TASK` starts with `exec.` |
 | `YARD_CODE`, `YARD_MESSAGE`, `YARD_ERROR` | the exit code, the short reason ("exit 3 in step 1 of 1") and the first error line |
 | `YARD_LOG` | this run's own copy of its log |
 | `YARD_RUN`, `YARD_STARTED`, `YARD_ENDED` | the run id and its times in unix seconds |
@@ -833,6 +836,10 @@ env_passthrough = ["SSH_AUTH_SOCK"]
 log_dir = "~/.local/state/switchyard/logs"
 ok_flash = 6                                   # seconds
 
+# How steps, checks, `run` and hooks run: a program and its "run this string"
+# flag. Default: bash -c; on Windows pwsh, powershell or cmd, as installed.
+shell = ["bash", "-c"]
+
 terminal = ["kitty", "--class", "float-term", "--hold", "-e"]
 editor = ["kitty", "--class", "float-term", "-e", "nvim", "+{line}", "{file}"]
 
@@ -848,6 +855,8 @@ max_jobs = 3          # most builds on the line at once
 width = 640
 font = "monospace"
 bar_namespace = "waybar"
+max_height = 0.8      # how much of the monitor's height the panel may take
+gap = 8               # pixels between the bar and the panel
 
 [[tab]]
 name = "Games"
@@ -863,11 +872,16 @@ tools = "pacman"      # list installed programs with descriptions; or "none"
 binds = true          # list Hyprland key binds by description ("Label · search tags")
 
 [[shelf.tool]]
-name = "tokei"
-desc = "count lines of code per language"
+name = "didyoumean"
+desc = "spell checker"
+cmd = "dym"           # what to run when it is not the name
 
 [bar]
 icon = "●"            # text shown by `yard bar`; the CSS class carries state
+show_count = true     # "● 2" when two failed, build, wait or are overdue
+
+[bar.format]          # text per state instead; {icon} and {count} are replaced
+failed = "{icon} {count}"
 
 # Optional. Without this table there is no Inspection tab and no scanning.
 [inspection]
@@ -941,6 +955,7 @@ confirm = "none"                      # "hold" or "type" for dangerous tasks
 notify = "auto"                       # "auto", "always", "failure", "never"
 notify_tail = 0                       # include the last N log lines on success
 shelf = false                         # start on the Shelf
+rerun = "restart"                     # a click while it runs; "ignore" leaves it running
 schedule = "03:00"                    # also run on its own; see Schedules
 catch_up = true                       # run a missed slot once the daemon is back
 target = "deck"                       # what this task delivers the repo to; see Targets
@@ -953,12 +968,14 @@ attempts = 3
 [task.hollowdeep.params.seed]
 default = "random:u30"                # literal, or random:u16 / u30 / u32
 history = 10                          # remembered values in the variants menu
+choices = ["small", "large"]          # shown beside it; the first is the default when none is given
 capture = 'Floor .* seed (\d+)'       # read the used value back from the log
 
 [[task.hollowdeep.variants]]
 name = "small"
 label = "Small floor"
 params = { size = "small" }           # or run/steps overrides
+confirm = "hold"                      # its own guard instead of the task's
 
 [[task.lanternfall.watch]]            # applies to the run phase output
 match = '^(SCRIPT )?ERROR:'
@@ -970,9 +987,10 @@ throttle = 15                         # seconds between notifications
 Commands may use `{param}` placeholders and these environment variables:
 `YARD_TASK`, `YARD_RUN`, `YARD_SCRATCH` (shared by both phases), `YARD_LOG`.
 
-`[defaults]` passes every key on to the file's tasks except `pin` and
-`schedule`, which belong to one task each: a shared time would start the
-whole file at once.
+`[defaults]` passes every key on to the file's tasks except `pin`, `schedule`
+and `target`, which belong to one task each: a shared time would start the
+whole file at once. `env` and `params` are merged by name, every other key is
+the task's own or else the default.
 
 ### A file that does not parse
 
@@ -1050,9 +1068,10 @@ resolve against the task directory.
 - The recent strip shows the five most recently run tasks that are not pinned
   on the current tab.
 - Search ranks by frecency: each run adds weight that halves every 7 days.
-- Unpinned, unscheduled tasks unused for `shelf.stale_days` show a quiet "move to Shelf?"
-  hint. Moving is explicit (variants menu), remembered in `state.json`, and
-  reversible.
+- Unpinned, unscheduled tasks unused for `shelf.stale_days` are stale: they keep
+  their place on their tabs, dimmed and with a quiet "Shelf?" hint, and the
+  Shelf lists them too. Moving one there is explicit (variants menu),
+  remembered in `state.json`, and reversible.
 
 ## Protocol
 
@@ -1106,7 +1125,7 @@ With `[inspection]` configured:
 ```json
 {"cmd":"inspection"}
 {"cmd":"inspect","dir":"/home/me/code/storefront"}
-{"cmd":"inspect_act","dir":"/home/me/code/storefront","action":"worktree_remove","target":"/home/me/code/storefront-fix"}
+{"cmd":"inspect_act","dir":"/home/me/code/storefront","action":"remove_worktrees"}
 ```
 
 `inspection` answers with every row, its findings, actions and details, and

@@ -10,7 +10,7 @@ module = "custom/switchyard"
 # "Switchyard for <purpose>" in the README's list of the suite.
 purpose = "builds and deploys"
 # The "In the bar" cell of the suite table.
-lamp = "The build signal: blue at rest, amber building, green or red when it ends"
+lamp = "The build signal: blue at rest, teal while something runs, amber building, green or red when it ends, with a ! when a scheduled run was missed"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = []
