@@ -3,6 +3,7 @@
 
 use crate::manifest::Confirm;
 use crate::model::{ago, clock, duration, Outcome, Phase, TargetView, TaskView};
+use crate::press::RunArgs;
 use crate::size::human;
 
 /// A tile's status line: "cargo build 2/3 (try 2) · 1:04", "failed 6m · E0425".
@@ -118,8 +119,12 @@ pub fn target_edge(v: &TaskView) -> &'static str {
 }
 
 /// The confirmation a run needs: its variant's, else the task's.
-pub fn confirm_for(v: &TaskView, variant: Option<&str>) -> Confirm {
-    variant.and_then(|n| v.variants.iter().find(|x| x.name == n)).map(|x| x.confirm).unwrap_or(v.confirm)
+pub fn confirm_for(v: &TaskView, run: &RunArgs) -> Confirm {
+    if run.stop {
+        return v.stop_confirm;
+    }
+    let variant = run.variant.as_ref().and_then(|n| v.variants.iter().find(|x| x.name == *n));
+    crate::manifest::guard(v.confirm, variant.map(|x| (Some(x.confirm), &x.params)), &run.params, run.clean)
 }
 
 /// "CS0103", "TS2304", "E0425": the short code a build tool gives an error.
@@ -176,13 +181,24 @@ mod tests {
 
     #[test]
     fn a_variant_brings_its_own_guard() {
-        let v = TaskView {
-            variants: vec![VariantView { name: "wipe".into(), label: "Wipe".into(), confirm: Confirm::Hold }],
+        let sets = |v: &str| [("env".to_string(), v.to_string())].into();
+        let mut v = TaskView {
+            variants: vec![VariantView { name: "wipe".into(), confirm: Confirm::Hold, ..Default::default() }],
             ..Default::default()
         };
-        assert_eq!(confirm_for(&v, None), Confirm::None);
-        assert_eq!(confirm_for(&v, Some("wipe")), Confirm::Hold);
-        assert_eq!(confirm_for(&v, Some("gone")), Confirm::None);
+        let run = |variant: &str| RunArgs { variant: (!variant.is_empty()).then(|| variant.into()), ..Default::default() };
+        assert_eq!(confirm_for(&v, &run("")), Confirm::None);
+        assert_eq!(confirm_for(&v, &run("wipe")), Confirm::Hold);
+        assert_eq!(confirm_for(&v, &run("gone")), Confirm::None);
+        // A lighter one is for what it sets.
+        v.confirm = Confirm::Type;
+        v.stop_confirm = Confirm::Hold;
+        v.variants.push(VariantView { name: "dry".into(), confirm: Confirm::None, params: sets("dry"), ..Default::default() });
+        assert_eq!(confirm_for(&v, &run("dry")), Confirm::None);
+        assert_eq!(confirm_for(&v, &RunArgs { params: sets("dry"), ..run("dry") }), Confirm::None);
+        assert_eq!(confirm_for(&v, &RunArgs { params: sets("prod"), ..run("dry") }), Confirm::Type);
+        assert_eq!(confirm_for(&v, &RunArgs { clean: true, ..run("dry") }), Confirm::Type);
+        assert_eq!(confirm_for(&v, &RunArgs { stop: true, ..run("") }), Confirm::Hold);
     }
 
     #[test]

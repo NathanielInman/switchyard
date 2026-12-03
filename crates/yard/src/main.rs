@@ -25,7 +25,8 @@ usage: yard <command> [args]
   ls [--json]              list tasks with their state
   run <id> [-p k=v]... [--variant name] [--clean] [--at when]
                            run a task, now or once later (--at 18:00,
-                           tomorrow 08:00, fri 17:30, in 30m)
+                           tomorrow 08:00, fri 17:30, in 30m). A guarded
+                           one asks first, or takes --confirm <id>
   stop <id>                stop a task, take it out of the queue or
                            cancel its --at run
   log <id> [-f] [-n N]     print or follow a task's log

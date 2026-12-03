@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use yard_core::config::Config;
+use yard_core::manifest::Confirm;
 use yard_core::model::{ago, clock, duration, Phase, Snapshot, TargetView, TaskView};
 use yard_core::paths;
+use yard_core::press::RunArgs;
 use yard_core::protocol::{request, AckPhase, BarLine, Reply, Request, RunEvent, RunView, SubKind};
 
 pub enum BoardCmd {
@@ -179,6 +181,7 @@ pub fn run(rest: &[String]) -> Result<i32> {
     let mut params = BTreeMap::new();
     let mut variant = None;
     let mut clean = false;
+    let mut confirm = None;
     let mut at = None;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -190,6 +193,7 @@ pub fn run(rest: &[String]) -> Result<i32> {
             }
             "--variant" | "-v" => variant = Some(it.next().ok_or_else(|| anyhow!("--variant needs a name"))?.clone()),
             "--clean" => clean = true,
+            "--confirm" => confirm = Some(it.next().ok_or_else(|| anyhow!("--confirm needs the task's id"))?.clone()),
             "--at" => {
                 let w = it.next().ok_or_else(|| anyhow!("--at needs a time, like 18:00, tomorrow 08:00 or in 30m"))?;
                 at = Some(yard_core::schedule::when_unix(w, yard_core::model::now()).map_err(|e| anyhow!("--at: {e}"))?);
@@ -198,16 +202,71 @@ pub fn run(rest: &[String]) -> Result<i32> {
             s => bail!("unexpected argument \"{s}\""),
         }
     }
-    let id = id.ok_or_else(|| anyhow!("usage: yard run <id> [-p k=v] [--variant name] [--clean] [--at when]"))?;
+    let id = id.ok_or_else(|| anyhow!("usage: yard run <id> [-p k=v] [--variant name] [--clean] [--at when] [--confirm id]"))?;
+    let run = RunArgs { variant, params, clean, stop: false };
+    let what = if at.is_some() { "Book" } else { "Run" };
+    let Some(confirm) = confirmed(&id, &run, confirm, what)? else { return Ok(1) };
+    let RunArgs { variant, params, clean, .. } = run;
     match at {
-        Some(at) => simple(Request::RunAt { id, at, params, variant, clean }),
-        None => simple(Request::Run { id, params, variant, clean }),
+        Some(at) => simple(Request::RunAt { id, at, params, variant, clean, confirm }),
+        None => simple(Request::Run { id, params, variant, clean, confirm }),
     }
 }
 
+/// The confirmation a guarded run needs: `--confirm <id>`, or an answer at the
+/// terminal. `Some(None)` when it needs none, `None` when the answer was no.
+fn confirmed(id: &str, run: &RunArgs, given: Option<String>, what: &str) -> Result<Option<Option<String>>> {
+    if let Some(c) = &given {
+        if c != id {
+            bail!("--confirm {c} does not name {id}: nothing ran");
+        }
+    }
+    let snap = snapshot()?;
+    let Some(v) = snap.tasks.iter().find(|t| t.id == id) else { return Ok(Some(given)) };
+    let guard = yard_core::status::confirm_for(v, run);
+    if guard == Confirm::None || given.is_some() {
+        return Ok(Some(given));
+    }
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        bail!(
+            "{id} is guarded (confirm = \"{}\"), which makes it its owner's call: they run it from the board or a terminal. Once they said yes, pass --confirm {id}",
+            guard.as_str()
+        );
+    }
+    let ask = |q: String| -> Result<String> {
+        eprint!("{q} ");
+        std::io::stderr().flush()?;
+        let mut a = String::new();
+        std::io::stdin().read_line(&mut a)?;
+        Ok(a.trim().to_string())
+    };
+    let yes = if guard == Confirm::Type {
+        ask(format!("{} is guarded. {what} it? Type {id}:", v.label))? == id
+    } else {
+        matches!(ask(format!("{} is guarded. {what} it? [y/N]", v.label))?.to_lowercase().as_str(), "y" | "yes")
+    };
+    if !yes {
+        eprintln!("yard: nothing ran");
+        return Ok(None);
+    }
+    Ok(Some(Some(id.to_string())))
+}
+
 pub fn stop(rest: &[String]) -> Result<i32> {
-    let id = rest.first().ok_or_else(|| anyhow!("usage: yard stop <id>"))?;
-    simple(Request::Stop { id: id.clone() })
+    let mut id = None;
+    let mut confirm = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--confirm" => confirm = Some(it.next().ok_or_else(|| anyhow!("--confirm needs the task's id"))?.clone()),
+            s if id.is_none() => id = Some(s.to_string()),
+            s => bail!("unexpected argument \"{s}\""),
+        }
+    }
+    let id = id.ok_or_else(|| anyhow!("usage: yard stop <id> [--confirm id]"))?;
+    let run = RunArgs { stop: true, ..Default::default() };
+    let Some(confirm) = confirmed(&id, &run, confirm, "Stop")? else { return Ok(1) };
+    simple(Request::Stop { id, confirm })
 }
 
 /// Set by SIGINT, SIGTERM or SIGHUP (on Windows Ctrl-C, Ctrl-Break or a closing
@@ -381,7 +440,7 @@ fn exec_follow(ask: &Request) -> i32 {
                     // A daemon from before runs could be followed: what it
                     // started cannot be told from another's, so undo it.
                     if let Some(id) = r.task {
-                        let _ = request(&Request::Stop { id });
+                        let _ = request(&Request::Stop { id, confirm: None });
                     }
                     eprintln!("yard: the running daemon is older than this yard; restart it");
                     return 125;

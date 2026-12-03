@@ -298,6 +298,9 @@ next tick, and a running one restarts. It counts as scheduled (quiet on
 success, `trigger: schedule` in History), and the tile reads "next 18:00 once"
 until then.
 
+A task with a `confirm` guard is confirmed when it is booked, and then runs
+unprompted, as its schedule does.
+
 This is how deferred work belongs on the machine: a check that needs no
 judgment ("did last night's backup pass?") is a script run once or on a
 schedule, whose result lives on the board, rather than an agent woken later to
@@ -930,6 +933,27 @@ Commands may use `{param}` placeholders and these environment variables:
 `schedule`, which belong to one task each: a shared time would start the
 whole file at once.
 
+### Guarded tasks
+
+`confirm = "hold"` or `"type"` (on a task, or on one variant) is the daemon's to
+keep: it refuses to run, restart or book a guarded task, or to stop one that is
+building or running, unless the request carries `confirm` with the task's id.
+Leaving the queue and cancelling a booking take nothing. Clients send it only
+once the guard was passed:
+
+- A board after the hold, or after the id was typed.
+- The CLI after asking on a terminal (y/N for `hold`, typing the id for
+  `type`). Without a terminal it refuses, and `--confirm <id>` is the way to
+  say that whoever owns the task said yes.
+- A `schedule` and a booking that was confirmed run on their own. `yard exec`
+  has no guard.
+
+A variant's own `confirm`, lighter or heavier, replaces the task's for what the
+variant sets. A run that overrides one of those parameters, or cleans first,
+goes through the heavier of the two. A stop goes through the guard the run in
+flight did. A board or `yard` from before this is refused with a message that
+says so.
+
 ### Overlays
 
 Files in `~/.config/switchyard/tasks.d/` use the same format. A task there may
@@ -986,6 +1010,7 @@ and stream events.
 ```json
 {"cmd":"run","id":"hollowdeep","params":{"seed":"7731904"},"variant":null}
 {"cmd":"run_at","id":"hollowdeep","at":1795500000,"params":{}}
+{"cmd":"run","id":"storefront-deploy","confirm":"storefront-deploy"}
 {"cmd":"stop","id":"undertow"}
 {"cmd":"stop_run","run":1796234567890123000}
 {"cmd":"follow","run":1796234567890123000}

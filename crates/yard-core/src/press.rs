@@ -2,6 +2,7 @@
 
 use crate::manifest::Confirm;
 use crate::model::{Phase, TaskView};
+use crate::protocol::Request;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,21 @@ pub struct RunArgs {
     pub variant: Option<String>,
     pub params: BTreeMap<String, String>,
     pub clean: bool,
+    /// Stops the run in flight instead.
+    pub stop: bool,
+}
+
+impl RunArgs {
+    /// What to ask the daemon for. `confirmed` only once the guard was passed:
+    /// the daemon refuses a guarded task without it.
+    pub fn request(self, id: &str, confirmed: bool) -> Request {
+        let id = id.to_string();
+        let confirm = confirmed.then(|| id.clone());
+        if self.stop {
+            return Request::Stop { id, confirm };
+        }
+        Request::Run { id, params: self.params, variant: self.variant, clean: self.clean, confirm }
+    }
 }
 
 /// Whether pressing the tile starts a hold. A failed tile opens its log.

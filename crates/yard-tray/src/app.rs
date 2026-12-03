@@ -14,6 +14,7 @@ use yard_core::model::*;
 use yard_core::press::{needs_hold, Hold, Press, RunArgs};
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request, SubKind};
 use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
+use yard_core::status::confirm_for;
 
 pub const WIDTH: f32 = 680.0;
 const FILTER_W: f32 = 150.0;
@@ -52,7 +53,6 @@ enum TabKind {
 enum Action {
     Run { run: RunArgs, confirm: Confirm },
     Custom(String),
-    Stop,
     Log,
     Editor,
     Terminal,
@@ -602,8 +602,8 @@ impl App {
                 self.set_mode(Mode::Strip(t));
             }
             Action::Replay(r) => {
-                let confirm = self.task(&r.task).map(|v| yard_core::status::confirm_for(&v, r.variant.as_deref())).unwrap_or_default();
-                let run = RunArgs { variant: r.variant.clone(), params: r.params.clone(), clean: false };
+                let run = RunArgs { variant: r.variant.clone(), params: r.params.clone(), ..Default::default() };
+                let confirm = self.task(&r.task).map(|v| confirm_for(&v, &run)).unwrap_or_default();
                 self.run_with(&r.task, run, confirm);
             }
             Action::OpenLog(r) => {
@@ -716,15 +716,16 @@ impl App {
         }
     }
 
-    fn run(&mut self, id: &str, run: RunArgs) {
-        let RunArgs { variant, params, clean } = run;
-        self.send(Request::Run { id: id.to_string(), params, variant, clean });
+    /// `confirmed` once the guard was passed, never before: the daemon takes
+    /// the board's word for it.
+    fn run(&mut self, id: &str, run: RunArgs, confirmed: bool) {
+        self.send(run.request(id, confirmed));
     }
 
     /// Runs, after whatever confirmation it needs.
     fn run_with(&mut self, id: &str, run: RunArgs, confirm: Confirm) {
         match confirm {
-            Confirm::None => self.run(id, run),
+            Confirm::None => self.run(id, run, false),
             Confirm::Type => self.open_type_confirm(id, run),
             Confirm::Hold => self.open_hold_confirm(id, run),
         }
@@ -910,7 +911,8 @@ impl App {
             ));
         }
         if v.phase.active() {
-            items.push(plain("Stop", 'x', Action::Stop, STOP));
+            let run = RunArgs { stop: true, ..Default::default() };
+            items.push(plain(&format!("Stop{}", guard(v.stop_confirm)), 'x', Action::Run { run, confirm: v.stop_confirm }, STOP));
         }
         items.push(plain("Open log", 'l', Action::Log, FG));
         items.push(plain("Open in editor", 'e', Action::Editor, FG));
@@ -928,7 +930,7 @@ impl App {
 
     fn open_type_confirm(&mut self, id: &str, run: RunArgs) {
         let Some(v) = self.task(id) else { return };
-        self.show_menu(id, format!("Type \"{}\" to run {}", v.id, v.label), vec![]);
+        self.show_menu(id, format!("Type \"{}\" to {} {}", v.id, if run.stop { "stop" } else { "run" }, v.label), vec![]);
         if let Some(m) = self.menu.as_mut() {
             m.entry = Some((String::new(), None));
             m.pending = run;
@@ -940,7 +942,15 @@ impl App {
     fn open_hold_confirm(&mut self, id: &str, run: RunArgs) {
         let Some(v) = self.task(id) else { return };
         let variant = run.variant.as_ref().and_then(|n| v.variants.iter().find(|x| x.name == *n)).map(|x| x.label.clone());
-        let mut what = variant.unwrap_or_else(|| if run.clean { "Clean build".into() } else { "Run".into() });
+        let mut what = variant.unwrap_or_else(|| {
+            if run.stop {
+                "Stop".into()
+            } else if run.clean {
+                "Clean build".into()
+            } else {
+                "Run".into()
+            }
+        });
         for (k, val) in &run.params {
             what.push_str(&format!(" {k} {val}"));
         }
@@ -979,10 +989,6 @@ impl App {
                     m.items.clear();
                     m.entry = Some((String::new(), Some(name)));
                 }
-            }
-            Action::Stop => {
-                self.menu = None;
-                self.send(Request::Stop { id });
             }
             Action::Log => self.read_log(&id),
             Action::Editor => {
@@ -1025,8 +1031,9 @@ impl App {
                     return;
                 }
                 self.menu = None;
-                let confirm = self.task(&id).map(|v| v.confirm).unwrap_or_default();
-                self.run_with(&id, RunArgs { params: [(name, text.trim().to_string())].into(), ..Default::default() }, confirm);
+                let run = RunArgs { params: [(name, text.trim().to_string())].into(), ..Default::default() };
+                let confirm = self.task(&id).map(|v| confirm_for(&v, &run)).unwrap_or_default();
+                self.run_with(&id, run, confirm);
             }
             None => {
                 if text.trim() != id {
@@ -1035,7 +1042,7 @@ impl App {
                 }
                 let run = m.pending.clone();
                 self.menu = None;
-                self.run(&id, run);
+                self.run(&id, run, true);
             }
         }
     }
@@ -1065,7 +1072,7 @@ impl App {
         if self.hold.as_ref().is_some_and(|h| h.done(Instant::now())) {
             if let Some(h) = self.hold.take() {
                 self.menu = None;
-                self.run(&h.id, h.run);
+                self.run(&h.id, h.run, true);
             }
         }
     }

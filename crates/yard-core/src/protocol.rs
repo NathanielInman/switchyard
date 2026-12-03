@@ -69,6 +69,10 @@ pub enum Request {
         variant: Option<String>,
         #[serde(default)]
         clean: bool,
+        /// The task's id again, from whoever passed its guard: a guarded run
+        /// is refused without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
     },
     /// Runs a task once at `at` (unix seconds), as if clicked then. A later
     /// `run_at` for the same task replaces it; `stop` cancels it.
@@ -81,9 +85,14 @@ pub enum Request {
         variant: Option<String>,
         #[serde(default)]
         clean: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
     },
     Stop {
         id: String,
+        /// As for `run`, when the run in flight went through a guard.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
     },
     /// Stops one run, queued or going, whatever its task is called.
     StopRun {
@@ -393,7 +402,12 @@ mod tests {
     #[test]
     fn request_shapes() {
         let r: Request = serde_json::from_str(r#"{"cmd":"run","id":"x","params":{"seed":"1"}}"#).unwrap();
-        assert_eq!(r, Request::Run { id: "x".into(), params: [("seed".into(), "1".into())].into(), variant: None, clean: false });
+        assert_eq!(
+            r,
+            Request::Run { id: "x".into(), params: [("seed".into(), "1".into())].into(), variant: None, clean: false, confirm: None }
+        );
+        let c = crate::press::RunArgs::default().request("x", true);
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"cmd":"run","id":"x","params":{},"variant":null,"clean":false,"confirm":"x"}"#);
         let s = serde_json::to_string(&Request::Ack { phase: AckPhase::Open, id: None }).unwrap();
         assert_eq!(s, r#"{"cmd":"ack","phase":"open","id":null}"#);
         let e = serde_json::to_string(&Event::Hide).unwrap();

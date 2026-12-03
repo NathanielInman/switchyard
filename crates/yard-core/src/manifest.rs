@@ -13,13 +13,41 @@ use std::time::SystemTime;
 
 pub const MANIFEST_NAME: &str = ".yard.toml";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Confirm {
     #[default]
     None,
     Hold,
     Type,
+}
+
+impl Confirm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confirm::None => "none",
+            Confirm::Hold => "hold",
+            Confirm::Type => "type",
+        }
+    }
+}
+
+/// The guard a run goes through: its task's, or its variant's when that has
+/// one of its own. A variant's lighter guard is for what the variant sets, so
+/// a run that sets any of it otherwise, or cleans first, keeps its task's.
+pub fn guard(
+    task: Confirm,
+    variant: Option<(Option<Confirm>, &BTreeMap<String, String>)>,
+    params: &BTreeMap<String, String>,
+    clean: bool,
+) -> Confirm {
+    let Some((confirm, sets)) = variant else { return task };
+    let own = confirm.unwrap_or(task);
+    if clean || params.iter().any(|(k, v)| sets.get(k).is_some_and(|s| s != v)) {
+        own.max(task)
+    } else {
+        own
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -209,6 +237,11 @@ impl TaskDef {
 
     pub fn variant(&self, name: &str) -> Option<&Variant> {
         self.variants.iter().find(|v| v.name == name)
+    }
+
+    /// The guard on a run of this task.
+    pub fn guard(&self, variant: Option<&str>, params: &BTreeMap<String, String>, clean: bool) -> Confirm {
+        guard(self.confirm, variant.and_then(|v| self.variant(v)).map(|v| (v.confirm, &v.params)), params, clean)
     }
 
     /// A shell rendering of what the task runs, for "copy command".

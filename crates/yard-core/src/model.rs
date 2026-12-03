@@ -97,6 +97,8 @@ pub struct VariantView {
     pub label: String,
     #[serde(deserialize_with = "guard")]
     pub confirm: Confirm,
+    /// What it sets, which its guard is for.
+    pub params: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -218,6 +220,9 @@ pub struct TaskView {
     pub heavy: bool,
     #[serde(deserialize_with = "guard")]
     pub confirm: Confirm,
+    /// The guard on stopping it now: the one the run in flight went through.
+    #[serde(deserialize_with = "guard")]
+    pub stop_confirm: Confirm,
     /// On the Shelf (manifest `shelf = true` or moved there by hand).
     pub shelf: bool,
     /// Unpinned and unused for `shelf.stale_days`.

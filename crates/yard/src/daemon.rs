@@ -18,7 +18,7 @@ use yard_core::config::{Config, TimerConfig};
 use yard_core::errors::{failing_section, find_first_error, ErrorHit};
 use yard_core::history::{GitRef, RunRecord, StepTime, Trigger};
 use yard_core::inspect::{InspectionData, Signals, Status};
-use yard_core::manifest::{self, NotifyMode, Rerun, Step, TaskDef};
+use yard_core::manifest::{self, Confirm, NotifyMode, Rerun, Step, TaskDef};
 use yard_core::model::*;
 use yard_core::paths;
 use yard_core::protocol::*;
@@ -911,9 +911,28 @@ impl Daemon {
                 self.subscribe(kind, stream);
                 return;
             }
-            Request::Run { id, params, variant, clean } => self.request_run(&id, Pending { params, variant, clean, ..Default::default() }),
-            Request::RunAt { id, at, params, variant, clean } => self.run_at(&id, Later { at, params, variant, clean }),
-            Request::Stop { id } => self.stop(&id),
+            Request::Run { id, params, variant, clean, confirm } => {
+                let p = Pending { params, variant, clean, ..Default::default() };
+                match self.unconfirmed(&id, &p, confirm.as_deref()) {
+                    Some(why) => Reply::err(why),
+                    None => self.request_run(&id, p),
+                }
+            }
+            Request::RunAt { id, at, params, variant, clean, confirm } => {
+                let p = Pending { params, variant, clean, ..Default::default() };
+                match self.unconfirmed(&id, &p, confirm.as_deref()) {
+                    Some(why) => Reply::err(why),
+                    None => self.run_at(&id, Later { at, params: p.params, variant: p.variant, clean }),
+                }
+            }
+            Request::Stop { id, confirm } => match self.stop_guard(&id) {
+                Confirm::None => self.stop(&id),
+                _ if confirm.as_deref() == Some(id.as_str()) => self.stop(&id),
+                c => Reply::err(format!(
+                    "{id} is guarded (confirm = \"{}\"), and so is stopping it: use the board or `yard stop {id}` in a terminal",
+                    c.as_str()
+                )),
+            },
             Request::StopRun { run } => match self.task_of(run) {
                 Some(id) => self.stop(&id),
                 None => Reply::msg(format!("run {run} is not going")),
@@ -1310,6 +1329,36 @@ impl Daemon {
     }
 
     // ----------------------------------------------------------- running
+
+    /// Why a run someone asks for is refused: its task is guarded, and they
+    /// did not say they passed the guard. A slot of its schedule, and a booking
+    /// that was confirmed when it was made, do not come by here.
+    fn unconfirmed(&self, id: &str, p: &Pending, confirm: Option<&str>) -> Option<String> {
+        let guard = self.def(id)?.guard(p.variant.as_deref(), &p.params, p.clean);
+        if let Some(c) = confirm.filter(|c| *c != id) {
+            return Some(format!("{id} is not {c}, which is what was confirmed"));
+        }
+        (guard != Confirm::None && confirm.is_none()).then(|| {
+            let how = if guard == Confirm::Hold { "hold its tile on the board" } else { "run it from the board and type its name" };
+            format!(
+                "{id} is guarded (confirm = \"{}\"): {how}, or use `yard run {id}` in a terminal. (A board or yard from before this could confirm: restart it.)",
+                guard.as_str()
+            )
+        })
+    }
+
+    /// What stopping a task takes: the guard the run in flight went through.
+    /// Leaving the queue or taking a booking back undoes nothing.
+    fn stop_guard(&self, id: &str) -> Confirm {
+        let (Some(def), Some(r)) = (self.def(id), self.rt.get(id)) else { return Confirm::None };
+        if !matches!(r.phase, Phase::Building | Phase::Running) {
+            return Confirm::None;
+        }
+        match &r.meta {
+            Some(m) => def.guard(m.variant.as_deref(), &m.params, false),
+            None => def.confirm,
+        }
+    }
 
     fn request_run(&mut self, id: &str, p: Pending) -> Reply {
         if self.watch.iter().any(|w| w.id() == id) {
@@ -2601,7 +2650,8 @@ impl Daemon {
             tags: w.tags.clone(),
             pin: None,
             heavy: false,
-            confirm: yard_core::manifest::Confirm::None,
+            confirm: Confirm::None,
+            stop_confirm: Confirm::None,
             shelf: false,
             stale: false,
             phase: r.phase,
@@ -2842,6 +2892,7 @@ impl Daemon {
                     pin: def.pin,
                     heavy: def.heavy,
                     confirm: def.confirm,
+                    stop_confirm: self.stop_guard(&def.id),
                     shelf: self.history.shelved.get(&def.id).copied().unwrap_or(def.shelf),
                     stale: def.pin.is_none() && def.schedule.is_none() && last_used.is_some_and(|u| t - u > stale_secs),
                     phase: r.phase,
@@ -2867,7 +2918,12 @@ impl Daemon {
                     variants: def
                         .variants
                         .iter()
-                        .map(|v| VariantView { name: v.name.clone(), label: v.label.clone(), confirm: v.confirm.unwrap_or(def.confirm) })
+                        .map(|v| VariantView {
+                            name: v.name.clone(),
+                            label: v.label.clone(),
+                            confirm: v.confirm.unwrap_or(def.confirm),
+                            params: v.params.clone(),
+                        })
                         .collect(),
                     has_clean: def.clean.is_some(),
                     has_run: def.run.is_some(),

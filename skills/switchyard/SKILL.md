@@ -54,7 +54,10 @@ that is not in the example below.
    `tasks.d/` with an explicit `dir` instead.
 
 Run a new task to prove it only when the user asks, and never a task with
-`confirm` set.
+`confirm` set. A guarded task is its owner's call: the daemon refuses to run,
+book, restart or stop it unconfirmed, and `--confirm <id>` on `yard run` and
+`yard stop` says they decided. Pass it only when the user told you, in this
+conversation, to run that task; otherwise tell them it is ready and leave it.
 
 ```toml
 [task.storefront]

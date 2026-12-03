@@ -19,6 +19,7 @@ use yard_core::model::*;
 use yard_core::press::{needs_hold, Hold, Press, RunArgs};
 use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request};
 use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
+use yard_core::status::confirm_for;
 
 pub enum Msg {
     /// Another app's drawer opened: close this one.
@@ -64,7 +65,6 @@ enum TabKind {
 enum Action {
     Run { run: RunArgs, confirm: Confirm },
     Custom(String),
-    Stop,
     Log,
     Editor,
     Terminal,
@@ -706,8 +706,8 @@ impl Board {
         match a {
             Action::OpenStrip(task) => self.open_strip(&task),
             Action::Replay(r) => {
-                let confirm = self.task(&r.task).map(|v| yard_core::status::confirm_for(&v, r.variant.as_deref())).unwrap_or_default();
-                let run = RunArgs { variant: r.variant.clone(), params: r.params.clone(), clean: false };
+                let run = RunArgs { variant: r.variant.clone(), params: r.params.clone(), ..Default::default() };
+                let confirm = self.task(&r.task).map(|v| confirm_for(&v, &run)).unwrap_or_default();
                 self.run_with(&r.task, run, confirm);
             }
             Action::OpenLog(r) => {
@@ -850,7 +850,7 @@ impl Board {
                 let h = self.hold.borrow_mut().take();
                 if let Some(h) = h {
                     self.close_menu();
-                    self.run(&h.id, h.run);
+                    self.run(&h.id, h.run, true);
                 }
             }
         }
@@ -1479,9 +1479,10 @@ impl Board {
         }
     }
 
-    fn run(&self, id: &str, run: RunArgs) {
-        let RunArgs { variant, params, clean } = run;
-        if !self.send(Request::Run { id: id.to_string(), params, variant, clean }) {
+    /// `confirmed` once the guard was passed, never before: the daemon takes
+    /// the board's word for it.
+    fn run(&self, id: &str, run: RunArgs, confirmed: bool) {
+        if !self.send(run.request(id, confirmed)) {
             return;
         }
         if let Some(t) = self.tiles.borrow().get(id) {
@@ -1493,7 +1494,7 @@ impl Board {
     /// Runs, after whatever confirmation it needs.
     fn run_with(self: &Rc<Self>, id: &str, run: RunArgs, confirm: Confirm) {
         match confirm {
-            Confirm::None => self.run(id, run),
+            Confirm::None => self.run(id, run, false),
             Confirm::Type => self.open_type_confirm(id, run),
             Confirm::Hold => self.open_hold_confirm(id, run),
         }
@@ -1847,10 +1848,10 @@ impl Board {
         }
         if v.phase.active() {
             items.push(MenuItem {
-                label: "Stop".into(),
+                label: format!("Stop{}", guarded(v.stop_confirm)),
                 detail: String::new(),
                 key: Some('x'),
-                action: Action::Stop,
+                action: Action::Run { run: RunArgs { stop: true, ..Default::default() }, confirm: v.stop_confirm },
                 star: None,
                 class: Some("danger"),
             });
@@ -1900,6 +1901,7 @@ impl Board {
 
     fn open_type_confirm(self: &Rc<Self>, id: &str, run: RunArgs) {
         let Some(v) = self.task(id) else { return };
+        let title = format!("Type \"{}\" to {} {}", v.id, if run.stop { "stop" } else { "run" }, v.label);
         let items = vec![MenuItem {
             label: v.description.clone(),
             detail: String::new(),
@@ -1908,7 +1910,7 @@ impl Board {
             star: None,
             class: Some("danger"),
         }];
-        self.show_menu(id, &format!("Type \"{}\" to run {}", v.id, v.label), items, Some((v.id.clone(), None)));
+        self.show_menu(id, &title, items, Some((v.id.clone(), None)));
     }
 
     /// A guarded run asked for from somewhere that can't be held down: one
@@ -1916,7 +1918,15 @@ impl Board {
     fn open_hold_confirm(self: &Rc<Self>, id: &str, run: RunArgs) {
         let Some(v) = self.task(id) else { return };
         let variant = run.variant.as_ref().and_then(|n| v.variants.iter().find(|x| x.name == *n)).map(|x| x.label.clone());
-        let mut what = variant.unwrap_or_else(|| if run.clean { "Clean build".into() } else { "Run".into() });
+        let mut what = variant.unwrap_or_else(|| {
+            if run.stop {
+                "Stop".into()
+            } else if run.clean {
+                "Clean build".into()
+            } else {
+                "Run".into()
+            }
+        });
         for (k, val) in &run.params {
             what.push_str(&format!(" {k} {val}"));
         }
@@ -1944,10 +1954,11 @@ impl Board {
                 if text.trim().is_empty() {
                     return;
                 }
-                let confirm = self.task(&id).map(|v| v.confirm).unwrap_or_default();
                 let params: BTreeMap<String, String> = [(name, text.trim().to_string())].into();
+                let run = RunArgs { params, ..Default::default() };
+                let confirm = self.task(&id).map(|v| confirm_for(&v, &run)).unwrap_or_default();
                 self.close_menu();
-                self.run_with(&id, RunArgs { params, ..Default::default() }, confirm);
+                self.run_with(&id, run, confirm);
             }
             None => {
                 // Type-to-confirm.
@@ -1957,7 +1968,7 @@ impl Board {
                 }
                 self.close_menu();
                 if let Some(Action::Run { run, .. }) = action {
-                    self.run(&id, run);
+                    self.run(&id, run, true);
                 }
             }
         }
@@ -1999,10 +2010,6 @@ impl Board {
                     class: Some("dim"),
                 }];
                 self.show_menu(&id, &title, items, Some((name.clone(), Some(name))));
-            }
-            Action::Stop => {
-                self.close_menu();
-                self.send(Request::Stop { id });
             }
             Action::Log => self.read_log(&id),
             Action::Editor => {

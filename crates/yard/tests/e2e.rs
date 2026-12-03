@@ -832,6 +832,113 @@ fn an_isolated_yard_never_sets_up_or_takes_down_the_installed_one() {
 }
 
 #[test]
+fn a_guarded_task_runs_only_when_confirmed() {
+    let mut sb = Sandbox::new("confirm");
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/guarded.toml"),
+        format!(
+            r#"
+[defaults]
+dir = "{work}"
+notify = "never"
+confirm = "hold"
+
+[task.deploy]
+steps = ["{ok}"]
+clean = "{ok}"
+[task.deploy.params.env]
+default = "staging"
+[[task.deploy.variants]]
+name = "dry"
+confirm = "none"
+params = {{ env = "dry" }}
+[[task.deploy.variants]]
+name = "prod"
+confirm = "type"
+params = {{ env = "prod" }}
+
+[task.serve]
+run = "{s60}"
+
+[task.plain]
+confirm = "none"
+steps = ["{ok}"]
+[[task.plain.variants]]
+name = "wipe"
+confirm = "type"
+"#,
+            ok = cmds::OK,
+            s60 = cmds::sleep(60)
+        ),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let ask = |json: &str| -> Value { serde_json::from_str(&sb.request(json).unwrap()).unwrap() };
+    let refused = |json: &str| {
+        let r = ask(json);
+        assert_eq!(r["ok"], false, "{json}: {r}");
+        let e = r["error"].as_str().unwrap().to_string();
+        assert!(e.contains("is guarded") && e.contains("yard run"), "{json}: {e}");
+    };
+    // As an older client asks, however it dresses it up.
+    for json in [
+        r#"{"cmd":"run","id":"deploy"}"#,
+        r#"{"cmd":"run","id":"deploy","clean":true}"#,
+        r#"{"cmd":"run","id":"deploy","variant":"prod"}"#,
+        r#"{"cmd":"run","id":"deploy","params":{"env":"prod"}}"#,
+        // The harmless variant is only harmless with what it sets.
+        r#"{"cmd":"run","id":"deploy","variant":"dry","params":{"env":"prod"}}"#,
+        r#"{"cmd":"run","id":"plain","variant":"wipe"}"#,
+        r#"{"cmd":"run_at","id":"deploy","at":4000000000}"#,
+    ] {
+        refused(json);
+    }
+    let r = ask(r#"{"cmd":"run","id":"deploy","confirm":"plain"}"#);
+    assert!(r["error"].as_str().unwrap_or("").contains("is not plain"), "{r}");
+    assert_eq!(sb.task("deploy")["phase"], "idle");
+    assert!(sb.task("deploy")["last"].is_null() && sb.task("deploy")["next_run"].is_null());
+    assert_eq!(ask(r#"{"cmd":"run","id":"plain"}"#)["ok"], true);
+    assert_eq!(ask(r#"{"cmd":"run","id":"deploy","variant":"dry","params":{"env":"dry"}}"#)["ok"], true);
+    sb.wait_for("deploy", &["ok"], 30);
+    sb.wait_for("deploy", &["idle"], 30);
+    // The CLI without a terminal.
+    let run = |args: &[&str]| sb.cmd().args(args).stdin(Stdio::null()).output().unwrap();
+    let o = run(&["run", "deploy"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--confirm deploy"), "{o:?}");
+    assert!(!run(&["run", "deploy", "--confirm", "yes"]).status.success());
+    assert!(!run(&["run", "good", "--confirm", "bad"]).status.success());
+    assert!(!run(&["run", "deploy", "--at", "in 1h"]).status.success());
+    assert!(run(&["run", "deploy", "--confirm", "deploy", "--at", "in 1s"]).status.success());
+    // A booking was confirmed when it was made.
+    let start = Instant::now();
+    loop {
+        let h: Value = serde_json::from_slice(&run(&["history", "deploy", "--json"]).stdout).unwrap();
+        if h["records"].as_array().unwrap().iter().any(|r| r["trigger"] == "schedule" && r["outcome"] == "ok") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{h}");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    // Restarting and stopping what is guarded is guarded too.
+    assert!(run(&["run", "serve", "--confirm", "serve"]).status.success());
+    sb.wait_for("serve", &["running"], 30);
+    assert_eq!(sb.task("serve")["stop_confirm"], "hold");
+    refused(r#"{"cmd":"run","id":"serve"}"#);
+    let r = ask(r#"{"cmd":"stop","id":"serve"}"#);
+    assert!(r["error"].as_str().unwrap_or("").contains("yard stop serve"), "{r}");
+    assert!(!run(&["stop", "serve"]).status.success());
+    assert_eq!(sb.task("serve")["phase"], "running");
+    assert!(run(&["stop", "serve", "--confirm", "serve"]).status.success());
+    sb.wait_for("serve", &["idle"], 30);
+    // Taking a booking back is not.
+    assert!(run(&["run", "deploy", "--confirm", "deploy", "--at", "in 1h"]).status.success());
+    assert!(run(&["stop", "deploy"]).status.success());
+    sb.stop_daemon();
+}
+
+#[test]
 fn a_failure_stays_until_it_is_acknowledged_or_passes() {
     let mut sb = Sandbox::new("ack");
     let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
