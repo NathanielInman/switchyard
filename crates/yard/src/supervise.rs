@@ -652,9 +652,9 @@ pub mod job {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
     use windows_sys::Win32::System::JobObjects::*;
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, IDLE_PRIORITY_CLASS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, IDLE_PRIORITY_CLASS};
 
     const JOB_OBJECT_QUERY: u32 = 0x0004;
     const JOB_OBJECT_TERMINATE: u32 = 0x0008;
@@ -698,13 +698,25 @@ pub mod job {
         format!("Local\\{name}")
     }
 
-    /// Keeps a job's name alive for as long as this process lives. Windows
-    /// forgets the name when the last handle closes, also while processes are
-    /// still in the job, and then a daemon that starts again could not reopen
-    /// it: the runner holds one for it. Never closed on purpose.
-    pub fn hold(name: &str) {
+    /// Waits to be in the job, as the runner. The daemon puts it there just
+    /// after starting it, and what the runner starts before that is in no job:
+    /// out of its caps, and left running by a stop.
+    pub fn enter(name: &str) {
         let wide = wide(&job_name(name));
-        unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide.as_ptr()) };
+        let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide.as_ptr()) };
+        if job.is_null() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let mut inside = 0;
+            let asked = unsafe { IsProcessInJob(GetCurrentProcess(), job, &mut inside) };
+            if asked == 0 || inside != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        unsafe { CloseHandle(job) };
     }
 
     fn accounting(job: HANDLE) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
@@ -789,8 +801,21 @@ pub mod job {
                     return Err(format!("could not start {}: {e}", s.program.display()));
                 }
             };
+            if unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) } == 0 {
+                let e = std::io::Error::last_os_error();
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe { CloseHandle(job) };
+                return Err(format!("could not put the run in its job object: {e}"));
+            }
+            // Windows forgets a job's name when the last handle closes, also
+            // while processes are still in the job, and then a daemon that
+            // starts again could not reopen it. So the runner gets a handle of
+            // its own, from here: were it left to open one, a daemon that goes
+            // at once would take the name with it first.
+            let mut theirs: HANDLE = std::ptr::null_mut();
             unsafe {
-                AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+                DuplicateHandle(GetCurrentProcess(), job, child.as_raw_handle() as HANDLE, &mut theirs, 0, 0, DUPLICATE_SAME_ACCESS);
             }
             let pid = child.id();
             std::thread::spawn(move || {
