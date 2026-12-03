@@ -109,6 +109,12 @@ fn local_app_data() -> PathBuf {
     home()
 }
 
+/// Whether this is an isolated setup (a demo, a test): one that leaves the
+/// installed services and units alone.
+pub fn isolated() -> bool {
+    env_dir("SWITCHYARD_RUNTIME_DIR").is_some()
+}
+
 /// Per-user directory for the socket and run files.
 pub fn runtime_dir() -> PathBuf {
     if let Some(d) = env_dir("SWITCHYARD_RUNTIME_DIR") {

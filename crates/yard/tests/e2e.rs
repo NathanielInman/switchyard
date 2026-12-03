@@ -779,6 +779,27 @@ fn a_light_build_shares_the_main_line() {
 }
 
 #[test]
+fn an_isolated_yard_never_sets_up_or_takes_down_the_installed_one() {
+    let sb = Sandbox::new("isolated");
+    // A manager it may not reach either, should the check be gone.
+    for args in [&["setup", "--no-start"][..], &["setup", "--uninstall"]] {
+        let o = sb
+            .cmd()
+            .args(args)
+            .env("XDG_CONFIG_HOME", sb.root.join("xdg"))
+            .env("APPDATA", sb.root.join("appdata"))
+            .env("HOME", sb.root.join("home"))
+            .env("XDG_RUNTIME_DIR", sb.root.join("no-bus"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{args:?}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("SWITCHYARD_RUNTIME_DIR is set"), "{o:?}");
+    }
+    assert!(!sb.root.join("xdg").exists());
+}
+
+#[test]
 fn only_one_of_many_daemons_started_at_once_runs() {
     let mut sb = Sandbox::new("twins");
     for round in 0..3 {

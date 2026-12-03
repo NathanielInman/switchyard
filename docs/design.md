@@ -746,6 +746,15 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `$XDG_RUNTIME_DIR/switchyard/runs/queue.json` | The main line's queue, for the next daemon. |
 | `$XDG_RUNTIME_DIR/switchyard/tray.lock` | Held by the running `yard-tray`, so a second launch opens its board instead. |
 
+An isolated Switchyard (a demo, a test, a development build) moves all of it:
+`SWITCHYARD_CONFIG_DIR`, `SWITCHYARD_STATE_DIR` and `SWITCHYARD_RUNTIME_DIR`.
+With the last one set nothing starts, stops or installs the user's own
+services: `yard setup` refuses, and a missing daemon or board is started
+directly. An isolated daemon hands that on to its tasks, so `yard` inside one
+talks to it; a normal daemon's tasks are not marked so. Inside a task (`YARD_TASK`
+set) `yard` never starts a daemon of its own, which would end with the task's
+unit.
+
 ## Config reference
 
 ```toml

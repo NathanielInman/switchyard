@@ -51,6 +51,11 @@ fn bin(name: &str) -> PathBuf {
 }
 
 pub fn run(args: &[String]) -> Result<i32> {
+    if paths::isolated() {
+        anyhow::bail!(
+            "SWITCHYARD_RUNTIME_DIR is set, so this is an isolated Switchyard: setup would change the installed one. Unset it first"
+        );
+    }
     let uninstall = args.iter().any(|a| a == "--uninstall");
     let no_start = args.iter().any(|a| a == "--no-start");
     if uninstall {

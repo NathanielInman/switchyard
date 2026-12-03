@@ -536,6 +536,54 @@ fn line_run(r: &RunRecord) -> LineRun {
     LineRun { task: r.task.clone(), label: r.label.clone(), asked: r.requested, started: r.started, ended, outcome: r.outcome }
 }
 
+/// The environment every task starts from: what a desktop program needs, out
+/// of the daemon's own, and the config's PATH.
+fn task_env(cfg: &Config, var: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let pass = [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "XDG_SESSION_DESKTOP",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "SSH_AUTH_SOCK",
+        "SWITCHYARD_CONFIG_DIR",
+        "SWITCHYARD_STATE_DIR",
+        // Set only when this daemon is isolated, and then so are its tasks.
+        "SWITCHYARD_RUNTIME_DIR",
+    ];
+    for k in pass.into_iter().chain(cfg.env_passthrough.iter().map(String::as_str)) {
+        if let Some(v) = var(k) {
+            env.insert(k.to_string(), v);
+        }
+    }
+    let mut path: Vec<PathBuf> = cfg.path_prepend.iter().map(|p| paths::expand(p)).collect();
+    if let Some(cur) = var("PATH") {
+        for p in std::env::split_paths(&cur) {
+            if !p.as_os_str().is_empty() && !path.contains(&p) {
+                path.push(p);
+            }
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(&path) {
+        env.insert("PATH".into(), joined.to_string_lossy().to_string());
+    }
+    env
+}
+
 /// Where a watched timer's last run's journal is written.
 fn timer_log(id: &str) -> PathBuf {
     paths::state_dir().join("timers").join(format!("{}.log", manifest::unit_safe(id)))
@@ -752,55 +800,10 @@ impl Daemon {
         self.queue_dirty = true;
         self.plan(!self.planned);
         self.planned = true;
-        self.base_env = self.compute_env();
+        self.base_env = task_env(&self.cfg, |k| std::env::var(k).ok());
         self.shell = if self.cfg.shell.is_empty() { supervise::default_shell() } else { self.cfg.shell.clone() };
         self.shelf = None;
         self.dirty = true;
-    }
-
-    fn compute_env(&self) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        let pass = [
-            "HOME",
-            "USER",
-            "LOGNAME",
-            "SHELL",
-            "LANG",
-            "LC_ALL",
-            "WAYLAND_DISPLAY",
-            "DISPLAY",
-            "XDG_RUNTIME_DIR",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "XDG_CURRENT_DESKTOP",
-            "XDG_SESSION_TYPE",
-            "XDG_SESSION_DESKTOP",
-            "HYPRLAND_INSTANCE_SIGNATURE",
-            "SSH_AUTH_SOCK",
-            "SWITCHYARD_CONFIG_DIR",
-            "SWITCHYARD_STATE_DIR",
-        ];
-        for k in pass.iter().map(|s| s.to_string()).chain(self.cfg.env_passthrough.iter().cloned()) {
-            if let Ok(v) = std::env::var(&k) {
-                env.insert(k, v);
-            }
-        }
-        let mut path: Vec<PathBuf> = self.cfg.path_prepend.iter().map(|p| paths::expand(p)).collect();
-        if let Some(cur) = std::env::var_os("PATH") {
-            for p in std::env::split_paths(&cur) {
-                if !p.as_os_str().is_empty() && !path.contains(&p) {
-                    path.push(p);
-                }
-            }
-        }
-        if let Ok(joined) = std::env::join_paths(&path) {
-            env.insert("PATH".into(), joined.to_string_lossy().to_string());
-        }
-        env.insert("SWITCHYARD_RUNTIME_DIR".into(), paths::runtime_dir().to_string_lossy().to_string());
-        env
     }
 
     fn def(&self, id: &str) -> Option<&TaskDef> {
@@ -1159,9 +1162,8 @@ impl Daemon {
     fn spawn_board(&self) {
         // An isolated daemon (a demo, a test) must not start the user's own
         // installed board.
-        let isolated = std::env::var_os("SWITCHYARD_RUNTIME_DIR").is_some();
         #[cfg(target_os = "linux")]
-        if !isolated {
+        if !paths::isolated() {
             let has_unit = sys::systemctl_user(&["cat", "switchyard-board.service"]).is_some_and(|t| !t.is_empty());
             if has_unit {
                 let mut c = Command::new("systemctl");
@@ -1170,7 +1172,6 @@ impl Daemon {
                 return;
             }
         }
-        let _ = isolated;
         // Linux has the layer-shell board; macOS and Windows the tray app's.
         let (bin, args): (&str, &[&str]) = if cfg!(target_os = "linux") { ("yard-board", &[]) } else { ("yard-tray", &[]) };
         let mut c = Command::new(sys::sibling_binary(bin));
@@ -3439,6 +3440,16 @@ mod tests {
         // The largest id the old scheme could hand out.
         assert!(ms(1_790_000_000.0) > 100_000_000_000 * 1_000_000);
         assert!(ms(4_102_444_800.0) < i64::MAX as u64);
+    }
+
+    #[test]
+    fn only_an_isolated_daemons_tasks_are_isolated() {
+        let cfg = Config { path_prepend: vec![], env_passthrough: vec!["MINE".into()], ..Default::default() };
+        let env = task_env(&cfg, |k| (k == "HOME" || k == "MINE").then(|| "x".into()));
+        assert_eq!(env.get("MINE").map(String::as_str), Some("x"));
+        assert!(!env.contains_key("SWITCHYARD_RUNTIME_DIR"), "{env:?}");
+        let env = task_env(&cfg, |k| (k == "SWITCHYARD_RUNTIME_DIR").then(|| "/iso".into()));
+        assert_eq!(env.get("SWITCHYARD_RUNTIME_DIR").map(String::as_str), Some("/iso"));
     }
 
     fn record(build_secs: f64) -> RunRecord {

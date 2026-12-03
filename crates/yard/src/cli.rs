@@ -23,9 +23,13 @@ fn ensure_daemon() -> Result<()> {
     if yard_core::protocol::connect().is_ok() {
         return Ok(());
     }
-    // An isolated setup (SWITCHYARD_RUNTIME_DIR) never starts the installed service.
-    let isolated = std::env::var_os("SWITCHYARD_RUNTIME_DIR").is_some();
-    if isolated || !crate::setup::start_service() {
+    // An isolated setup never starts the installed service.
+    if paths::isolated() || !crate::setup::start_service() {
+        // A daemon started here would belong to the task's own unit, and end
+        // with it.
+        if std::env::var_os("YARD_TASK").is_some() {
+            bail!("the daemon is not running, and a task is no place to start it from");
+        }
         let me = std::env::current_exe()?;
         let mut c = Command::new(me);
         c.arg("daemon");
