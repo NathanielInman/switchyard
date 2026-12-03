@@ -63,8 +63,22 @@ pub fn detach(c: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        keep_own_output();
         // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
         c.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+    }
+}
+
+/// A Windows child gets every inheritable handle, not only the output it is
+/// given. One that outlives us would hold our caller's pipe open, and a caller
+/// reading our output to its end would wait for as long as the child lives.
+#[cfg(windows)]
+fn keep_own_output() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // Without a console there may be no handle; that is refused, harmlessly.
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
     }
 }
 
