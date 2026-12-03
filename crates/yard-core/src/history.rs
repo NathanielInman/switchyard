@@ -103,6 +103,7 @@ impl RunRecord {
     pub fn mark(&self) -> &'static str {
         match self.outcome {
             Outcome::Failed => "stop",
+            Outcome::Missed => "missed",
             _ if self.retried() => "retry",
             _ => "go",
         }
@@ -116,6 +117,9 @@ pub enum Lamp {
     /// Broken, then fixed: drawn half red, half green.
     Fix,
     Caution,
+    /// Scheduled runs that did not happen.
+    Missed,
+    #[serde(other)]
     Frost,
 }
 
@@ -127,6 +131,7 @@ impl Lamp {
             Lamp::Stop => "failed",
             Lamp::Fix => "failed, then fixed",
             Lamp::Caution => "ok, but slower or retried",
+            Lamp::Missed => "missed",
             Lamp::Frost => "stopped",
         }
     }
@@ -288,10 +293,16 @@ fn grown_step(before: &[&RunRecord], now: &[&RunRecord]) -> Option<(String, f64)
 /// Folds records (any order) into episodes grouped by local day, newest first.
 pub fn episodes(records: &[RunRecord], now: f64) -> Vec<Day> {
     let mut by_task: BTreeMap<&str, Vec<&RunRecord>> = BTreeMap::new();
+    // Runs that did not happen are no part of a streak.
+    let mut missed: BTreeMap<(&str, i64), Vec<&RunRecord>> = BTreeMap::new();
     for r in records {
-        by_task.entry(&r.task).or_default().push(r);
+        if r.outcome == Outcome::Missed {
+            missed.entry((&r.task, day_index(r.ended))).or_default().push(r);
+        } else {
+            by_task.entry(&r.task).or_default().push(r);
+        }
     }
-    let mut eps: Vec<Episode> = vec![];
+    let mut eps: Vec<Episode> = missed.into_values().map(|rs| skipped(&rs)).collect();
     for (task, mut runs) in by_task {
         runs.sort_by(|a, b| a.ended.partial_cmp(&b.ended).unwrap());
         // Split into same-day stretches, then into streaks inside a day.
@@ -338,6 +349,24 @@ pub fn episodes(records: &[RunRecord], now: f64) -> Vec<Day> {
         }
     }
     days
+}
+
+/// A day's scheduled runs of one task that did not happen.
+fn skipped(runs: &[&RunRecord]) -> Episode {
+    let last = runs.iter().max_by(|a, b| a.ended.total_cmp(&b.ended)).expect("a group has one");
+    Episode {
+        task: last.task.clone(),
+        who: last.label.clone(),
+        lamp: Lamp::Missed,
+        what: if runs.len() == 1 { "missed".into() } else { format!("missed, {} times", runs.len()) },
+        sub: last.message.clone().unwrap_or_default(),
+        chip: None,
+        when: clock_time(last.ended),
+        marks: vec![],
+        detail: runs.iter().filter_map(|r| r.message.clone()).collect::<Vec<_>>().join(". "),
+        runs: runs.iter().map(|r| r.run).collect(),
+        ended: last.ended,
+    }
 }
 
 fn broken(task: &str, fails: &[&RunRecord], fix: Option<&RunRecord>, now: f64) -> Episode {
@@ -507,7 +536,7 @@ pub const WEEK_SECS: f64 = 7.0 * 86400.0;
 
 /// The week in four numbers. `records` has to hold all of it.
 pub fn week_stats(records: &[RunRecord], now: f64) -> WeekStats {
-    let week: Vec<&RunRecord> = records.iter().filter(|r| now - r.ended < WEEK_SECS).collect();
+    let week: Vec<&RunRecord> = records.iter().filter(|r| now - r.ended < WEEK_SECS && r.outcome != Outcome::Missed).collect();
     let mut s = WeekStats { runs: week.len(), ..Default::default() };
     let mut retries: BTreeMap<String, u32> = BTreeMap::new();
     for r in &week {
@@ -621,6 +650,22 @@ mod tests {
         assert_eq!(w.runs, 11);
         assert_eq!(w.failures, 1);
         assert!(w.slower.unwrap().1 > 0.3);
+    }
+
+    #[test]
+    fn a_missed_run_is_no_run() {
+        let t0 = 300.0 * DAY + 9.0 * 3600.0;
+        let mut rs: Vec<RunRecord> = (0..3).map(|i| rec(i, "backup", t0 + i as f64 * 600.0, Outcome::Ok, 100.0)).collect();
+        let miss = RunRecord { message: Some("the machine was asleep".into()), ..rec(9, "backup", t0 + 900.0, Outcome::Missed, 0.0) };
+        rs.insert(2, miss);
+        let eps = &episodes(&rs, t0 + 3600.0)[0].episodes;
+        assert_eq!(eps.len(), 2, "{eps:#?}");
+        assert_eq!((eps[0].what.as_str(), eps[0].lamp.clone()), ("3 ok", Lamp::Go));
+        assert_eq!((eps[1].what.as_str(), eps[1].lamp.clone()), ("missed", Lamp::Missed));
+        assert!(eps[1].sub.contains("asleep") && eps[1].marks.is_empty());
+        let w = week_stats(&rs, t0 + 3600.0);
+        assert_eq!((w.runs, w.failures, w.building_secs), (3, 0, 300.0));
+        assert_eq!(serde_json::from_str::<Lamp>("\"Sparkle\"").unwrap(), Lamp::Frost);
     }
 
     #[test]

@@ -103,8 +103,9 @@ tonight" or "every morning", and the check needs no judgment:
 3. Verify: `yard ls` shows the task with `next <time>` (`once` for a
    one-off). Tell the user what will run and when.
 
-A failed run lights the user's bar and stays in History, so nobody has to
-look for it, and the user's `hooks.on_finish` (in `config.toml`, if set) may
+A failed run lights the user's bar and stays in History, and a slot that
+passed without a run marks the task overdue there (`overdue` in `yard ls
+--json`, outcome `missed` in `yard history`), so nobody has to look for it, and the user's `hooks.on_finish` (in `config.toml`, if set) may
 file it as a todo; read that hook before promising what a failure does.
 
 A systemd timer that already exists needs no task: a `[[timer]] unit =

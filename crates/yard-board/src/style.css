@@ -147,6 +147,7 @@ entry.search:focus-within { border-color: @yard_accent; }
 .tile.queued, .tile.waiting { border-color: alpha(@yard_caution, 0.22); }
 .tile.running { border-color: alpha(@yard_frost, 0.40); }
 .tile.ok { border-color: alpha(@yard_go, 0.45); }
+.tile.overdue { border-color: alpha(@yard_violet, 0.55); }
 .tile.stale { background: transparent; border: 1px dashed @yard_border; }
 .tile.stale .name { color: @yard_dim; }
 .tile .name { font-weight: bold; font-size: 13.5px; }
@@ -156,6 +157,7 @@ entry.search:focus-within { border-color: @yard_accent; }
 .tile.building .status, .tile.queued .status, .tile.waiting .status { color: @yard_caution; }
 .tile.running .status { color: @yard_frost; }
 .tile.ok .status { color: @yard_go; }
+.tile.overdue .status { color: @yard_fg; }
 .tile .hint {
   background: @yard_hint;
   color: @yard_bright;
@@ -189,6 +191,7 @@ entry.search:focus-within { border-color: @yard_accent; }
 .lamp.building, .lamp.queued, .lamp.waiting { color: @yard_caution; }
 .lamp.running { color: @yard_frost; }
 .lamp.ok { color: @yard_go; }
+.lamp.overdue { color: @yard_violet; }
 .progress { color: @yard_caution; }
 .spark { color: @yard_caution; }
 .spark.running { color: @yard_frost; }

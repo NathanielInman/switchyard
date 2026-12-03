@@ -4,7 +4,7 @@
 use std::sync::mpsc::Sender;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use yard_core::model::{Anchor, Edge, Phase};
+use yard_core::model::{Aggregate, Anchor, Edge, Phase};
 
 pub enum TrayMsg {
     /// Left click: toggle the board next to the icon.
@@ -19,13 +19,15 @@ pub struct Tray {
     open_id: tray_icon::menu::MenuId,
     ack_id: tray_icon::menu::MenuId,
     quit_id: tray_icon::menu::MenuId,
-    shown: Option<Phase>,
+    /// The state it was drawn for.
+    shown: &'static str,
 }
 
 const RED: [u8; 3] = [0xbf, 0x61, 0x6a];
 const AMBER: [u8; 3] = [0xeb, 0xcb, 0x8b];
 const GREEN: [u8; 3] = [0xa3, 0xbe, 0x8c];
 const FROST: [u8; 3] = [0x88, 0xc0, 0xd0];
+const VIOLET: [u8; 3] = [0xb4, 0x8e, 0xad];
 /// The housing's rim: light, so the dark head reads on a dark taskbar too.
 const RIM: [u8; 3] = [0xd8, 0xde, 0xe9];
 
@@ -79,8 +81,11 @@ fn signal(lit: [Option<[u8; 3]>; 3]) -> Icon {
     Icon::from_rgba(px, N as u32, N as u32).expect("valid icon")
 }
 
-fn icon_for(p: Phase) -> Icon {
-    match p {
+fn icon_for(a: &Aggregate) -> Icon {
+    if a.class() == "overdue" {
+        return signal([None, Some(VIOLET), None]);
+    }
+    match a.phase {
         Phase::Failed => signal([Some(RED), None, None]),
         Phase::Building | Phase::Queued | Phase::Waiting => signal([None, Some(AMBER), None]),
         Phase::Ok => signal([None, None, Some(GREEN)]),
@@ -97,7 +102,7 @@ impl Tray {
         let quit = MenuItem::new("Quit Switchyard", true, None);
         let _ = menu.append_items(&[&open, &ack, &PredefinedMenuItem::separator(), &quit]);
         let icon = TrayIconBuilder::new()
-            .with_icon(icon_for(Phase::Idle))
+            .with_icon(icon_for(&Aggregate::default()))
             .with_tooltip("Switchyard")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
@@ -130,15 +135,15 @@ impl Tray {
                 repaint();
             }));
         }
-        Some(Tray { icon, open_id, ack_id, quit_id, shown: Some(Phase::Idle) })
+        Some(Tray { icon, open_id, ack_id, quit_id, shown: Aggregate::default().class() })
     }
 
-    pub fn update(&mut self, phase: Phase, tooltip: &str) {
-        if self.shown != Some(phase) {
-            let _ = self.icon.set_icon(Some(icon_for(phase)));
-            self.shown = Some(phase);
+    pub fn update(&mut self, a: &Aggregate) {
+        if self.shown != a.class() {
+            let _ = self.icon.set_icon(Some(icon_for(a)));
+            self.shown = a.class();
         }
-        let _ = self.icon.set_tooltip(Some(tooltip));
+        let _ = self.icon.set_tooltip(Some(a.tooltip()));
         let _ = (&self.open_id, &self.ack_id, &self.quit_id);
     }
 }

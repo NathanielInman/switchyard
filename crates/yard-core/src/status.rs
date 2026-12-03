@@ -2,7 +2,7 @@
 //! short code of an error.
 
 use crate::manifest::Confirm;
-use crate::model::{ago, clock, duration, Outcome, Phase, TargetView, TaskView};
+use crate::model::{ago, clock, duration, Outcome, Overdue, Phase, TargetView, TaskView};
 use crate::press::RunArgs;
 use crate::size::human;
 
@@ -40,12 +40,16 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             let what = v.error.as_ref().and_then(|e| error_code(&e.text)).or_else(|| v.message.clone()).unwrap_or_else(|| "failed".into());
             format!("failed {} · {what}", ago(now - v.since).replace(" ago", ""))
         }
+        Phase::Idle if v.overdue.is_some() => {
+            let next = v.next_label.as_ref().map(|n| format!(" · next {n}")).unwrap_or_default();
+            format!("{}{next}", v.overdue.as_ref().map(missed).unwrap_or_default())
+        }
         Phase::Idle => match &v.last {
             Some(l) => {
                 let o = match l.outcome {
                     Outcome::Ok => "ok",
                     Outcome::Failed => "failed",
-                    Outcome::Stopped => "stopped",
+                    Outcome::Stopped | Outcome::Missed => "stopped",
                 };
                 if v.stale {
                     format!("unused {} · Shelf?", ago(now - v.last_used.unwrap_or(l.at)))
@@ -61,6 +65,19 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             },
         },
     }
+}
+
+/// "missed 03:00", "missed 3 runs since Tue 03:00".
+pub fn missed(o: &Overdue) -> String {
+    match o.runs {
+        0 | 1 => format!("missed {}", o.label),
+        n => format!("missed {n} runs since {}", o.label),
+    }
+}
+
+/// The scheduled runs a task missed, while it is quiet about anything else.
+pub fn overdue(v: &TaskView) -> Option<&Overdue> {
+    v.overdue.as_ref().filter(|_| matches!(v.phase, Phase::Idle | Phase::Ok))
 }
 
 /// What went wrong, for the head of its log: the failure its lamp is red for,
@@ -158,6 +175,17 @@ mod tests {
         assert_eq!(target_edge(&deploy), "failed");
         deploy.phase = Phase::Building;
         assert_eq!(target_edge(&deploy), "");
+    }
+
+    #[test]
+    fn an_overdue_tile_says_what_it_missed() {
+        let o = Overdue { runs: 1, label: "03:00".into(), ..Default::default() };
+        let mut v = TaskView { overdue: Some(o), next_label: Some("Mon 03:00".into()), ..Default::default() };
+        assert_eq!(status_line(&v, 0.0), "missed 03:00 · next Mon 03:00");
+        v.overdue.as_mut().unwrap().runs = 29;
+        assert!(status_line(&v, 0.0).starts_with("missed 29 runs since 03:00"));
+        v.phase = Phase::Running;
+        assert!(overdue(&v).is_none() && !status_line(&v, 0.0).contains("missed"));
     }
 
     #[test]

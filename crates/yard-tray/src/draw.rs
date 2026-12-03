@@ -149,6 +149,7 @@ pub struct TileLook {
 pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     let o = look.opacity;
     let pc = phase_color(v.phase);
+    let overdue = status::overdue(v).is_some();
     let bg = if v.phase == Phase::Failed {
         lerp(TILE, STOP, palette::FAILED_TINT as f32)
     } else if look.hover {
@@ -165,6 +166,7 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
         place_color(edge).gamma_multiply(0.7)
     } else {
         match v.phase {
+            _ if overdue => VIOLET.gamma_multiply(0.55),
             Phase::Idle => Color32::TRANSPARENT,
             Phase::Queued | Phase::Waiting => pc.gamma_multiply(0.3),
             _ => pc.gamma_multiply(0.5),
@@ -180,7 +182,12 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     }
     let inner = rect.shrink2(vec2(10.0, 9.0));
     let mut y = inner.top() + 8.0;
-    lamp(p, pos2(inner.left() + 5.0, y), v.phase, look.pulse, look.hold, o);
+    if overdue {
+        // A shape of its own: not red, and not the amber of a build.
+        state_lamp(p, pos2(inner.left() + 5.0, y), VIOLET.gamma_multiply(o), Shape::Triangle, false);
+    } else {
+        lamp(p, pos2(inner.left() + 5.0, y), v.phase, look.pulse, look.hold, o);
+    }
     let name_font = FontId::new(13.5, egui::FontFamily::Monospace);
     let hint_w = if look.hint.is_some() { 20.0 } else { 0.0 };
     let name = ellipsize(p, &v.label, &name_font, inner.width() - 18.0 - hint_w);
@@ -196,7 +203,11 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     let sub = status::subtitle(v);
     p.text(pos2(inner.left(), y), Align2::LEFT_CENTER, ellipsize(p, &sub, &sub_font, inner.width()), sub_font, DIM.gamma_multiply(o));
     y += 16.0;
-    let st_color = if v.phase == Phase::Idle { DIM } else { pc };
+    let st_color = match v.phase {
+        _ if overdue => FG,
+        Phase::Idle => DIM,
+        _ => pc,
+    };
     let st_font = mono(11.5);
     p.text(
         pos2(inner.left(), y),

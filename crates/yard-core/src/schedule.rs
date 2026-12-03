@@ -126,6 +126,21 @@ impl Schedule {
         None
     }
 
+    /// How many slots there are from the one at `first` up to `until`, at most
+    /// 999.
+    pub fn slots(&self, first: f64, until: f64) -> u32 {
+        let mut n = 1;
+        let mut at = first;
+        while n < 999 {
+            match self.next_unix(at) {
+                Some(t) if t <= until => at = t,
+                _ => break,
+            }
+            n += 1;
+        }
+        n
+    }
+
     /// [`Schedule::next_after`] on unix seconds in the local timezone.
     pub fn next_unix(&self, after: f64) -> Option<f64> {
         let t = chrono::Local.timestamp_opt(after.floor() as i64, 0).single()?;
@@ -133,12 +148,13 @@ impl Schedule {
     }
 }
 
-/// How a board names the next run: "03:00" when it is less than a day away,
-/// "Tue 03:00" within the week, "Dec 1" after that. Each form stays true
-/// until the run happens, so a label sent once never needs correcting.
+/// How a board names a run: "03:00" when it is less than a day away, "Tue
+/// 03:00" within the week, "Dec 1" after that. Each form stays true until the
+/// run happens, so a label sent once never needs correcting.
 pub fn next_label(next: f64, now: f64) -> String {
     let Some(t) = chrono::Local.timestamp_opt(next as i64, 0).single() else { return String::new() };
-    let ahead = next - now;
+    // One in the past as well: a slot that was missed.
+    let ahead = (next - now).abs();
     if ahead < 23.0 * 3600.0 {
         t.format("%H:%M").to_string()
     } else if ahead < 6.0 * 86400.0 {
@@ -339,6 +355,15 @@ mod tests {
     fn next(sched: &str, from: &str) -> String {
         let s = Schedule::parse(sched).unwrap_or_else(|e| panic!("{sched}: {e}"));
         s.next_after(&at(from)).unwrap().format("%Y-%m-%d %H:%M %a").to_string()
+    }
+
+    #[test]
+    fn slots_are_counted_up_to_a_point() {
+        let s = Schedule::parse("every 15m").unwrap();
+        let first = s.next_unix(1_800_000_000.0).unwrap();
+        assert_eq!(s.slots(first, first + 60.0), 1);
+        assert_eq!(s.slots(first, first + 3600.0), 5);
+        assert_eq!(s.slots(first, first + 400.0 * 86400.0), 999);
     }
 
     #[test]

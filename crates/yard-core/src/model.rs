@@ -47,6 +47,9 @@ impl Phase {
 pub enum Outcome {
     Ok,
     Failed,
+    /// A scheduled run that did not happen: its slot passed while the machine
+    /// slept, the daemon was down or the last run was still going.
+    Missed,
     #[default]
     #[serde(other)]
     Stopped,
@@ -256,6 +259,8 @@ pub struct TaskView {
     pub next_run: Option<f64>,
     /// The next run as a board shows it: "03:00", "Tue 03:00", "Dec 1".
     pub next_label: Option<String>,
+    /// Scheduled runs that did not happen, and nothing has finished since.
+    pub overdue: Option<Overdue>,
     /// A systemd timer Switchyard only watches: no steps, params or variants.
     pub watched: bool,
     /// Where this task delivers the repo (manifest `target`), and what it has.
@@ -264,6 +269,19 @@ pub struct TaskView {
     /// name: the chips a tile shows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub repo_targets: Vec<TargetView>,
+}
+
+/// Scheduled runs that did not happen.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Overdue {
+    /// Unix seconds of the first one's slot.
+    pub at: f64,
+    pub runs: u32,
+    /// That slot as a board shows it: "03:00", "Tue 03:00", "Nov 24".
+    pub label: String,
+    /// Why, in words.
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -315,6 +333,8 @@ pub struct Aggregate {
     pub queued: Vec<String>,
     pub running: Vec<String>,
     pub ok: Vec<String>,
+    /// Quiet tasks whose scheduled run did not happen.
+    pub overdue: Vec<String>,
 }
 
 impl Aggregate {
@@ -322,6 +342,9 @@ impl Aggregate {
     pub fn from_tasks(tasks: &[TaskView]) -> Aggregate {
         let mut a = Aggregate::default();
         for t in tasks {
+            if crate::status::overdue(t).is_some() {
+                a.overdue.push(t.label.clone());
+            }
             match t.phase {
                 Phase::Failed => a.failed.push(t.label.clone()),
                 Phase::Building => a.building.push(t.label.clone()),
@@ -347,6 +370,16 @@ impl Aggregate {
         a
     }
 
+    /// The state as the bar shows it: the phase, or "overdue" when nothing
+    /// more urgent than a running task is going on.
+    pub fn class(&self) -> &'static str {
+        if !self.overdue.is_empty() && matches!(self.phase, Phase::Running | Phase::Ok | Phase::Idle) {
+            "overdue"
+        } else {
+            self.phase.as_str()
+        }
+    }
+
     pub fn tooltip(&self) -> String {
         let mut lines = vec![];
         let mut add = |label: &str, v: &Vec<String>| {
@@ -357,6 +390,7 @@ impl Aggregate {
         add("failed", &self.failed);
         add("building", &self.building);
         add("queued", &self.queued);
+        add("overdue", &self.overdue);
         add("running", &self.running);
         add("ok", &self.ok);
         if lines.is_empty() {
@@ -367,6 +401,9 @@ impl Aggregate {
     }
 
     pub fn count(&self) -> usize {
+        if self.class() == "overdue" {
+            return self.overdue.len();
+        }
         match self.phase {
             Phase::Failed => self.failed.len(),
             Phase::Building => self.building.len(),
@@ -586,6 +623,22 @@ mod tests {
         assert_eq!((s.board.gap, s.mainline.queue.len()), (BoardView::default().gap, 1));
         let back: Snapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn overdue_is_not_failed() {
+        let late = TaskView { label: "nightly".into(), overdue: Some(Overdue::default()), ..Default::default() };
+        let t = |phase| TaskView { label: "x".into(), phase, ..Default::default() };
+        let class = |tasks: &[TaskView]| Aggregate::from_tasks(tasks).class();
+        assert_eq!(class(&[late.clone(), t(Phase::Running), t(Phase::Ok)]), "overdue");
+        assert_eq!(class(&[late.clone(), t(Phase::Building)]), "building");
+        assert_eq!(class(&[late.clone(), t(Phase::Failed)]), "failed");
+        let a = Aggregate::from_tasks(&[late.clone(), t(Phase::Running)]);
+        assert_eq!((a.phase, a.count()), (Phase::Running, 1));
+        assert!(a.tooltip().contains("overdue: nightly"));
+        // It is being dealt with.
+        assert_eq!(class(&[TaskView { phase: Phase::Building, ..late }]), "building");
+        assert_eq!(serde_json::from_str::<Outcome>("\"missed\"").unwrap(), Outcome::Missed);
     }
 
     #[test]

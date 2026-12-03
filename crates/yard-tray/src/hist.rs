@@ -42,6 +42,7 @@ pub fn lamp(p: &egui::Painter, c: egui::Pos2, l: &Lamp) {
         Lamp::Stop => (STOP, Shape::Cross),
         Lamp::Fix => (GO, Shape::Halves),
         Lamp::Caution => (CAUTION, Shape::Triangle),
+        Lamp::Missed => (VIOLET, Shape::Triangle),
         Lamp::Frost => (FROST, Shape::Ring),
     };
     state_lamp(p, c, col, shape, true);
@@ -99,7 +100,8 @@ impl HistState {
 
     pub fn strip_runs(&self) -> Vec<RunRecord> {
         let (Some(t), Some(d)) = (&self.strip_task, &self.data) else { return vec![] };
-        let runs: Vec<RunRecord> = d.records.iter().filter(|r| &r.task == t).cloned().collect();
+        // A scheduled run that did not happen has nothing to show for itself.
+        let runs: Vec<RunRecord> = d.records.iter().filter(|r| &r.task == t && r.outcome != Outcome::Missed).cloned().collect();
         let start = runs.len().saturating_sub(60);
         runs[start..].to_vec()
     }
@@ -370,7 +372,9 @@ impl HistState {
                 let (txt, col) = match r.outcome {
                     Outcome::Ok => (format!("ok in {}", duration(r.work_secs())), GO),
                     Outcome::Failed => (format!("failed after {}", duration(r.work_secs())), STOP),
-                    Outcome::Stopped => (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), CAUTION),
+                    Outcome::Stopped | Outcome::Missed => {
+                        (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), CAUTION)
+                    }
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(txt).font(mono(11.0)).color(col));

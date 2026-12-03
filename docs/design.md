@@ -45,6 +45,7 @@ tour; this is the spec.
 | Heavy | A task whose steps need the main line. Heavy builds run one at a time unless the ones running are light. |
 | Main line | Where heavy builds take turns, guarded by a free-memory check and a shared core budget. |
 | Schedule | When a task runs on its own: `hourly`, `03:00`, five cron fields. |
+| Overdue | A scheduled run did not happen, and none has finished since. |
 | Watched timer | A systemd timer someone else installed, shown as a read-only tile. |
 | Acknowledge (ack) | Saying you have seen a failure, which puts its red lamp out. |
 | Board | The panel window. |
@@ -270,14 +271,28 @@ does not parse, or never comes round (`0 0 31 2 *`), is a problem on the board
 and leaves the task runnable by hand.
 
 - **Missed runs.** A slot more than two minutes late (the machine slept
-  through it) is skipped, as cron would. With `catch_up = true` it runs once
-  instead, and when the daemon starts, a `catch_up` task whose slot came round
-  since its last run (from `state.json`) runs once at once. That covers a
-  logged-out night: the default user unit is part of the graphical session, so
-  nothing runs while you are logged out, and catch-up runs it at your next
-  login.
+  through it, the daemon was down) is skipped, as cron would. With `catch_up =
+  true` it runs once instead, and when the daemon starts, a `catch_up` task
+  whose slot came round since its last run (from `state.json`) runs once at
+  once. That covers a logged-out night: the default user unit is part of the
+  graphical session, so nothing runs while you are logged out, and catch-up
+  runs it at your next login.
 - **Overlap.** A slot that comes round while the last run is still going, or
   still queued, is skipped. A scheduled run never restarts a running task.
+- **Overdue.** A skipped slot is a History record with the outcome `missed`:
+  no failure, no hook, no part of any duration or of the week's figures, and
+  one per gap, however many slots it took (the 29 an `every 15m` task slept
+  through, or all those one long run was in the way of). Its task is overdue:
+  a violet triangle for a lamp, "missed 03:00" or "missed 29 runs since 03:00"
+  on its tile and in `yard ls` (`overdue` in JSON), and the bar's class is
+  `overdue` while nothing failed, builds or waits, its text the icon and `!`.
+  That lasts until a run of it finishes, ok or failed, or someone acknowledges
+  it (`yard ack`, a right click). The slot planned next is kept in
+  `state.json`, so the next daemon knows of one that passed while there was
+  none, and still runs one that is less than two minutes late.
+- **Clocks.** Every slot is worked out again when the timezone changes or the
+  clock goes back three hours or more; less than that repeats nothing. A slot
+  more than a year back is a clock that was set, and no missed run.
 - **Noise.** `notify = "auto"` only announces successes of runs you started
   by hand; nobody is waiting on a scheduled one. Failures notify and light the
   bar lamp as usual.
@@ -450,7 +465,8 @@ words (`status`), log reading (`logtail`) and colors (`palette`).
   every background they sit on; tests in `palette` and the GTK stylesheet hold
   them to it. Amber means building, so letter hints are neutral. History and
   Inspection say a state by shape as well: a cross for failed, a triangle for
-  worth a look, a ring for stopped or quiet, taller bars for worse runs.
+  worth a look (a violet one for a missed run, also on its tile), a ring for
+  stopped or quiet, taller bars for worse runs.
 - **Screen readers.** Tiles, tabs, buttons, menu rows and lamps carry names,
   roles and states, through GTK on Linux and AccessKit on macOS and Windows.
 
@@ -754,7 +770,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.config/switchyard/tasks.d/*.toml` | Manifests that live outside any repo. |
 | `~/.config/switchyard/style.css` | Board style overrides. |
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
-| `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged. Written whole, at once for results and choices and within seconds for the rest. |
+| `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged, each schedule's next run and what it missed, bookings. Written whole, at once for results and choices and within seconds for the rest. |
 | `~/.local/state/switchyard/state.json.bad` | One that could not be read, kept when the daemon started empty instead (then `.bad.2` and so on). A problem on the board until it is gone. |
 | `~/.local/state/switchyard/last-good.json` | What the config and each manifest said when it last parsed. Mode 0600. |
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |

@@ -371,7 +371,7 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
             kind: match r.outcome {
                 Outcome::Ok => RowKind::Ok,
                 Outcome::Failed => RowKind::Failed,
-                Outcome::Stopped => RowKind::Stopped,
+                Outcome::Stopped | Outcome::Missed => RowKind::Stopped,
             },
             guessed: false,
         })

@@ -130,6 +130,14 @@ impl Paint {
 }
 
 fn state_text(t: &TaskView, now: f64) -> String {
+    let text = phase_text(t, now);
+    match yard_core::status::overdue(t) {
+        Some(o) => format!("{} ({}) · {text}", yard_core::status::missed(o), o.why),
+        None => text,
+    }
+}
+
+fn phase_text(t: &TaskView, now: f64) -> String {
     match t.phase {
         Phase::Building => {
             let step = t.step.as_ref().filter(|s| s.total > 0).map(|s| format!(" {}/{} {}", s.index, s.total, s.name)).unwrap_or_default();
@@ -161,7 +169,8 @@ pub fn ls(rest: &[String]) -> Result<i32> {
         let tags = if t.tags.is_empty() { String::new() } else { p.c("90", &format!(" [{}]", t.tags.join(" "))) };
         let heavy = if t.heavy { p.c("33", " heavy") } else { String::new() };
         let next = t.next_label.as_ref().map(|n| p.c("36", &format!(" · next {n}"))).unwrap_or_default();
-        println!("{} {:w$}  {}{}{}{}", p.phase(t.phase), t.id, state_text(t, snap.now), next, heavy, tags, w = w);
+        let lamp = if yard_core::status::overdue(t).is_some() { p.c("35", "▲") } else { p.phase(t.phase) };
+        println!("{lamp} {:w$}  {}{}{}{}", t.id, state_text(t, snap.now), next, heavy, tags, w = w);
     }
     for pr in &snap.problems {
         eprintln!("{} {}: {}", p.c("33", "!"), pr.file, pr.message);
@@ -465,7 +474,7 @@ fn exec_follow(ask: &Request) -> i32 {
                     let _ = out.flush();
                     return match end.outcome {
                         yard_core::model::Outcome::Ok => 0,
-                        yard_core::model::Outcome::Stopped => {
+                        yard_core::model::Outcome::Stopped | yard_core::model::Outcome::Missed => {
                             if let Some(m) = end.message {
                                 eprintln!("yard: {m}");
                             }
@@ -683,7 +692,7 @@ pub fn ack(rest: &[String]) -> Result<i32> {
 pub fn status() -> Result<i32> {
     let snap = snapshot()?;
     let a = &snap.aggregate;
-    println!("{}: {}", a.phase.as_str(), a.tooltip().replace('\n', "; "));
+    println!("{}: {}", a.class(), a.tooltip().replace('\n', "; "));
     Ok(0)
 }
 
@@ -997,6 +1006,7 @@ pub fn history(rest: &[String]) -> Result<i32> {
                 Lamp::Stop => p.c("31", "●"),
                 Lamp::Fix => format!("{}{}", p.c("31", "●"), p.c("32", "●")),
                 Lamp::Caution => p.c("33", "●"),
+                Lamp::Missed => p.c("35", "▲"),
                 Lamp::Frost => p.c("36", "●"),
             };
             let chip = e.chip.as_ref().map(|(t, k)| {

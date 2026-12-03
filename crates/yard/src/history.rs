@@ -34,6 +34,14 @@ pub struct TaskHist {
     /// later run passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failure>,
+    /// Scheduled runs that did not happen, until one finishes or someone
+    /// acknowledges it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Missed>,
+    /// Its schedule's next run as last planned, so the next daemon knows
+    /// whether it passed meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<Due>,
     /// For a task with a `target`: the commit its last good run (or `yard
     /// mark`) put there.
     #[serde(default)]
@@ -42,6 +50,24 @@ pub struct TaskHist {
     /// one after it is no news; the next good one ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undelivered: Option<Failure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Missed {
+    /// Unix seconds of the first slot missed.
+    pub at: f64,
+    pub runs: u32,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Due {
+    /// The schedule as written.
+    pub schedule: String,
+    /// Unix seconds.
+    pub at: f64,
 }
 
 fn is_zero(n: &u32) -> bool {

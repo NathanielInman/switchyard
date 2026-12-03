@@ -1,6 +1,6 @@
 //! The daemon: one event loop that owns every task's state.
 
-use crate::history::{BadState, Delivered, Failure, History, Later, Saver};
+use crate::history::{BadState, Delivered, Due, Failure, History, Later, Missed, Saver};
 use crate::spec::{env_file, env_ok, exit_file, spec_file, unit_name, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
@@ -31,6 +31,8 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// A scheduled run this late (the daemon was down, the machine asleep) is
 /// skipped unless the task has `catch_up`.
 const LATE_SECS: f64 = 120.0;
+/// A slot this far back is a clock that was set, not a run anyone missed.
+const CLOCK_JUMP_SECS: f64 = 366.0 * 86400.0;
 /// CPU samples (about one a second) averaged into a build's load, so a
 /// moment's burst or lull does not decide whether the main line shares.
 const CPU_WINDOW: usize = 20;
@@ -231,6 +233,9 @@ struct TaskRt {
     next_due: Option<f64>,
     /// The schedule text `next_due` was worked out for.
     planned: Option<String>,
+    /// When the run was asked for that a slot found still going: the slots it
+    /// keeps finding so are one gap.
+    overlapped: Option<f64>,
 }
 
 /// What the history needs to know about the run in flight.
@@ -342,6 +347,8 @@ pub struct Daemon {
     insp: Insp,
     /// Schedules have been planned once; catch-up only happens on that pass.
     planned: bool,
+    /// The wall clock and the offset from UTC at the last tick.
+    clock: (f64, i32),
     /// Watched timers from the config that are usable (valid, unique ids).
     watch: Vec<TimerConfig>,
     tstate: HashMap<String, TimerState>,
@@ -615,14 +622,19 @@ fn task_env(cfg: &Config, var: impl Fn(&str) -> Option<String>) -> BTreeMap<Stri
 /// The feed's records, and the week's figures: those go by time, whatever the
 /// number of records asked for.
 fn history_data(id: Option<&str>, limit: usize) -> HistoryData {
-    use chrono::Offset;
-    let offset = chrono::Local::now().offset().fix().local_minus_utc() as i64;
+    let offset = utc_offset() as i64;
     yard_core::history::set_local_offset(offset);
     let t = now();
     let all = crate::runlog::read_since(id, limit, t - yard_core::history::WEEK_SECS);
     let week = yard_core::history::week_stats(&all, t);
     let records = all[all.len().saturating_sub(limit)..].to_vec();
     HistoryData { offset, days: yard_core::history::episodes(&records, t), week, records }
+}
+
+/// Seconds east of UTC.
+fn utc_offset() -> i32 {
+    use chrono::Offset;
+    chrono::Local::now().offset().fix().local_minus_utc()
 }
 
 /// Where a watched timer's last run's journal is written.
@@ -721,6 +733,7 @@ impl Daemon {
             base_env: BTreeMap::new(),
             insp: Insp::default(),
             planned: false,
+            clock: (now(), utc_offset()),
             watch: vec![],
             tstate: HashMap::new(),
             journals: Default::default(),
@@ -914,6 +927,13 @@ impl Daemon {
         self.history.task(id).failed = Some(f);
         self.history_urgent = true;
         self.rest(id);
+    }
+
+    /// A run finished, however: what its schedule missed before is made up for.
+    fn made_up(&mut self, id: &str) {
+        if let Some(h) = self.history.tasks.get_mut(id) {
+            h.missed = None;
+        }
     }
 
     /// Forgets a task's failure: it passed, or someone acknowledged it. True
@@ -1334,7 +1354,7 @@ impl Daemon {
         }
     }
 
-    /// Clears a task's failure, or every one.
+    /// Clears a task's failure and what it missed, or every one.
     fn ack(&mut self, phase: AckPhase, id: Option<&str>) -> Reply {
         if phase != AckPhase::All {
             return Reply::ok();
@@ -1343,7 +1363,9 @@ impl Daemon {
         let mut changed = 0;
         for id in ids {
             let lit = self.rt(&id).phase == Phase::Failed;
-            if self.settle(&id) || lit {
+            let overdue = self.history.tasks.get_mut(&id).and_then(|h| h.missed.take()).is_some();
+            self.history_urgent |= overdue;
+            if self.settle(&id) || lit || overdue {
                 changed += 1;
                 // One that runs again meanwhile goes on running.
                 if lit {
@@ -2219,6 +2241,9 @@ impl Daemon {
             0.0
         };
         let log = crate::runlog::archive_log(&def.log, id, m.run);
+        if matches!(outcome, Outcome::Ok | Outcome::Failed) {
+            self.made_up(id);
+        }
         let rec = RunRecord {
             run: m.run,
             task: def.id.clone(),
@@ -2303,6 +2328,7 @@ impl Daemon {
         self.run_hook(&rec, &def.tags, &def.dir);
         self.history_rev += 1;
         self.history.task(id).last = Some(LastRun { outcome, at: t, duration: 0.0, message: failed.clone() });
+        self.made_up(id);
         if def.target.is_some() {
             self.delivered(id, outcome, git.as_ref(), failed.as_ref(), t);
         }
@@ -2333,7 +2359,7 @@ impl Daemon {
         let outcome = match rec.outcome {
             Outcome::Ok => "ok",
             Outcome::Failed => "failed",
-            Outcome::Stopped => return,
+            Outcome::Stopped | Outcome::Missed => return,
         };
         let trigger = match rec.trigger {
             Trigger::Manual => "manual",
@@ -2402,6 +2428,7 @@ impl Daemon {
         }
         self.scan_captures();
         self.fire_due(t);
+        self.mind_the_clock(t);
         // Watched timers: every 30 seconds, every 2 while one is running.
         let busy = self.tstate.values().any(|s| s.active);
         let every = Duration::from_secs(if busy { 2 } else { 30 });
@@ -2452,53 +2479,144 @@ impl Daemon {
     }
 
     /// Works out each scheduled task's next run, again only when its schedule
-    /// changed. On the daemon's first pass a `catch_up` task whose slot came
-    /// round since its last run is due at once; the tick starts it after
-    /// running units have been adopted, so one still running is left alone.
+    /// changed. A task that is new here, at start above all, goes by the run
+    /// last planned for it: one that has not happened is due now, and the tick
+    /// decides whether it is too late for it. On the daemon's first pass a
+    /// `catch_up` task whose slot came round since its last run is due too.
+    /// The tick comes after running units have been adopted, so one still
+    /// running is left alone.
     fn plan(&mut self, boot: bool) {
         let t = now();
-        for def in &self.tasks {
+        for def in self.tasks.clone() {
             let text = def.schedule.as_ref().map(|s| s.text().to_string());
-            let r = self.rt.entry(def.id.clone()).or_default();
-            if r.planned == text && !boot {
+            let fresh = boot || self.rt(&def.id).planned.is_none();
+            if self.rt(&def.id).planned == text && !boot {
                 continue;
             }
-            r.planned = text;
-            r.next_due = def.schedule.as_ref().and_then(|s| {
-                let missed = boot && def.catch_up && self.history.last_used(&def.id).and_then(|l| s.next_unix(l)).is_some_and(|n| n <= t);
-                if missed {
-                    Some(t)
-                } else {
-                    s.next_unix(t)
-                }
-            });
+            self.rt(&def.id).planned = text.clone();
+            let Some(s) = &def.schedule else {
+                self.set_due(&def.id, None);
+                continue;
+            };
+            let ran = self.history.last_used(&def.id);
+            let left = self.history.tasks.get(&def.id).and_then(|h| h.due.clone()).filter(|d| fresh && Some(&d.schedule) == text.as_ref());
+            let due = match left {
+                Some(d) if ran.is_none_or(|r| r < d.at) && d.at <= t => Some(d.at),
+                _ if boot && def.catch_up && ran.and_then(|r| s.next_unix(r)).is_some_and(|n| n <= t) => Some(t),
+                _ => s.next_unix(t),
+            };
+            self.set_due(&def.id, due);
         }
+    }
+
+    fn set_due(&mut self, id: &str, at: Option<f64>) {
+        let r = self.rt(id);
+        r.next_due = at;
+        let due = r.planned.clone().zip(at).map(|(schedule, at)| Due { schedule, at });
+        if self.history.tasks.get(id).and_then(|h| h.due.as_ref()) != due.as_ref() {
+            self.history.task(id).due = due;
+            self.history_dirty = true;
+        }
+    }
+
+    /// A clock set back or ahead, or another timezone, moves every slot. Going
+    /// back less than three hours changes nothing: those slots have run.
+    fn mind_the_clock(&mut self, t: f64) {
+        let (before, offset) = std::mem::replace(&mut self.clock, (t, utc_offset()));
+        if before - t < 3.0 * 3600.0 && offset == self.clock.1 {
+            return;
+        }
+        for def in self.tasks.clone() {
+            if let Some(s) = &def.schedule {
+                self.set_due(&def.id, s.next_unix(t));
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Scheduled runs from `at` on did not happen. One record in the History
+    /// for the gap, however many slots it took, and the tile and the bar say
+    /// so until a run finishes.
+    fn miss(&mut self, id: &str, at: f64, runs: u32, why: &str) {
+        let t = now();
+        let label = self.def(id).map(|d| d.label.clone()).unwrap_or_else(|| id.to_string());
+        let slot = yard_core::schedule::next_label(at, t);
+        let message = match runs {
+            1 => format!("the {slot} run did not happen: {why}"),
+            n => format!("{n} runs from {slot} on did not happen: {why}"),
+        };
+        eprintln!("switchyard: {id}: {message}");
+        let run = self.take_run_id();
+        crate::runlog::append(&RunRecord {
+            run,
+            task: id.to_string(),
+            label,
+            requested: at,
+            started: t,
+            ended: t,
+            outcome: Outcome::Missed,
+            code: 0,
+            message: Some(message),
+            error: None,
+            steps: vec![],
+            queued_secs: 0.0,
+            build_secs: 0.0,
+            run_secs: 0.0,
+            peak_mem: None,
+            mem_cap: None,
+            params: BTreeMap::new(),
+            variant: None,
+            git: None,
+            log: None,
+            trigger: Trigger::Schedule,
+        });
+        self.history_rev += 1;
+        self.overdue(id, at, runs, why);
+    }
+
+    fn overdue(&mut self, id: &str, at: f64, runs: u32, why: &str) {
+        let m = self.history.task(id).missed.get_or_insert_with(|| Missed { at, ..Default::default() });
+        m.runs += runs;
+        m.why = why.to_string();
+        self.history_urgent = true;
+        self.dirty = true;
     }
 
     /// Starts every scheduled task whose time has come, like a click would.
     fn fire_due(&mut self, t: f64) {
-        let due: Vec<(String, f64, bool)> = self
+        let due: Vec<(TaskDef, f64)> = self
             .tasks
             .iter()
             .filter_map(|d| {
                 let at = self.rt.get(&d.id)?.next_due?;
-                (d.schedule.is_some() && t >= at).then(|| (d.id.clone(), at, d.catch_up))
+                (d.schedule.is_some() && t >= at).then(|| (d.clone(), at))
             })
             .collect();
-        for (id, at, catch_up) in due {
-            let next = self.def(&id).and_then(|d| d.schedule.as_ref()).and_then(|s| s.next_unix(t));
-            let phase = {
-                let r = self.rt(&id);
-                r.next_due = next;
-                r.phase
-            };
+        for (def, at) in due {
+            let (id, Some(s)) = (def.id.clone(), def.schedule.as_ref()) else { continue };
+            let runs = s.slots(at, t);
+            self.set_due(&id, s.next_unix(t));
+            // On disk at once, so that a crash does not find it due again.
+            self.history_urgent = true;
             self.dirty = true;
-            if t - at > LATE_SECS && !catch_up {
-                eprintln!("switchyard: {id}: skipped the {} run, {} late", local_time(at), duration(t - at));
+            if t - at > CLOCK_JUMP_SECS {
                 continue;
             }
-            if phase.active() {
-                eprintln!("switchyard: {id}: skipped the {} run, the last one is still going", local_time(at));
+            if t - at > LATE_SECS && !def.catch_up {
+                self.miss(&id, at, runs, "the machine was asleep or Switchyard was not running");
+                continue;
+            }
+            let r = self.rt(&id);
+            if r.phase.active() {
+                let asked = r.requested.or(r.meta.as_ref().map(|m| m.requested));
+                let same = r.overlapped.is_some() && r.overlapped == asked;
+                r.overlapped = asked;
+                let why = "the last run was still going";
+                if same {
+                    self.overdue(&id, at, runs, why);
+                } else {
+                    self.miss(&id, at, runs, why);
+                }
                 continue;
             }
             let _ = self.request_run(&id, Pending { scheduled: true, ..Default::default() });
@@ -2544,8 +2662,8 @@ impl Daemon {
 
     /// A booking that can never be kept.
     fn lost_booking(&mut self, id: &str, l: &Later, why: &str) {
-        eprintln!("switchyard: {id}: dropped its one-off run at {}: {why}", local_time(l.at));
         self.unbook(id, l.at);
+        self.miss(id, l.at, 1, why);
     }
 
     // ----------------------------------------------------------- watched timers
@@ -2754,6 +2872,7 @@ impl Daemon {
             schedule: Some(format!("{}.timer", w.name())),
             next_run: s.and_then(|s| s.next),
             next_label: s.and_then(|s| s.next).map(|n| yard_core::schedule::next_label(n, t)),
+            overdue: None,
             watched: true,
             target: None,
             repo_targets: vec![],
@@ -3012,6 +3131,12 @@ impl Daemon {
                     command: def.command_preview(),
                     schedule: def.schedule.as_ref().map(|s| s.text().to_string()),
                     next_run: next.map(|(n, _)| n),
+                    overdue: self.history.tasks.get(&def.id).and_then(|h| h.missed.as_ref()).map(|m| Overdue {
+                        at: m.at,
+                        runs: m.runs,
+                        label: yard_core::schedule::next_label(m.at, t),
+                        why: m.why.clone(),
+                    }),
                     watched: false,
                     target: def.target.as_ref().map(|name| self.target_view(&def.id, name)),
                     repo_targets: {
@@ -3109,11 +3234,17 @@ impl Daemon {
     fn bar_line(&self) -> String {
         let tasks: Vec<TaskView> = self.snapshot().tasks;
         let a = Aggregate::from_tasks(&tasks);
-        let class = a.phase.as_str().to_string();
+        let class = a.class().to_string();
         let count = a.count();
         let icon = &self.cfg.bar.icon;
         let text = match self.cfg.bar.format.get(&class) {
             Some(f) => f.replace("{icon}", icon).replace("{count}", &count.to_string()),
+            // Said in the text too: a bar styled before there was such a class
+            // would show it as quiet.
+            None if class == "overdue" => match count {
+                n if self.cfg.bar.show_count && n > 1 => format!("{icon} {n}!"),
+                _ => format!("{icon} !"),
+            },
             None => {
                 if self.cfg.bar.show_count && count > 1 && matches!(a.phase, Phase::Failed | Phase::Building | Phase::Queued) {
                     format!("{icon} {count}")

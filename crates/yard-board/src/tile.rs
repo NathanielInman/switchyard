@@ -143,7 +143,16 @@ impl Tile {
             let pulse = t.pulse.get();
             let lit = !matches!(phase, Phase::Idle);
             let alpha = if matches!(phase, Phase::Building | Phase::Waiting) { 0.55 + 0.45 * pulse } else { 1.0 };
-            if phase == Phase::Queued {
+            let overdue = status::overdue(&t.view.borrow()).is_some();
+            if overdue {
+                // A shape of its own: not red, and not the amber of a build.
+                cr.set_source_rgba(r, g, b, 1.0);
+                cr.move_to(cx, cy - rad - 0.4);
+                cr.line_to(cx + rad + 0.6, cy + rad - 0.4);
+                cr.line_to(cx - rad - 0.6, cy + rad - 0.4);
+                cr.close_path();
+                let _ = cr.fill();
+            } else if phase == Phase::Queued {
                 cr.set_source_rgba(r, g, b, 1.0);
                 cr.set_line_width(1.8);
                 cr.arc(cx, cy, rad - 0.9, 0.0, 2.0 * PI);
@@ -307,6 +316,14 @@ impl Tile {
         set_phase_class(&self.root, phase);
         set_phase_class(&self.lamp, phase);
         set_phase_class(&self.spark, phase);
+        let overdue = status::overdue(v).is_some();
+        for w in [self.root.upcast_ref::<gtk::Widget>(), self.lamp.upcast_ref()] {
+            if overdue {
+                w.add_css_class("overdue");
+            } else {
+                w.remove_css_class("overdue");
+            }
+        }
         if v.stale && v.phase == Phase::Idle {
             self.root.add_css_class("stale");
         } else {
@@ -409,6 +426,9 @@ fn tooltip(v: &TaskView) -> String {
     }
     if let Some(e) = &v.error {
         lines.push(e.text.clone());
+    }
+    if let Some(o) = status::overdue(v) {
+        lines.push(format!("{}: {}", status::missed(o), o.why));
     }
     if let Some(t) = v.typical {
         lines.push(format!("usually builds in {}", duration(t)));

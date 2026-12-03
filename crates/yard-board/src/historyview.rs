@@ -130,6 +130,7 @@ fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
         Lamp::Stop => (STOP, Shape::Cross),
         Lamp::Fix => (GO, Shape::Halves),
         Lamp::Caution => (CAUTION, Shape::Triangle),
+        Lamp::Missed => (VIOLET, Shape::Triangle),
         Lamp::Frost => (FROST, Shape::Ring),
     };
     state_lamp(c, shape, true, lamp.word())
@@ -495,7 +496,8 @@ impl HistoryView {
         let task = self.strip_task.borrow().clone();
         let data = self.data.borrow();
         let (Some(task), Some(d)) = (task, data.as_ref()) else { return vec![] };
-        let runs: Vec<RunRecord> = d.records.iter().filter(|r| r.task == task).cloned().collect();
+        // A scheduled run that did not happen has nothing to show for itself.
+        let runs: Vec<RunRecord> = d.records.iter().filter(|r| r.task == task && r.outcome != Outcome::Missed).cloned().collect();
         let start = runs.len().saturating_sub(60);
         runs[start..].to_vec()
     }
@@ -655,7 +657,7 @@ impl HistoryView {
         let (txt, kind) = match r.outcome {
             Outcome::Ok => (format!("ok in {}", duration(r.work_secs())), "ok"),
             Outcome::Failed => (format!("failed after {}", duration(r.work_secs())), "bad"),
-            Outcome::Stopped => (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), "warn"),
+            Outcome::Stopped | Outcome::Missed => (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), "warn"),
         };
         let chip = label(&txt, "hist-chip");
         chip.add_css_class(kind);

@@ -387,6 +387,8 @@ steps = ["{ok}"]
     assert_eq!(t["schedule"], "hourly");
     let strict = sb.task("strict");
     assert!(strict["last"].is_null(), "{strict}");
+    // Nothing says a daemon had planned that slot: it is not known as missed.
+    assert!(strict["overdue"].is_null(), "{strict}");
     assert!(strict["next_run"].as_f64().unwrap() > then + 7200.0, "{strict}");
     assert!(strict["next_label"].as_str().unwrap().contains(':'), "{strict}");
 
@@ -985,6 +987,119 @@ fn a_booking_outlives_a_daemon_killed_while_it_starts() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(outcomes(&sb, "heavy-b"), ["ok"]);
     assert_eq!(outcomes(&sb, "good"), ["ok"]);
+}
+
+#[test]
+fn a_missed_run_is_recorded_and_shown_until_one_finishes() {
+    let mut sb = Sandbox::new("missed");
+    sb.stop_daemon();
+    let secs = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let now = secs();
+    // Hourly, half an hour from now and half an hour ago.
+    let half = chrono::Local::now() - chrono::TimeDelta::minutes(30);
+    let hourly = format!("{} * * * *", chrono::Timelike::minute(&half));
+    let last_slot = (half.timestamp() - chrono::Timelike::second(&half) as i64) as f64;
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/sched.toml"),
+        format!(
+            r#"
+[defaults]
+dir = "{work}"
+notify = "never"
+steps = ["{ok}"]
+
+[task.often]
+schedule = "{hourly}"
+[task.nightly]
+schedule = "0 0 1 1 *"
+[task.caught]
+schedule = "0 0 1 1 *"
+catch_up = true
+[task.changed]
+schedule = "0 0 1 1 *"
+[task.just]
+schedule = "0 0 1 1 *"
+[task.long]
+schedule = "0 0 1 1 *"
+steps = ["{s30}"]
+"#,
+            ok = cmds::OK,
+            s30 = cmds::sleep(30),
+        ),
+    )
+    .unwrap();
+    // What the last daemon had planned when it went: hours ago, or seconds.
+    let due =
+        |id: &str, schedule: &str, at: f64| format!(r#""{id}":{{"runs":[{}],"due":{{"schedule":"{schedule}","at":{at}}}}}"#, at - 900.0);
+    let yearly = "0 0 1 1 *";
+    std::fs::write(
+        sb.root.join("state/state.json"),
+        format!(
+            r#"{{"tasks":{{{},{},{},{},{}}}}}"#,
+            due("often", &hourly, last_slot - 8.0 * 3600.0),
+            due("nightly", yearly, now - 7200.0),
+            due("caught", yearly, now - 7200.0),
+            due("changed", "hourly", now - 7200.0),
+            due("just", yearly, now - 30.0),
+        ),
+    )
+    .unwrap();
+    sb.start();
+    let missed = |sb: &Sandbox, id: &str| outcomes(sb, id).iter().filter(|o| *o == "missed").count();
+    // One record for the gap, however many slots it took.
+    until("the missed runs", 15, || missed(&sb, "often") == 1 && missed(&sb, "nightly") == 1);
+    let t = sb.task("often");
+    assert_eq!(t["overdue"]["runs"], 9, "{t}");
+    assert_eq!(t["phase"], "idle");
+    let t = sb.task("nightly");
+    assert_eq!(t["overdue"]["runs"], 1, "{t}");
+    assert!(t["last"].is_null(), "a run that did not happen is no result: {t}");
+    assert!(t["typical"].is_null(), "{t}");
+    // A moment late is not late, catching up is not missing, and another
+    // schedule is another one.
+    until("the others", 30, || outcomes(&sb, "caught") == ["ok"] && outcomes(&sb, "just") == ["ok"]);
+    assert_eq!(missed(&sb, "changed"), 0);
+    for id in ["caught", "just", "changed"] {
+        assert!(sb.task(id)["overdue"].is_null(), "{}", sb.task(id));
+    }
+    let text = |args: &[&str]| String::from_utf8_lossy(&sb.cmd().args(args).output().unwrap().stdout).to_string();
+    let ls = text(&["ls"]);
+    let line = ls.lines().find(|l| l.contains("nightly")).unwrap();
+    assert!(line.contains("missed") && !line.contains("failed"), "{line}");
+    assert!(text(&["status"]).starts_with("overdue: overdue: "), "{}", text(&["status"]));
+    assert!(text(&["history", "nightly"]).contains("did not happen"), "{}", text(&["history", "nightly"]));
+    let h: Value = serde_json::from_slice(&sb.cmd().args(["history", "--json"]).output().unwrap().stdout).unwrap();
+    assert_eq!(h["week"]["failures"], 0, "{}", h["week"]);
+    assert_eq!(h["week"]["runs"], 2, "{}", h["week"]);
+    // Not again for the next daemon, which still shows it.
+    sb.stop_daemon();
+    sb.start();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((missed(&sb, "nightly"), missed(&sb, "often")), (1, 1));
+    assert_eq!(sb.task("nightly")["overdue"]["runs"], 1);
+    // A run that finishes makes up for it, and so does saying you know.
+    sb.run("nightly");
+    until("nightly's run", 30, || outcomes(&sb, "nightly") == ["missed", "ok"]);
+    assert!(sb.task("nightly")["overdue"].is_null());
+    sb.cmd().args(["ack", "often"]).output().unwrap();
+    assert!(sb.task("often")["overdue"].is_null());
+    // A slot that finds the last run still going is missed too.
+    sb.run("long");
+    sb.wait_for("long", &["building"], 20);
+    sb.stop_daemon();
+    let state = sb.root.join("state/state.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    v["tasks"]["long"]["due"] = serde_json::json!({"schedule": yearly, "at": secs() - 1.0});
+    v["tasks"]["long"]["runs"] = serde_json::json!([]);
+    std::fs::write(&state, v.to_string()).unwrap();
+    sb.start();
+    until("the overlap", 15, || missed(&sb, "long") == 1);
+    let t = sb.task("long");
+    assert_eq!(t["phase"], "building", "{t}");
+    assert!(t["overdue"]["why"].as_str().unwrap().contains("still going"), "{t}");
+    sb.cmd().args(["stop", "long"]).output().unwrap();
+    sb.wait_for("long", &["idle"], 30);
 }
 
 #[test]

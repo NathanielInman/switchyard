@@ -1936,7 +1936,7 @@ impl eframe::App for App {
                 }
             }
             if let (Some(t), Some(s)) = (self.tray.as_mut(), self.snap.as_ref()) {
-                t.update(s.aggregate.phase, &s.aggregate.tooltip());
+                t.update(&s.aggregate);
             }
         }
         if let Some(t) = self.hide_at {
