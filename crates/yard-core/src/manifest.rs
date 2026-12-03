@@ -958,8 +958,9 @@ pub struct Discovery {
     pub clean: bool,
 }
 
-/// Loads every task. Repo manifests first, then scripts, then overlays; a
-/// later definition of the same id replaces the earlier one with a note.
+/// Loads every task. Repo manifests first, then scripts, then overlays, each
+/// sorted by path. A definition of the user's own replaces one that is less so,
+/// with a note; of two repos or two scripts the first keeps the id.
 pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
     let log_dir = cfg.log_dir();
     let mut problems = vec![];
@@ -979,6 +980,15 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
     };
     let push = |t: TaskDef, tasks: &mut Vec<TaskDef>, problems: &mut Vec<Problem>| {
         if let Some(i) = tasks.iter().position(|x| x.id == t.id) {
+            // Two repos (or two scripts) cannot both have the id: the first
+            // keeps it, so that a newcomer takes nothing over.
+            if t.origin == tasks[i].origin && t.origin != Origin::Overlay {
+                problems.push(Problem {
+                    file: paths::tilde(&t.source),
+                    message: format!("task \"{}\" is already defined in {}: this one is left out", t.id, paths::tilde(&tasks[i].source)),
+                });
+                return;
+            }
             problems.push(Problem {
                 file: paths::tilde(&t.source),
                 message: format!("task \"{}\" replaces the one in {}", t.id, paths::tilde(&tasks[i].source)),
@@ -1216,6 +1226,26 @@ mod tests {
         assert!(m.schedule.is_none());
         assert!(m.catch_up);
         assert!(t.iter().find(|t| t.id == "typo").unwrap().schedule.is_none());
+    }
+
+    #[test]
+    fn of_two_repos_the_first_keeps_the_id() {
+        let d = std::env::temp_dir().join(format!("yard-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (repo, cmd) in [("zoo", "zoo"), ("app", "app")] {
+            std::fs::create_dir_all(d.join(repo)).unwrap();
+            std::fs::write(d.join(repo).join(MANIFEST_NAME), format!("[task.build]\nsteps = ['{cmd}']\n")).unwrap();
+        }
+        let at = |p: &str| d.join(p).to_string_lossy().replace('\\', "/");
+        // However the config lists them.
+        for scan in [vec![at("*")], vec![at("zoo"), at("app")]] {
+            let found = discover(&Config { scan, ..Default::default() }, &mut LastGood::default());
+            let build: Vec<&TaskDef> = found.tasks.iter().filter(|t| t.id == "build").collect();
+            assert_eq!((build.len(), build[0].steps[0].cmd.as_str()), (1, "app"));
+            let p = found.problems.iter().find(|p| p.message.contains("already defined")).unwrap();
+            assert!(p.file.contains("zoo") && p.message.contains("app"), "{p:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

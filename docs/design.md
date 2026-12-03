@@ -799,7 +799,9 @@ unit.
 ```toml
 # ~/.config/switchyard/config.toml
 
-# Directories that may contain a .yard.toml. A trailing /* means "each child".
+# Directories that may contain a .yard.toml. A trailing /* means "each child",
+# except linked git worktrees, whose manifest is a copy of their repo's: name
+# one outright to have it too.
 scan = ["~/code/*"]
 
 # Directories scanned for scripts with @yard header comments.
@@ -989,8 +991,10 @@ says so.
 
 Files in `~/.config/switchyard/tasks.d/` use the same format. A task there may
 set `dir` to any path, which is how you add tasks for repos you cannot commit
-to. If the same id is defined twice, the overlay wins and the board shows a
-note.
+to. If the same id is defined twice, an overlay replaces a script's or a repo's
+task and a script a repo's, and the board shows a note. Of two repos (or two
+scripts) the first by path keeps the id, and a problem names the file whose
+task is left out.
 
 ### Script headers
 

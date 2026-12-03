@@ -259,6 +259,9 @@ impl Config {
         }
     }
 
+    /// Where manifests may be. A pattern passes over linked git worktrees: the
+    /// manifest there is a copy of its repo's. A directory named outright is
+    /// always one.
     pub fn scan_dirs(&self) -> Vec<PathBuf> {
         let mut out = vec![];
         for pat in &self.scan {
@@ -267,7 +270,7 @@ impl Config {
             if s.contains(['*', '?', '[']) {
                 if let Ok(entries) = glob::glob(&s) {
                     for e in entries.flatten() {
-                        if e.is_dir() {
+                        if e.is_dir() && !linked_worktree(&e) {
                             out.push(e);
                         }
                     }
@@ -280,6 +283,21 @@ impl Config {
         out.dedup();
         out
     }
+}
+
+/// A linked git worktree: its `.git` is a file that points into a repo's
+/// `worktrees`. (A submodule's points into `modules`.)
+fn linked_worktree(dir: &std::path::Path) -> bool {
+    let git = dir.join(".git");
+    if !git.is_file() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&git) else { return false };
+    let Some(gitdir) = text.trim().strip_prefix("gitdir:") else { return false };
+    let gitdir = dir.join(gitdir.trim());
+    let Some(parent) = gitdir.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees")) else { return false };
+    // A bare repo's, or a submodule's own worktree, says so itself.
+    parent.parent().and_then(|p| p.file_name()).is_some_and(|n| n == ".git") || gitdir.join("commondir").exists()
 }
 
 #[cfg(test)]
@@ -328,6 +346,37 @@ mod tests {
         assert_eq!(i.roots, vec!["~/code/*"]);
         assert_eq!(i.severity("foreign_author"), crate::inspect::Severity::Act);
         assert!(toml::from_str::<Config>("").unwrap().inspection.is_none());
+    }
+
+    #[test]
+    fn a_scan_passes_over_linked_worktrees() {
+        let d = std::env::temp_dir().join(format!("yard-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let repo = |name: &str, git: Option<&str>| {
+            std::fs::create_dir_all(d.join(name)).unwrap();
+            match git {
+                Some(text) => std::fs::write(d.join(name).join(".git"), text).unwrap(),
+                None => std::fs::create_dir_all(d.join(name).join(".git")).unwrap(),
+            }
+        };
+        repo("app", None);
+        repo("app-fix", Some("gitdir: /code/app/.git/worktrees/app-fix\n"));
+        repo("sub", Some("gitdir: ../app/.git/modules/sub\n"));
+        // A submodule that happens to be called that.
+        repo("odd", Some("gitdir: ../app/.git/modules/worktrees/odd\n"));
+        std::fs::create_dir_all(d.join("bare.git/worktrees/b")).unwrap();
+        std::fs::write(d.join("bare.git/worktrees/b/commondir"), "../..\n").unwrap();
+        repo("from-bare", Some("gitdir: ../bare.git/worktrees/b\n"));
+        std::fs::create_dir_all(d.join("plain")).unwrap();
+        let at = |p: &str| d.join(p).to_string_lossy().replace('\\', "/");
+        let names = |cfg: &Config| -> Vec<String> {
+            cfg.scan_dirs().iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect()
+        };
+        let mut cfg = Config { scan: vec![at("*")], ..Default::default() };
+        assert_eq!(names(&cfg), ["app", "bare.git", "odd", "plain", "sub"]);
+        cfg.scan.push(at("app-fix"));
+        assert_eq!(names(&cfg), ["app", "app-fix", "bare.git", "odd", "plain", "sub"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
