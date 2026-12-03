@@ -7,6 +7,23 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
+/// What a client and a daemon have to agree on. Raised when either side of
+/// the protocol changes in a way the other can notice; fields that can be left
+/// out do not raise it. A daemon from before there was one counts as 0.
+pub const VERSION: u32 = 2;
+
+/// What to say when the daemon speaks another version than `me` ("yard", "the
+/// board").
+pub fn mismatch(daemon: u32, me: &str) -> Option<String> {
+    use std::cmp::Ordering::*;
+    match daemon.cmp(&VERSION) {
+        Equal => None,
+        Less => Some(format!("{me} is newer than the running daemon: restart the daemon")),
+        Greater if me == "yard" => Some("this yard is older than the running daemon: use the yard installed with it".into()),
+        Greater => Some(format!("{me} is older than the running daemon: restart {me}")),
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SubKind {
@@ -194,6 +211,9 @@ pub enum Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Reply {
     pub ok: bool,
+    /// The daemon's [`VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,10 +269,31 @@ pub struct BarLine {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     Snapshot(Box<Snapshot>),
-    Show { anchor: Option<Anchor> },
+    Show {
+        anchor: Option<Anchor>,
+    },
     Hide,
-    Toggle { anchor: Option<Anchor> },
+    Toggle {
+        anchor: Option<Anchor>,
+    },
     Bar(BarLine),
+    /// A line this version cannot read. The subscription goes on.
+    #[serde(skip)]
+    Undecoded {
+        /// It held the state itself, so what is shown is out of date.
+        state: bool,
+    },
+}
+
+impl Event {
+    /// Reads one line of a subscription. One that does not decode is never a
+    /// reason to drop the connection: the next daemon would send it again.
+    pub fn decode(line: &str) -> Event {
+        serde_json::from_str(line).unwrap_or_else(|_| {
+            let kind = serde_json::from_str::<serde_json::Value>(line).ok().and_then(|v| Some(v.get("event")?.as_str()?.to_string()));
+            Event::Undecoded { state: kind.is_none_or(|k| k == "snapshot") }
+        })
+    }
 }
 
 /// What a connection that follows a run carries.
@@ -307,17 +348,15 @@ pub fn request(req: &Request) -> Result<Reply> {
     Ok(serde_json::from_str(&buf)?)
 }
 
-/// Opens a subscription and returns a reader of events.
+/// Opens a subscription and returns a reader of events. An error is the
+/// connection's: it is over.
 pub fn subscribe(kind: SubKind) -> Result<impl Iterator<Item = Result<Event>>> {
     let mut s = connect()?;
     let mut line = serde_json::to_string(&Request::Subscribe { kind })?;
     line.push('\n');
     s.write_all(line.as_bytes())?;
     let r = BufReader::new(s);
-    Ok(r.lines().map(|l| {
-        let l = l?;
-        Ok(serde_json::from_str::<Event>(&l)?)
-    }))
+    Ok(r.lines().map(|l| Ok(Event::decode(&l?))))
 }
 
 /// Opens a subscription and returns the raw lines (the bar stream is plain
@@ -333,6 +372,23 @@ pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_say_who_has_to_restart() {
+        assert_eq!(mismatch(VERSION, "the board"), None);
+        assert!(mismatch(0, "the board").unwrap().ends_with("restart the daemon"));
+        assert!(mismatch(VERSION + 1, "the board").unwrap().ends_with("restart the board"));
+        assert!(mismatch(VERSION + 1, "yard").unwrap().contains("older than the running daemon"));
+        assert_eq!(serde_json::from_str::<Reply>(r#"{"ok":true,"mood":"good"}"#).unwrap().version, None);
+    }
+
+    #[test]
+    fn a_line_that_does_not_decode_is_an_event_not_an_end() {
+        assert_eq!(Event::decode(r#"{"event":"fireworks","colors":3}"#), Event::Undecoded { state: false });
+        assert_eq!(Event::decode(r#"{"event":"snapshot","tasks":"all of them"}"#), Event::Undecoded { state: true });
+        assert_eq!(Event::decode("{\"event\":\"sna"), Event::Undecoded { state: true });
+        assert_eq!(Event::decode(r#"{"event":"hide"}"#), Event::Hide);
+    }
 
     #[test]
     fn request_shapes() {

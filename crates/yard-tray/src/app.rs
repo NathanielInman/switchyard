@@ -168,6 +168,8 @@ pub struct App {
     outside: crate::outside::Outside,
     /// The daemon answers. Until then the board shows what it last said.
     connected: bool,
+    /// Why what is shown can't be taken at its word, while connected.
+    notice: Option<String>,
     /// The active tab as last drawn, to scroll to a new one.
     tab_shown: Option<usize>,
     started: bool,
@@ -312,6 +314,7 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             outside: Default::default(),
             connected: false,
+            notice: None,
             tab_shown: None,
             started: false,
             show_now,
@@ -460,7 +463,10 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Connected => self.connected = true,
+            Msg::Connected => {
+                self.connected = true;
+                self.notice = None;
+            }
             Msg::Disconnected => {
                 self.connected = false;
                 self.let_go();
@@ -480,6 +486,7 @@ impl App {
             Msg::Event(ev) => match ev {
                 Event::Snapshot(s) => {
                     self.skew = s.now - now();
+                    self.notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| format!("T{}.", &m[1..]));
                     let rev = s.history_rev;
                     let irev = s.inspection.as_ref().map(|i| i.rev);
                     if s.inspection.is_none() && self.mode == Mode::Inspection {
@@ -504,7 +511,10 @@ impl App {
                 Event::Show { anchor } => self.show(anchor),
                 Event::Hide => self.hide(),
                 Event::Toggle { anchor } => self.toggle(anchor),
-                Event::Bar(_) => {}
+                Event::Bar(_) | Event::Undecoded { state: false } => {}
+                Event::Undecoded { state: true } => {
+                    self.notice = Some("The daemon sent something this board cannot read: restart the board.".into());
+                }
             },
         }
     }
@@ -1997,18 +2007,19 @@ impl eframe::App for App {
                     ui.set_width(WIDTH - 26.0);
                     ui.spacing_mut().item_spacing.y = 10.0;
                     self.header(ui);
-                    if !self.connected {
+                    let notice = if self.connected {
+                        self.notice.clone()
+                    } else {
+                        Some("Not connected to the Switchyard daemon. This is the last it said; reconnecting.".into())
+                    };
+                    if let Some(notice) = notice {
                         egui::Frame::new()
                             .fill(CAUTION)
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new("Not connected to the Switchyard daemon. This is the last it said; reconnecting.")
-                                        .font(mono(12.0))
-                                        .color(INK),
-                                );
+                                ui.label(egui::RichText::new(notice).font(mono(12.0)).color(INK));
                             });
                     }
                     if let Some(p) = self.snap.as_ref().and_then(|s| s.problems.first().cloned()) {

@@ -418,6 +418,7 @@ pub struct InspectionData {
 
 /// What the snapshot carries for the tab label.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct InspectionCounts {
     pub repos: usize,
     pub act: usize,

@@ -42,15 +42,18 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
     Ok,
     Failed,
+    #[default]
+    #[serde(other)]
     Stopped,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct StepInfo {
     /// 1-based.
     pub index: usize,
@@ -59,7 +62,8 @@ pub struct StepInfo {
     pub attempt: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct LastRun {
     pub outcome: Outcome,
     /// Unix seconds when it ended.
@@ -69,14 +73,16 @@ pub struct LastRun {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct ParamUse {
     pub value: String,
     pub at: f64,
     pub starred: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct ParamView {
     pub name: String,
     pub default: String,
@@ -84,27 +90,30 @@ pub struct ParamView {
     pub history: Vec<ParamUse>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct VariantView {
     pub name: String,
     pub label: String,
+    #[serde(deserialize_with = "guard")]
     pub confirm: Confirm,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct GitInfo {
     pub branch: String,
     pub dirty: u32,
     pub ahead: u32,
     pub behind: u32,
     /// The checked-out commit, abbreviated.
-    #[serde(default)]
     pub head: String,
 }
 
 /// What a task with a `target` has put there: its last good run's commit,
 /// how far the repo has moved on since, and whether the latest try failed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct TargetView {
     /// The manifest's word ("web", "deck").
     pub name: String,
@@ -177,6 +186,7 @@ impl TargetView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct TaskView {
     pub id: String,
     pub label: String,
@@ -184,6 +194,7 @@ pub struct TaskView {
     pub tags: Vec<String>,
     pub pin: Option<i64>,
     pub heavy: bool,
+    #[serde(deserialize_with = "guard")]
     pub confirm: Confirm,
     /// On the Shelf (manifest `shelf = true` or moved there by hand).
     pub shelf: bool,
@@ -213,32 +224,28 @@ pub struct TaskView {
     pub queue_pos: Option<usize>,
     pub command: String,
     /// The task's schedule as written, when it runs on its own.
-    #[serde(default)]
     pub schedule: Option<String>,
     /// Unix seconds of the next scheduled run.
-    #[serde(default)]
     pub next_run: Option<f64>,
     /// The next run as a board shows it: "03:00", "Tue 03:00", "Dec 1".
-    #[serde(default)]
     pub next_label: Option<String>,
     /// A systemd timer Switchyard only watches: no steps, params or variants.
-    #[serde(default)]
     pub watched: bool,
     /// Where this task delivers the repo (manifest `target`), and what it has.
-    #[serde(default)]
     pub target: Option<TargetView>,
     /// Every target of the tasks in this task's directory (its own too), by
     /// name: the chips a tile shows.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub repo_targets: Vec<TargetView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct MainlineView {
     /// The oldest build on the main line.
     pub current: Option<String>,
     /// Builds sharing the line with `current`, oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub beside: Vec<String>,
     pub queue: Vec<String>,
     pub waiting_memory: bool,
@@ -251,16 +258,17 @@ pub struct MainlineView {
     pub current_mem: Option<u64>,
     /// When each job on the line (the current one and every queued one) was
     /// asked for, in unix seconds.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub asked: BTreeMap<String, f64>,
     /// Heavy runs that ended within the last hour, oldest first: the past
     /// half of a board's timeline.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<LineRun>,
 }
 
 /// A finished run on the main line, as the timeline draws it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct LineRun {
     pub task: String,
     pub label: String,
@@ -272,6 +280,7 @@ pub struct LineRun {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct Aggregate {
     pub phase: Phase,
     pub failed: Vec<String>,
@@ -342,27 +351,72 @@ impl Aggregate {
     }
 }
 
+/// `[board]` as a board gets it. Not [`BoardConfig`], which refuses keys it
+/// does not know: a newer daemon may send some.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardView {
+    pub width: u32,
+    pub font: Option<String>,
+    pub bar_namespace: String,
+    pub max_height: f64,
+    pub gap: i32,
+}
+
+impl Default for BoardView {
+    fn default() -> Self {
+        BoardView::from(&BoardConfig::default())
+    }
+}
+
+impl From<&BoardConfig> for BoardView {
+    fn from(c: &BoardConfig) -> Self {
+        BoardView { width: c.width, font: c.font.clone(), bar_namespace: c.bar_namespace.clone(), max_height: c.max_height, gap: c.gap }
+    }
+}
+
+/// `[[tab]]` as a board gets it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TabView {
+    pub name: String,
+    pub tags: Vec<String>,
+}
+
+impl From<&TabConfig> for TabView {
+    fn from(c: &TabConfig) -> Self {
+        TabView { name: c.name.clone(), tags: c.tags.clone() }
+    }
+}
+
+/// A guard this version does not know is the strictest one it does.
+fn guard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Confirm, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(Confirm::Type))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct Snapshot {
+    /// The daemon's [`crate::protocol::VERSION`]; 0 from one that had none.
+    pub version: u32,
     pub tasks: Vec<TaskView>,
     pub mainline: MainlineView,
     pub aggregate: Aggregate,
-    pub tabs: Vec<TabConfig>,
+    pub tabs: Vec<TabView>,
     pub problems: Vec<Problem>,
-    pub board: BoardConfig,
+    pub board: BoardView,
     pub has_editor: bool,
     pub has_terminal: bool,
     /// Bumps whenever a run finishes, so a board knows to refresh history.
-    #[serde(default)]
     pub history_rev: u64,
     /// Row counts for the Inspection tab; `None` when it is not configured.
-    #[serde(default)]
     pub inspection: Option<crate::inspect::InspectionCounts>,
     /// Unix seconds on the daemon's clock, so clients can correct for skew.
     pub now: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct ShelfItem {
     pub name: String,
     pub desc: String,
@@ -370,6 +424,7 @@ pub struct ShelfItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct ShelfData {
     pub tools: Vec<ShelfItem>,
     pub binds: Vec<ShelfItem>,
@@ -387,6 +442,7 @@ pub enum Edge {
 
 /// Where the board should open, in monitor-local logical pixels.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct Anchor {
     pub monitor: Option<String>,
     pub edge: Edge,
@@ -400,7 +456,6 @@ pub struct Anchor {
     pub center: bool,
     /// Coordinates are global physical pixels (tray icons) rather than
     /// monitor-local logical ones (Hyprland).
-    #[serde(default)]
     pub physical: bool,
 }
 
@@ -477,6 +532,28 @@ mod tests {
         assert_eq!(TargetView::worst(&[head, never]), "");
     }
     use super::*;
+
+    #[test]
+    fn a_snapshot_from_another_version_still_reads() {
+        // From before some fields, and from after others.
+        let s: Snapshot = serde_json::from_str(
+            r#"{"tasks":[
+                 {"id":"a","phase":"levitating","confirm":"retina","colour":7,"last":{"outcome":"shelved","at":1}},
+                 {"id":"b","variants":[{"name":"v","confirm":"hold"}]}],
+                "tabs":[{"name":"All","icon":"x"}],
+                "board":{"width":700,"blur":3},
+                "mainline":{"queue":["a"],"lanes":2},
+                "weather":"fine"}"#,
+        )
+        .unwrap();
+        assert_eq!((s.version, s.tasks.len(), s.board.width), (0, 2, 700));
+        assert_eq!((s.tasks[0].phase, s.tasks[0].confirm), (Phase::Idle, Confirm::Type));
+        assert_eq!(s.tasks[0].last.as_ref().unwrap().outcome, Outcome::Stopped);
+        assert_eq!((s.tasks[1].confirm, s.tasks[1].variants[0].confirm), (Confirm::None, Confirm::Hold));
+        assert_eq!((s.board.gap, s.mainline.queue.len()), (BoardView::default().gap, 1));
+        let back: Snapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
 
     #[test]
     fn formatting() {

@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 
 pub const MATCHERS: &[&str] = &["csharp", "rust", "go", "typescript", "gradle", "godot", "python", "generic"];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct ErrorHit {
     /// Index of the matching line within the lines searched.
     pub index: usize,

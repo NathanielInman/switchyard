@@ -1,8 +1,7 @@
 //! The grid both boards draw: which tiles, in what order, with which letters,
 //! and how the selection moves over them.
 
-use crate::config::TabConfig;
-use crate::model::{Phase, Snapshot, TaskView};
+use crate::model::{Phase, Snapshot, TabView, TaskView};
 use crate::search::{floor, score};
 use std::cmp::Ordering;
 
@@ -16,7 +15,7 @@ pub fn is_exec(t: &TaskView) -> bool {
     t.id.starts_with("exec.")
 }
 
-pub fn in_tab(t: &TaskView, tab: &TabConfig) -> bool {
+pub fn in_tab(t: &TaskView, tab: &TabView) -> bool {
     !t.shelf && (tab.tags.is_empty() || t.tags.iter().any(|g| tab.tags.contains(g)))
 }
 
@@ -147,26 +146,13 @@ pub fn reveal(value: f64, page: f64, top: f64, bottom: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Aggregate, MainlineView};
 
     fn task(id: &str, pin: Option<i64>) -> TaskView {
         TaskView { id: id.into(), label: id.into(), pin, ..Default::default() }
     }
 
     fn snap(tasks: Vec<TaskView>) -> Snapshot {
-        Snapshot {
-            tasks,
-            mainline: MainlineView::default(),
-            aggregate: Aggregate::default(),
-            tabs: vec![TabConfig { name: "All".into(), tags: vec![] }],
-            problems: vec![],
-            board: Default::default(),
-            has_editor: false,
-            has_terminal: false,
-            history_rev: 0,
-            inspection: None,
-            now: 0.0,
-        }
+        Snapshot { tasks, tabs: vec![TabView { name: "All".into(), tags: vec![] }], ..Default::default() }
     }
 
     fn ids(v: Vec<&TaskView>) -> Vec<&str> {

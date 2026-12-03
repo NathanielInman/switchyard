@@ -440,15 +440,19 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
                 }
             }
             Err(e) => {
-                let mut s = &stream;
-                let r = Reply::err(format!("bad request: {e}"));
-                let _ = writeln!(s, "{}", serde_json::to_string(&r).unwrap_or_default());
+                let Ok(mut s) = stream.try_clone() else { break };
+                write_reply(&mut s, Reply::err(format!("bad request: {e}")));
             }
         }
     }
     if follows {
         let _ = tx.send(Msg::Closed(conn));
     }
+}
+
+/// Sends a reply, with the protocol version it speaks.
+fn write_reply(stream: &mut Stream, r: Reply) -> bool {
+    write_line(stream, &serde_json::to_string(&Reply { version: Some(VERSION), ..r }).unwrap_or_default())
 }
 
 fn write_line(stream: &mut Stream, line: &str) -> bool {
@@ -925,8 +929,7 @@ impl Daemon {
                 // Weeks of runs to read: off the event loop.
                 std::thread::spawn(move || {
                     let h = history_data(id.as_deref(), limit.unwrap_or(crate::runlog::FEED));
-                    let r = Reply { ok: true, history: Some(Box::new(h)), ..Default::default() };
-                    write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+                    write_reply(&mut stream, Reply { ok: true, history: Some(Box::new(h)), ..Default::default() });
                 });
                 return;
             }
@@ -985,7 +988,7 @@ impl Daemon {
                     } else {
                         format!("{dir} is not a repo on the Inspection tab")
                     });
-                    write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+                    write_reply(&mut stream, r);
                     return;
                 }
                 let tx = self.tx.clone();
@@ -995,7 +998,7 @@ impl Daemon {
                         Ok(m) => Reply::msg(m),
                         Err(e) => Reply::err(e),
                     };
-                    write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+                    write_reply(&mut stream, r);
                     let _ = tx.send(Msg::InspectActed(path));
                 });
                 return;
@@ -1029,7 +1032,7 @@ impl Daemon {
             Request::Exec { dir, argv, env, mem, follow } => {
                 let r = self.exec(dir, argv, env, mem, repo.unwrap_or_default(), follow);
                 if let (true, Some(run)) = (follow && r.ok, r.run) {
-                    write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+                    write_reply(&mut stream, r);
                     self.follow(run, stream, conn);
                     return;
                 }
@@ -1040,8 +1043,7 @@ impl Daemon {
                 Reply::msg("shutting down")
             }
         };
-        let line = serde_json::to_string(&reply).unwrap_or_default();
-        write_line(&mut stream, &line);
+        write_reply(&mut stream, reply);
     }
 
     // ----------------------------------------------------------- following
@@ -1092,7 +1094,7 @@ impl Daemon {
     fn follow(&mut self, run: u64, mut stream: Stream, conn: u64) {
         let Some(view) = self.run_view(run) else {
             let r = Reply::err(format!("no run {run}"));
-            write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+            write_reply(&mut stream, r);
             return;
         };
         let over = view.ended.is_some();
@@ -2909,17 +2911,18 @@ impl Daemon {
         };
         let aggregate = Aggregate::from_tasks(&tasks);
         let tabs = if self.cfg.tabs.is_empty() {
-            vec![yard_core::config::TabConfig { name: "All".into(), tags: vec![] }]
+            vec![TabView { name: "All".into(), tags: vec![] }]
         } else {
-            self.cfg.tabs.clone()
+            self.cfg.tabs.iter().map(TabView::from).collect()
         };
         Snapshot {
+            version: VERSION,
             tasks,
             mainline,
             aggregate,
             tabs,
             problems,
-            board: self.cfg.board.clone(),
+            board: BoardView::from(&self.cfg.board),
             has_editor: !self.cfg.editor.is_empty(),
             has_terminal: !self.cfg.terminal.is_empty(),
             history_rev: self.history_rev,
@@ -3015,7 +3018,7 @@ impl Daemon {
             let binds = if cfg.binds { yard_core::hypr::binds() } else { vec![] };
             let binds = binds.into_iter().map(|(k, d)| ShelfItem { name: k, desc: d, cmd: None }).collect();
             let reply = Reply { ok: true, shelf: Some(ShelfData { tools, binds }), ..Default::default() };
-            write_line(&mut stream, &serde_json::to_string(&reply).unwrap_or_default());
+            write_reply(&mut stream, reply);
         });
     }
 

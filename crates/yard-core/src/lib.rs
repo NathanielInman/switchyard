@@ -25,7 +25,8 @@ pub mod transport;
 use serde::{Deserialize, Serialize};
 
 /// Something wrong with a config or manifest file, shown on the board.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct Problem {
     pub file: String,
     pub message: String,

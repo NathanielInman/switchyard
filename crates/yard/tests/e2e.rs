@@ -892,6 +892,66 @@ fn a_state_file_that_does_not_parse_is_kept_and_said() {
 }
 
 #[test]
+fn clients_learn_the_daemons_protocol_version() {
+    let sb = Sandbox::new("version");
+    let reply: Value = serde_json::from_str(&sb.request(r#"{"cmd":"ping"}"#).unwrap()).unwrap();
+    let v = reply["version"].as_u64().expect("no version in a reply");
+    let snap: Value = serde_json::from_str(&sb.request(r#"{"cmd":"snapshot"}"#).unwrap()).unwrap();
+    assert_eq!(snap["snapshot"]["version"].as_u64(), Some(v));
+    let o = sb.cmd().arg("doctor").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.lines().any(|l| l.contains("ok") && l.contains("this yard")), "{out}");
+}
+
+/// A daemon of another version, as far as a client can tell: it answers every
+/// request with `reply` and a subscription with `events`.
+#[cfg(unix)]
+fn fake_daemon(root: &Path, reply: &'static str) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    std::fs::create_dir_all(root.join("run")).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(root.join("run/yard.sock")).unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut line = String::new();
+            let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            if line.contains("shutdown") {
+                return;
+            }
+            let _ = writeln!(s, "{reply}");
+        }
+    })
+}
+
+#[test]
+#[cfg(unix)]
+fn a_client_says_when_the_daemon_is_of_another_version() {
+    for (name, reply, want) in [
+        (
+            "older",
+            r#"{"ok":true,"message":"hi","snapshot":{"tasks":[],"mainline":{},"aggregate":{},"tabs":[],"problems":[],"now":1}}"#,
+            "restart the daemon",
+        ),
+        ("newer", r#"{"ok":true,"message":"hi","version":99,"flavor":"mint","snapshot":{"version":99}}"#, "older than the running daemon"),
+    ] {
+        let root = std::env::temp_dir().join(format!("yard-e2e-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sb = Sandbox { root: root.clone(), daemon: None, path: None };
+        let t = fake_daemon(&root, reply);
+        let o = sb.cmd().args(["ls", "--json"]).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains(want), "{o:?}");
+        let o = sb.cmd().arg("doctor").output().unwrap();
+        assert!(String::from_utf8_lossy(&o.stdout).contains(want), "{o:?}");
+        let _ = sb.request(r#"{"cmd":"shutdown"}"#);
+        t.join().unwrap();
+        // Dropping it would start a real daemon to stop its tasks with.
+        std::mem::forget(sb);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
 fn only_one_of_many_daemons_started_at_once_runs() {
     let mut sb = Sandbox::new("twins");
     for round in 0..3 {

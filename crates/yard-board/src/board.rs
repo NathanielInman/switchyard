@@ -231,13 +231,7 @@ impl Board {
         header.append(&tabs_scroller);
         header.append(&search);
 
-        let offline = gtk::Label::builder()
-            .label("Not connected to the Switchyard daemon. This is the last it said; reconnecting.")
-            .xalign(0.0)
-            .wrap(true)
-            .visible(false)
-            .accessible_role(gtk::AccessibleRole::Alert)
-            .build();
+        let offline = gtk::Label::builder().xalign(0.0).wrap(true).visible(false).accessible_role(gtk::AccessibleRole::Alert).build();
         offline.add_css_class("offline");
         let problems = label("", "problems");
         problems.set_visible(false);
@@ -542,20 +536,30 @@ impl Board {
                         self.show(anchor);
                     }
                 }
-                Event::Bar(_) => {}
+                Event::Bar(_) | Event::Undecoded { state: false } => {}
+                Event::Undecoded { state: true } => {
+                    self.set_notice(Some("The daemon sent something this board cannot read: restart the board."))
+                }
             },
         }
     }
 
     fn set_connected(&self, on: bool) {
         self.connected.set(on);
-        self.offline.set_visible(!on);
         if on {
+            self.set_notice(None);
             self.panel.remove_css_class("stale-data");
         } else {
+            self.set_notice(Some("Not connected to the Switchyard daemon. This is the last it said; reconnecting."));
             self.panel.add_css_class("stale-data");
             self.let_go();
         }
+    }
+
+    /// The banner over everything: why what is shown can't be taken at its word.
+    fn set_notice(&self, text: Option<&str>) {
+        self.offline.set_text(text.unwrap_or_default());
+        self.offline.set_visible(text.is_some());
     }
 
     /// Whether a request can be made now. Says so when it can't: what the
@@ -592,6 +596,8 @@ impl Board {
 
     fn apply_snapshot(self: &Rc<Self>, s: Snapshot) {
         CLOCK_SKEW.with(|c| c.set(s.now - now()));
+        let notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| capitalize(&m) + ".");
+        self.set_notice(notice.as_deref());
         let geometry_changed = self.snap.borrow().as_ref().is_none_or(|o| o.board != s.board);
         if geometry_changed {
             self.stage.set_geometry(s.board.width as f64, s.board.max_height, s.board.gap as f64);

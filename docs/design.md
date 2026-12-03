@@ -434,7 +434,8 @@ words (`status`), log reading (`logtail`) and colors (`palette`).
 
 - **Disconnected.** When the daemon's socket closes the board stays up with a
   banner, dims what it last heard and refuses to run anything until it is
-  connected again. A hold in progress ends.
+  connected again. A hold in progress ends. The banner also says when the
+  daemon speaks another version (see Protocol) and which to restart.
 - **Narrow panels.** Tabs that don't fit scroll (by wheel, and to the active
   one), the filter keeps its width, and the main line's stats give way before
   its title does.
@@ -990,6 +991,15 @@ and stream events.
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
 ```
+
+Every reply and every snapshot carries `version`, the protocol the daemon
+speaks (`yard_core::protocol::VERSION`; a daemon from before it counts as 0).
+The CLI says on stderr, `yard doctor` fails and a board's banner says which of
+the two to restart when it is not the client's own. Fields either side does not
+know are ignored and missing ones take their default, a state it does not know
+reads as idle and a guard as the strictest, so most changes need no new
+version. A board passes over an event it cannot read and stays connected; when
+that was a snapshot its banner says so.
 
 Events on a subscription are `{"event":"snapshot",...}` (full state),
 `{"event":"show","anchor":...}`, `{"event":"hide"}` and

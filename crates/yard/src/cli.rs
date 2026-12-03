@@ -55,6 +55,10 @@ fn ensure_daemon() -> Result<()> {
 fn send(req: Request) -> Result<Reply> {
     ensure_daemon()?;
     let r = request(&req)?;
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    if let Some(m) = yard_core::protocol::mismatch(r.version.unwrap_or(0), "yard") {
+        TOLD.call_once(|| eprintln!("yard: {m}"));
+    }
     if !r.ok {
         bail!("{}", r.error.unwrap_or_else(|| "request failed".into()));
     }
@@ -772,7 +776,14 @@ pub fn doctor() -> Result<i32> {
     }
     let daemon = request(&Request::Ping);
     all &= check(daemon.is_ok(), "daemon", "run `yard setup`, or `yard daemon` in a terminal");
-    if daemon.is_ok() {
+    if let Ok(r) = &daemon {
+        let mismatch = yard_core::protocol::mismatch(r.version.unwrap_or(0), "yard");
+        let hint = mismatch.clone().unwrap_or_default();
+        all &= check(
+            mismatch.is_none(),
+            &format!("{}, this yard {}", r.message.as_deref().unwrap_or("daemon"), env!("CARGO_PKG_VERSION")),
+            &hint,
+        );
         let snap = snapshot()?;
         check(!snap.tasks.is_empty(), &format!("{} tasks", snap.tasks.len()), "add `scan` paths or manifests");
         for p in &snap.problems {
