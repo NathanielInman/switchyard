@@ -1005,14 +1005,14 @@ impl Daemon {
             }
             Request::Run { id, params, variant, clean, confirm } => {
                 let p = Pending { params, variant, clean, ..Default::default() };
-                match self.unconfirmed(&id, &p, confirm.as_deref()) {
+                match self.unconfirmed(&id, &p, confirm.as_deref(), self.stop_guard(&id)) {
                     Some(why) => Reply::err(why),
                     None => self.request_run(&id, p),
                 }
             }
             Request::RunAt { id, at, params, variant, clean, confirm } => {
                 let p = Pending { params, variant, clean, ..Default::default() };
-                match self.unconfirmed(&id, &p, confirm.as_deref()) {
+                match self.unconfirmed(&id, &p, confirm.as_deref(), Confirm::None) {
                     Some(why) => Reply::err(why),
                     None => self.run_at(&id, Later { at, params: p.params, variant: p.variant, clean }),
                 }
@@ -1435,8 +1435,9 @@ impl Daemon {
     /// Why a run someone asks for is refused: its task is guarded, and they
     /// did not say they passed the guard. A slot of its schedule, and a booking
     /// that was confirmed when it was made, do not come by here.
-    fn unconfirmed(&self, id: &str, p: &Pending, confirm: Option<&str>) -> Option<String> {
-        let guard = self.def(id)?.guard(p.variant.as_deref(), &p.params, p.clean);
+    /// `replaces` is the guard on what the run would stop.
+    fn unconfirmed(&self, id: &str, p: &Pending, confirm: Option<&str>, replaces: Confirm) -> Option<String> {
+        let guard = self.def(id)?.guard(p.variant.as_deref(), &p.params, p.clean).max(replaces);
         if let Some(c) = confirm.filter(|c| *c != id) {
             return Some(format!("{id} is not {c}, which is what was confirmed"));
         }

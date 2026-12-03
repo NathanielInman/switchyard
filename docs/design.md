@@ -1022,7 +1022,7 @@ once the guard was passed:
 A variant's own `confirm`, lighter or heavier, replaces the task's for what the
 variant sets. A run that overrides one of those parameters, or cleans first,
 goes through the heavier of the two. A stop goes through the guard the run in
-flight did. A board or `yard` from before this is refused with a message that
+flight did, and so does a run that would replace it. A board or `yard` from before this is refused with a message that
 says so.
 
 ### Overlays

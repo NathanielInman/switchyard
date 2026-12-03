@@ -1209,6 +1209,9 @@ params = {{ env = "prod" }}
 
 [task.serve]
 run = "{s60}"
+[[task.serve.variants]]
+name = "quiet"
+confirm = "none"
 
 [task.plain]
 confirm = "none"
@@ -1275,6 +1278,8 @@ confirm = "type"
     sb.wait_for("serve", &["running"], 30);
     assert_eq!(sb.task("serve")["stop_confirm"], "hold");
     refused(r#"{"cmd":"run","id":"serve"}"#);
+    // Nor does a lighter variant get to replace it.
+    refused(r#"{"cmd":"run","id":"serve","variant":"quiet"}"#);
     let r = ask(r#"{"cmd":"stop","id":"serve"}"#);
     assert!(r["error"].as_str().unwrap_or("").contains("yard stop serve"), "{r}");
     assert!(!run(&["stop", "serve"]).status.success());
