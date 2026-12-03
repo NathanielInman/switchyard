@@ -800,6 +800,28 @@ fn an_isolated_yard_never_sets_up_or_takes_down_the_installed_one() {
 }
 
 #[test]
+fn a_state_file_that_does_not_parse_is_kept_and_said() {
+    let mut sb = Sandbox::new("bad-state");
+    sb.stop_daemon();
+    let state = sb.root.join("state/state.json");
+    std::fs::write(&state, "{\"tasks\": {\"good\": {\"runs\"").unwrap();
+    sb.start();
+    sb.run("good");
+    sb.wait_for("good", &["ok", "idle"], 30);
+    sb.stop_daemon();
+    let kept = sb.root.join("state/state.json.bad");
+    assert!(std::fs::read_to_string(&kept).unwrap().ends_with("\"runs\""));
+    assert!(std::fs::read_to_string(&state).unwrap().contains("\"good\""));
+    // Said until somebody deals with the copy.
+    sb.start();
+    let o = sb.cmd().arg("ls").output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("state.json.bad"), "{o:?}");
+    std::fs::remove_file(&kept).unwrap();
+    let o = sb.cmd().arg("ls").output().unwrap();
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(".bad"), "{o:?}");
+}
+
+#[test]
 fn only_one_of_many_daemons_started_at_once_runs() {
     let mut sb = Sandbox::new("twins");
     for round in 0..3 {

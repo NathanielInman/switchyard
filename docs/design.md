@@ -733,7 +733,8 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.config/switchyard/tasks.d/*.toml` | Manifests that live outside any repo. |
 | `~/.config/switchyard/style.css` | Board style overrides. |
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
-| `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices. |
+| `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged. Written whole, at once for results and choices and within seconds for the rest. |
+| `~/.local/state/switchyard/state.json.bad` | One that could not be read, kept when the daemon started empty instead (then `.bad.2` and so on). A problem on the board until it is gone. |
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |
 | `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |

@@ -3,8 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Sender};
 use yard_core::model::{LastRun, ParamUse};
-use yard_core::paths;
 
 const KEEP_RUNS: usize = 50;
 const KEEP_DURATIONS: usize = 10;
@@ -66,22 +68,109 @@ pub struct Later {
     pub clean: bool,
 }
 
-impl History {
-    pub fn load() -> History {
-        std::fs::read_to_string(paths::state_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+/// Writes `text` so that a crash or a power cut leaves the old file or the new
+/// one, never half of either.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// Where a file that does not parse is kept: `state.json.bad`, then
+/// `state.json.bad.2` and so on.
+fn bad_copy(path: &Path) -> PathBuf {
+    let name = |n: u32| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(if n == 1 { ".bad".to_string() } else { format!(".bad.{n}") });
+        PathBuf::from(p)
+    };
+    (1..).map(name).find(|p| !p.exists()).unwrap_or_else(|| name(1))
+}
+
+/// A state file that could not be read, kept beside the new one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BadState {
+    pub kept: PathBuf,
+    pub why: String,
+}
+
+/// One an earlier start kept, which nobody has dealt with yet.
+fn earlier(path: &Path) -> Option<BadState> {
+    let mut kept = path.as_os_str().to_owned();
+    kept.push(".bad");
+    let kept = PathBuf::from(kept);
+    kept.exists().then(|| BadState { kept, why: "at an earlier start".into() })
+}
+
+/// Writes `state.json` on a thread of its own: syncing it to disk can take a
+/// while. The newest text wins, and one like the last is not written again.
+pub struct Saver {
+    tx: Option<Sender<String>>,
+    last: String,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    pub fn new(path: PathBuf) -> Saver {
+        let (tx, rx) = channel::<String>();
+        let thread = std::thread::spawn(move || {
+            while let Ok(mut text) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    text = newer;
+                }
+                if let Err(e) = write_whole(&path, &text) {
+                    eprintln!("switchyard: could not write {}: {e}", path.display());
+                }
+            }
+        });
+        Saver { tx: Some(tx), last: String::new(), thread: Some(thread) }
     }
 
-    pub fn save(&self) {
-        let path = paths::state_file();
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
+    pub fn save(&mut self, h: &History) {
+        let Ok(text) = serde_json::to_string_pretty(h) else { return };
+        if text == self.last {
+            return;
         }
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(text.clone());
         }
+        self.last = text;
+    }
+
+    /// Waits until everything is on disk.
+    pub fn finish(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl History {
+    /// What was remembered, and the file it could not be read from, if it
+    /// could not: that one is kept, since the next save takes its place.
+    pub fn load(path: &Path) -> (History, Option<BadState>) {
+        let why = match std::fs::read_to_string(path) {
+            Ok(t) => match serde_json::from_str(&t) {
+                Ok(h) => return (h, earlier(path)),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (History::default(), earlier(path)),
+            Err(e) => e.to_string(),
+        };
+        let kept = bad_copy(path);
+        if let Err(e) = std::fs::rename(path, &kept) {
+            eprintln!("switchyard: could not keep {} as {}: {e}", path.display(), kept.display());
+        }
+        (History::default(), Some(BadState { kept, why }))
     }
 
     pub fn task(&mut self, id: &str) -> &mut TaskHist {
@@ -187,6 +276,38 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_state_file_that_does_not_parse_is_kept() {
+        let d = std::env::temp_dir().join(format!("yard-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("state.json");
+        assert_eq!(History::load(&f).1, None);
+        for (n, text) in [("state.json.bad", "{\"tasks\":{\"a\""), ("state.json.bad.2", "")] {
+            std::fs::write(&f, text).unwrap();
+            let (h, bad) = History::load(&f);
+            assert!(h.tasks.is_empty());
+            assert_eq!(bad.unwrap().kept, d.join(n));
+            assert_eq!(std::fs::read_to_string(d.join(n)).unwrap(), text);
+        }
+        let mut h = History::default();
+        h.record_start("a", 1.0);
+        let mut s = Saver::new(f.clone());
+        s.save(&h);
+        s.finish();
+        let before = std::fs::metadata(&f).unwrap().modified().unwrap();
+        assert_eq!(History::load(&f).0.last_used("a"), Some(1.0));
+        assert!(!d.join("state.json.tmp").exists());
+        // The same again is not written again.
+        let mut s = Saver::new(f.clone());
+        s.save(&h);
+        s.save(&h);
+        assert!(s.last.contains("\"a\""));
+        s.finish();
+        assert!(std::fs::metadata(&f).unwrap().modified().unwrap() >= before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn params_keep_stars() {

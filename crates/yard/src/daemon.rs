@@ -1,6 +1,6 @@
 //! The daemon: one event loop that owns every task's state.
 
-use crate::history::{Delivered, History, Later};
+use crate::history::{BadState, Delivered, History, Later, Saver};
 use crate::spec::{env_file, env_ok, exit_file, spec_file, unit_name, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
@@ -292,7 +292,13 @@ pub struct Daemon {
     /// Main line runs that ended in the last hour, for the boards' timeline.
     line_runs: VecDeque<LineRun>,
     history: History,
+    /// `state.json` is behind: written within seconds, or at once when what
+    /// changed is someone's doing (a booking, a star) or a result.
     history_dirty: bool,
+    history_urgent: bool,
+    saver: Saver,
+    /// A `state.json` that could not be read at start.
+    bad_state: Option<BadState>,
     subs: Vec<Sub>,
     followers: Vec<Follower>,
     /// Queued execs whose caller is gone, and since when.
@@ -393,7 +399,8 @@ pub fn run() -> Result<()> {
     eprintln!("switchyard: {} tasks, {} backend, {}", d.tasks.len(), d.sup.name(), yard_core::transport::endpoint().display());
     d.event_loop(rx);
     d.begin_all();
-    d.history.save();
+    d.saver.save(&d.history);
+    d.saver.finish();
     d.inspect_save();
     d.save_runs();
     d.save_queue();
@@ -635,6 +642,7 @@ fn read_tail(path: &Path, max: u64) -> String {
 impl Daemon {
     fn new(tx: Sender<Msg>) -> Daemon {
         let (cfg, problems) = Config::load();
+        let (history, bad_state) = History::load(&paths::state_file());
         Daemon {
             tx,
             sup: supervise::pick(),
@@ -651,8 +659,11 @@ impl Daemon {
             queue_dirty: false,
             mainline: Vec::new(),
             line_runs: VecDeque::new(),
-            history: History::load(),
+            history,
             history_dirty: false,
+            history_urgent: false,
+            saver: Saver::new(paths::state_file()),
+            bad_state,
             subs: vec![],
             followers: vec![],
             lost: HashMap::new(),
@@ -867,13 +878,13 @@ impl Daemon {
             }
             Request::Star { id, param, value, starred } => {
                 self.history.star(&id, &param, &value, starred, now());
-                self.history_dirty = true;
+                self.history_urgent = true;
                 self.dirty = true;
                 Reply::ok()
             }
             Request::Shelve { id, shelved } => {
                 self.history.shelved.insert(id, shelved);
-                self.history_dirty = true;
+                self.history_urgent = true;
                 self.dirty = true;
                 Reply::ok()
             }
@@ -1300,7 +1311,7 @@ impl Daemon {
         }
         let when = yard_core::schedule::next_label(l.at, t);
         let replaced = self.history.later.insert(id.to_string(), l).is_some();
-        self.history_dirty = true;
+        self.history_urgent = true;
         self.dirty = true;
         Reply::msg(format!("{} runs once at {when}{}", def.label, if replaced { " (instead of the earlier time)" } else { "" }))
     }
@@ -1674,7 +1685,7 @@ impl Daemon {
         let phase = self.rt(id).phase;
         if !phase.active() {
             if let Some(l) = self.history.later.remove(id) {
-                self.history_dirty = true;
+                self.history_urgent = true;
                 self.dirty = true;
                 return Reply::msg(format!("cancelled {label}'s run at {}", yard_core::schedule::next_label(l.at, now())));
             }
@@ -2058,6 +2069,7 @@ impl Daemon {
             self.prune_line(t);
         }
         crate::runlog::append(&rec);
+        self.history_urgent = true;
         self.run_hook(&rec, &def.tags, &def.dir);
         let end = RunEnd { outcome, code, message: rec.message, log: rec.log };
         self.end_run(rec.run, id, def.log.to_string_lossy().to_string(), end);
@@ -2247,10 +2259,15 @@ impl Daemon {
         if self.ticks % EXPIRE_TICKS == 1 {
             self.expire();
         }
-        if self.history_dirty && self.ticks.is_multiple_of(2) {
-            self.history.save();
-            self.history_dirty = false;
+        if self.history_dirty && self.ticks.is_multiple_of(10) {
+            self.save_history();
         }
+    }
+
+    fn save_history(&mut self) {
+        self.saver.save(&self.history);
+        self.history_dirty = false;
+        self.history_urgent = false;
     }
 
     /// Drops what old execs left: their entries here, their logs on a thread.
@@ -2817,6 +2834,13 @@ impl Daemon {
         if let Some(p) = &self.hook_problem {
             problems.push(Problem { file: paths::tilde(&paths::config_file()), message: p.clone() });
         }
+        // Until the copy is dealt with.
+        if let Some(b) = self.bad_state.as_ref().filter(|b| b.kept.exists()) {
+            problems.push(Problem {
+                file: paths::tilde(&paths::state_file()),
+                message: format!("could not be read ({}): started empty and kept it as {}", b.why, paths::tilde(&b.kept)),
+            });
+        }
         for w in &self.watch {
             if self.tstate.get(&w.id()).is_some_and(|s| s.scope.is_none()) {
                 problems.push(Problem {
@@ -2897,6 +2921,9 @@ impl Daemon {
     fn flush(&mut self) {
         if self.queue_dirty {
             self.save_queue();
+        }
+        if self.history_urgent {
+            self.save_history();
         }
         self.tell_followers();
         if !self.dirty || self.subs.is_empty() {
