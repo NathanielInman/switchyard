@@ -1298,7 +1298,7 @@ fn a_failure_stays_until_it_is_acknowledged_or_passes() {
     let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
     let script = cmds::pick(
         "if [ -f pass ]; then exit 0; fi; if [ -f wait ]; then sleep 60; fi; echo 'error: not yet'; exit 3",
-        "if exist pass exit /b 0& if exist wait ping -n 61 127.0.0.1 > nul& echo error: not yet& exit /b 3",
+        "(if exist pass exit /b 0)& (if exist wait ping -n 61 127.0.0.1 > nul)& echo error: not yet& exit /b 3",
     );
     std::fs::write(
         sb.root.join("config/tasks.d/flaky.toml"),
@@ -1588,7 +1588,7 @@ fn an_exec_gets_its_callers_environment_as_it_is_and_nobody_else_does() {
     // Verbatim: not trimmed, no ~ and no $VAR expanded. An exported bash
     // function comes along; a value that is not UTF-8 is left out.
     let o = exec()
-        .args(["sh", "-c", "printf '[%s]' \"$TILDE\" \"$DOLLAR\" \"$SPACES\" \"$RAW\"; env | grep -c '^BASH_FUNC_greet'"])
+        .args(["sh", "-c", "printf '[%s]' \"$TILDE\" \"$DOLLAR\" \"$SPACES\" \"$RAW\""])
         .env("TILDE", "~")
         .env("DOLLAR", "$HOME/${USER}")
         .env("SPACES", "  two  ")
@@ -1599,6 +1599,11 @@ fn an_exec_gets_its_callers_environment_as_it_is_and_nobody_else_does() {
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout).to_string();
     assert!(out.contains("[~][$HOME/${USER}][  two  ][]"), "{out}");
+    // Asked of env itself: dash passes on no name it could not have set.
+    let o = exec().arg("env").env("BASH_FUNC_greet%%", "() {  echo hi\n}").output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.contains("BASH_FUNC_greet%%=() {  echo hi"), "{out}");
 
     // A manifest's values are still written with ~ and $VAR.
     std::fs::write(
@@ -1968,4 +1973,19 @@ fn slow_tools_do_not_hold_up_the_daemon() {
     sb.start();
     sb.wait_for("heavy-b", &["ok", "idle"], 30);
     assert_eq!(sb.task("heavy-b")["last"]["outcome"], "ok");
+}
+
+/// A daemon a command starts must not keep that command's output open.
+#[test]
+fn a_command_that_starts_the_daemon_still_ends() {
+    let mut sb = Sandbox::new("autostart");
+    sb.stop_daemon();
+    // The gate runs inside a task, which is no place to start a daemon from.
+    let child = sb.cmd().arg("ls").env_remove("YARD_TASK").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    let out = rx.recv_timeout(Duration::from_secs(30));
+    let _ = sb.request(r#"{"cmd":"shutdown"}"#);
+    let out = out.expect("its output never ended").unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("good"), "{out:?}");
 }
