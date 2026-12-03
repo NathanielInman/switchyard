@@ -1168,6 +1168,10 @@ impl Daemon {
                 if let (true, Some(run)) = (follow && r.ok, r.run) {
                     write_reply(&mut stream, r);
                     self.follow(run, stream, conn);
+                    // Once its caller knows the run, a daemon that dies knows it too.
+                    if self.queue_dirty {
+                        self.save_queue();
+                    }
                     return;
                 }
                 r
@@ -1238,6 +1242,9 @@ impl Daemon {
             self.followers.push(Follower { conn, run, stream, last });
         }
     }
+        } else if !over {
+            // Its caller went away before it was answered.
+            self.lost_caller(run);
 
     /// A follower's connection closed. A run that still waits for the line
     /// gets a moment for its caller to come back.

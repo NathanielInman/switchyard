@@ -397,6 +397,9 @@ pub fn exec(rest: &[String]) -> Result<i32> {
     Ok(exec_follow(&ask))
 }
 
+/// How long an interrupted exec waits for the daemon to say which run it is.
+const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
 /// Hands the exec over and follows its run to the end. Everything goes by the
 /// run id the daemon answers with: task ids come free again when a run ends.
 fn exec_follow(ask: &Request) -> i32 {
@@ -414,6 +417,21 @@ fn exec_follow(ask: &Request) -> i32 {
     };
     loop {
         if interrupted() != 0 {
+            // Asked for and not answered yet: the daemon may be about to take
+            // it, and then nobody would be there to stop it.
+            if let (None, Some(rx)) = (run, &heard) {
+                let until = Instant::now() + ANSWER_WAIT;
+                while run.is_none() {
+                    match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                        Ok(Heard::Reply(r)) => match r.run {
+                            Some(id) => run = Some(id),
+                            None => break,
+                        },
+                        Ok(Heard::Run(_)) => {}
+                        Ok(Heard::Closed) | Err(_) => break,
+                    }
+                }
+            }
             match run {
                 Some(run) => match stop_run(run) {
                     true => eprintln!("yard: stopped run {run}"),
