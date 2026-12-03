@@ -157,7 +157,10 @@ pub mod systemd {
     use crate::sys;
     use std::collections::HashMap;
     use std::process::Command;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    /// What a unit's processes get between SIGTERM and SIGKILL.
+    const STOP_SECS: u64 = 10;
 
     pub fn available() -> bool {
         super::which("systemd-run").is_some()
@@ -198,7 +201,7 @@ pub mod systemd {
             c.arg(format!("--unit={}", s.name));
             c.arg(format!("--description={}", s.description));
             c.arg(format!("--working-directory={}", s.dir.display()));
-            c.args(["-p", "KillMode=control-group", "-p", "TimeoutStopSec=10"]);
+            c.args(["-p", "KillMode=control-group", "-p", &format!("TimeoutStopSec={STOP_SECS}")]);
             // An out-of-memory kill takes the compiler or the test, not the
             // runner, which then reports what happened. systemd's default would
             // stop the whole unit first.
@@ -279,11 +282,21 @@ pub mod systemd {
 
         fn forget(&mut self, h: &Handle, failed: bool) {
             self.state.remove(&h.name);
-            if failed {
+            let reset = |unit: &str| {
                 let mut c = Command::new("systemctl");
-                c.args(["--user", "reset-failed", &h.name]);
+                c.args(["--user", "reset-failed", unit]);
                 let _ = sys::spawn_detached(c);
+            };
+            if failed {
+                reset(&h.name);
             }
+            // A good phase that left something ignoring SIGTERM ends as failed
+            // too, once systemd has waited out TimeoutStopSec and killed it.
+            let unit = h.name.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(STOP_SECS + 5));
+                reset(&unit);
+            });
         }
     }
 }
