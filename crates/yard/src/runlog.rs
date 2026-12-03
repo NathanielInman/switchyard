@@ -145,6 +145,10 @@ fn prune_logs(dir: &Path, latest: &Path, keep: usize) {
 
 /// Removes the logs of execs long done. `keep` are live logs of tasks on the
 /// board.
+pub fn copies_of(task: &str) -> PathBuf {
+    dir().join("logs").join(yard_core::manifest::unit_safe(task))
+}
+
 pub fn expire(log_dir: &Path, keep: &HashSet<PathBuf>, now: SystemTime) {
     expire_in(&dir().join("logs"), log_dir, keep, now);
 }
@@ -168,7 +172,7 @@ fn expire_in(copies: &Path, log_dir: &Path, keep: &HashSet<PathBuf>, now: System
     // A folder is as new as its newest log.
     let folders = list(copies)
         .into_iter()
-        .filter(|p| p.is_dir() && exec(p))
+        .filter(|p| p.is_dir() && exec(p) && !keep.contains(p))
         .map(|p| (list(&p).iter().map(|f| written(f)).max().unwrap_or(SystemTime::UNIX_EPOCH), p))
         .collect();
     for d in due(folders, EXEC_FOLDERS) {
@@ -252,7 +256,9 @@ mod tests {
             write(logs.join("exec_b_make.log"), 1.0),
             live.clone(),
         ];
-        expire_in(&copies, &logs, &HashSet::from([live]), now);
+        let own = write(copies.join("exec_mine/1.log"), 400.0);
+        expire_in(&copies, &logs, &HashSet::from([live, copies.join("exec_mine")]), now);
+        assert!(own.exists(), "a task's own copies, whatever it is called");
         assert!(gone.iter().all(|p| !p.exists()), "{gone:?}");
         assert!(kept.iter().all(|p| p.exists()), "{kept:?}");
         // Past the count the oldest go, except within the hour.

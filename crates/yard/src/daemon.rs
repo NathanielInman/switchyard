@@ -2534,7 +2534,10 @@ impl Daemon {
         if self.history.expire_execs(now()) {
             self.history_dirty = true;
         }
-        let keep: std::collections::HashSet<PathBuf> = self.tasks.iter().map(|t| t.log.clone()).collect();
+        let mut keep: std::collections::HashSet<PathBuf> = self.tasks.iter().map(|t| t.log.clone()).collect();
+        // A task may be called exec_something; its copies are not an exec's.
+        let own = self.tasks.iter().filter(|t| t.origin != manifest::Origin::Exec);
+        keep.extend(own.map(|t| crate::runlog::copies_of(&t.id)));
         let logs = self.cfg.log_dir();
         std::thread::spawn(move || {
             crate::runlog::expire(&logs, &keep, std::time::SystemTime::now());
