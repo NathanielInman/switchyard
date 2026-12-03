@@ -1103,6 +1103,84 @@ steps = ["{s30}"]
 }
 
 #[test]
+fn a_repos_schedule_waits_for_one_approval() {
+    let mut sb = Sandbox::new("approve");
+    sb.stop_daemon();
+    let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let repo = sb.root.join("code/app");
+    std::fs::create_dir_all(&repo).unwrap();
+    let manifest = repo.join(".yard.toml");
+    let text = |cmd: &str| format!("[task.nightly]\nnotify = \"never\"\nschedule = \"0 0 1 1 *\"\nsteps = [{}]\n", toml_str(cmd));
+    std::fs::write(&manifest, text("echo one")).unwrap();
+    let cfg = sb.root.join("config/config.toml");
+    let before = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("scan = [\"{}/*\"]\n{before}", toml_path(&sb.root.join("code")))).unwrap();
+    let overlay =
+        format!("[task.mine]\ndir = \"{}\"\nschedule = \"0 0 1 1 *\"\nsteps = [\"echo mine\"]\n", toml_path(&sb.root.join("work")));
+    std::fs::write(sb.root.join("config/tasks.d/mine.toml"), overlay).unwrap();
+    // As if the slot came round `id` was planned for, the next time a daemon starts.
+    let due_now = |sb: &Sandbox, ids: &[&str]| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let state = sb.root.join("state/state.json");
+        let mut v: Value =
+            std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
+        for id in ids {
+            v["tasks"][*id] = serde_json::json!({"due": {"schedule": "0 0 1 1 *", "at": now - 1.0}});
+        }
+        std::fs::write(&state, v.to_string()).unwrap();
+    };
+    let err = |sb: &Sandbox| String::from_utf8_lossy(&sb.cmd().arg("ls").output().unwrap().stderr).to_string();
+    let reload = |sb: &Sandbox| {
+        sb.cmd().arg("reload").output().unwrap();
+    };
+    // An older version ran here: what it ran goes on.
+    let _ = std::fs::remove_file(sb.root.join("state/approvals.json"));
+    let _ = std::fs::remove_file(sb.root.join("state/approvals.started"));
+    due_now(&sb, &["nightly", "mine"]);
+    sb.start();
+    until("the runs taken over", 30, || outcomes(&sb, "nightly") == ["ok"] && outcomes(&sb, "mine") == ["ok"]);
+    assert!(!err(&sb).contains("yard approve"), "{}", err(&sb));
+    // A pull changes the command: it waits, and everything says so.
+    sb.stop_daemon();
+    std::fs::write(&manifest, text("echo two")).unwrap();
+    due_now(&sb, &["nightly", "mine"]);
+    sb.start();
+    until("the slot that waits", 30, || outcomes(&sb, "nightly") == ["ok", "missed"] && outcomes(&sb, "mine") == ["ok", "ok"]);
+    let t = sb.task("nightly");
+    assert_eq!(
+        (t["approval"]["state"].as_str(), t["overdue"]["why"].as_str()),
+        (Some("changed"), Some("its schedule is not approved")),
+        "{t}"
+    );
+    assert!(t["next_run"].is_null(), "{t}");
+    let e = err(&sb);
+    assert!(e.contains("yard approve nightly") && e.contains("echo two"), "{e}");
+    let list = String::from_utf8_lossy(&sb.cmd().arg("approve").output().unwrap().stdout).to_string();
+    assert!(list.contains("nightly") && list.contains("echo two") && !list.contains("mine"), "{list}");
+    // By hand it runs as ever.
+    sb.run("nightly");
+    until("the run by hand", 30, || outcomes(&sb, "nightly").last().map(String::as_str) == Some("ok"));
+    assert_eq!(sb.task("nightly")["approval"]["state"], "changed");
+    // Approved, for the next daemon too.
+    assert!(sb.cmd().args(["approve", "nightly"]).output().unwrap().status.success());
+    assert!(sb.task("nightly")["approval"].is_null() && !sb.task("nightly")["next_run"].is_null());
+    assert!(!sb.cmd().args(["approve", "nightly"]).output().unwrap().status.success());
+    sb.stop_daemon();
+    due_now(&sb, &["nightly"]);
+    sb.start();
+    until("the approved run", 30, || outcomes(&sb, "nightly").iter().filter(|o| *o == "ok").count() == 3);
+    // A new one waits from the start, and losing the file approves nothing.
+    std::fs::write(&manifest, format!("{}{}", text("echo two"), text("echo new").replace("nightly", "second"))).unwrap();
+    reload(&sb);
+    assert_eq!(sb.task("second")["approval"]["state"], "new");
+    sb.stop_daemon();
+    std::fs::remove_file(sb.root.join("state/approvals.json")).unwrap();
+    sb.start();
+    assert_eq!(sb.task("nightly")["approval"]["state"], "new");
+    assert!(err(&sb).contains("approvals.json is gone"), "{}", err(&sb));
+}
+
+#[test]
 fn a_guarded_task_runs_only_when_confirmed() {
     let mut sb = Sandbox::new("confirm");
     let work = sb.root.join("work").to_string_lossy().replace('\\', "/");

@@ -1,6 +1,7 @@
 //! `yard`: the Switchyard daemon, CLI, waybar module and in-unit runner.
 
 mod adopt;
+mod approvals;
 mod cli;
 mod daemon;
 mod history;
@@ -30,7 +31,9 @@ usage: yard <command> [args]
   stop <id>                stop a task, take it out of the queue or
                            cancel its --at run
   log <id> [-f] [-n N]     print or follow a task's log
-  ack [id]                 acknowledge failures
+  ack [id]                 acknowledge failures and missed runs
+  approve [id]             let a repo's schedule run unattended; without an
+                           id, list the ones that wait and what they run
   exec [--mem 16G] -- <command>
                            run a command on the main line (queued, memory
                            checked, capped) with its output here and its
@@ -91,6 +94,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "stop" => cli::stop(rest),
         "log" | "logs" => cli::log(rest),
         "ack" => cli::ack(rest),
+        "approve" => cli::approve(rest),
         "mark" => cli::mark(rest),
         "exec" => cli::exec(rest),
         "where" => cli::where_(rest),

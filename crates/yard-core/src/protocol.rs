@@ -130,6 +130,10 @@ pub enum Request {
         limit: Option<usize>,
     },
     Reload,
+    /// Lets a repo's schedule run as it now stands.
+    Approve {
+        id: String,
+    },
     Star {
         id: String,
         param: String,

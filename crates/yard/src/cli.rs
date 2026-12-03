@@ -130,7 +130,10 @@ impl Paint {
 }
 
 fn state_text(t: &TaskView, now: f64) -> String {
-    let text = phase_text(t, now);
+    let mut text = phase_text(t, now);
+    if let Some(a) = &t.approval {
+        text.push_str(&format!(" · schedule is {}: yard approve {}", a.state, t.id));
+    }
     match yard_core::status::overdue(t) {
         Some(o) => format!("{} ({}) · {text}", yard_core::status::missed(o), o.why),
         None => text,
@@ -687,6 +690,28 @@ pub fn where_(rest: &[String]) -> Result<i32> {
 
 pub fn ack(rest: &[String]) -> Result<i32> {
     simple(Request::Ack { phase: AckPhase::All, id: rest.first().cloned() })
+}
+
+/// `yard approve [id]`: lets a repo's schedule run, or lists those that wait.
+pub fn approve(rest: &[String]) -> Result<i32> {
+    let snap = snapshot()?;
+    let p = Paint::new();
+    if let Some(id) = rest.first() {
+        if let Some(a) = snap.tasks.iter().find(|t| t.id == *id).and_then(|t| t.approval.as_ref()) {
+            a.what.iter().for_each(|l| println!("  {l}"));
+        }
+        return simple(Request::Approve { id: id.clone() });
+    }
+    let waiting: Vec<(&TaskView, &yard_core::model::Approval)> =
+        snap.tasks.iter().filter_map(|t| Some((t, t.approval.as_ref()?))).collect();
+    if waiting.is_empty() {
+        println!("no schedule waits for approval");
+    }
+    for (t, a) in waiting {
+        println!("{}  {} ({}, {})", p.c("1", &t.id), t.schedule.as_deref().unwrap_or_default(), a.state, a.file);
+        a.what.iter().for_each(|l| println!("  {l}"));
+    }
+    Ok(0)
 }
 
 pub fn status() -> Result<i32> {

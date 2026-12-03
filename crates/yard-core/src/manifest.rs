@@ -956,6 +956,8 @@ pub struct Discovery {
     /// Every file was read as it is and no task in one was left out: what is
     /// not in `tasks` does not exist.
     pub clean: bool,
+    /// The manifests that do not parse now.
+    pub broken: Vec<PathBuf>,
 }
 
 /// Loads every task. Repo manifests first, then scripts, then overlays, each
@@ -966,10 +968,11 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
     let mut problems = vec![];
     let mut tasks: Vec<TaskDef> = vec![];
     let mut clean = true;
+    let mut broken = vec![];
     let mut manifest = |f: &Path, origin: Origin, problems: &mut Vec<Problem>| -> Vec<TaskDef> {
         let (raw, why) = good.read(f, |t| toml::from_str::<RawManifest>(t).map_err(|e| e.to_string().trim().to_string()));
         if let Some(message) = why {
-            clean = false;
+            broken.push(f.to_path_buf());
             problems.push(Problem { file: paths::tilde(f), message });
         }
         let Some(raw) = raw else { return vec![] };
@@ -1019,7 +1022,7 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
             push(t, &mut tasks, &mut problems);
         }
     }
-    Discovery { tasks, problems, clean }
+    Discovery { tasks, problems, clean: clean && broken.is_empty(), broken }
 }
 
 #[cfg(test)]

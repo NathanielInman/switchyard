@@ -261,6 +261,8 @@ pub struct TaskView {
     pub next_label: Option<String>,
     /// Scheduled runs that did not happen, and nothing has finished since.
     pub overdue: Option<Overdue>,
+    /// Its schedule waits for `yard approve`.
+    pub approval: Option<Approval>,
     /// A systemd timer Switchyard only watches: no steps, params or variants.
     pub watched: bool,
     /// Where this task delivers the repo (manifest `target`), and what it has.
@@ -269,6 +271,18 @@ pub struct TaskView {
     /// name: the chips a tile shows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub repo_targets: Vec<TargetView>,
+}
+
+/// A repo's schedule that does not run before someone approved it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Approval {
+    /// "new", or "changed" since it was approved.
+    pub state: String,
+    /// The manifest it is in.
+    pub file: String,
+    /// What would run, line by line.
+    pub what: Vec<String>,
 }
 
 /// Scheduled runs that did not happen.

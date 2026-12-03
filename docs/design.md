@@ -46,6 +46,8 @@ tour; this is the spec.
 | Main line | Where heavy builds take turns, guarded by a free-memory check and a shared core budget. |
 | Schedule | When a task runs on its own: `hourly`, `03:00`, five cron fields. |
 | Overdue | A scheduled run did not happen, and none has finished since. |
+| Approval | Saying a repo's schedule may run unattended as it stands. |
+| Target | The place a task delivers its repo to, in one word. |
 | Watched timer | A systemd timer someone else installed, shown as a read-only tile. |
 | Acknowledge (ack) | Saying you have seen a failure, which puts its red lamp out. |
 | Board | The panel window. |
@@ -293,6 +295,21 @@ and leaves the task runnable by hand.
 - **Clocks.** Every slot is worked out again when the timezone changes or the
   clock goes back three hours or more; less than that repeats nothing. A slot
   more than a year back is a clock that was set, and no missed run.
+- **Approval.** A schedule in a repo's own `.yard.toml` runs only after `yard
+  approve <id>`, once: what it runs while nobody looks came with a clone or a
+  pull. The approval is for everything the manifest makes it run (directory,
+  shell, `env`, steps, `check`, `run`, `clean`, parameters, variants, the log's
+  path), kept in full in `approvals.json`; change any of it and the schedule
+  waits again, while another time, label or tag changes nothing. It does not
+  cover what is in the files those commands call. Until then the tile says
+  "schedule needs approval", a problem and a bare `yard approve` say what would
+  run, the slot it would have run in is a missed run, and running it by hand or
+  with `--at` works as ever. Overlays, scripts and the config are the user's
+  own and need none. An upgrade from a version without approvals takes over
+  every schedule there is at its first start (that of a manifest which does not
+  parse just then, when it does); a new install takes over none, and neither
+  does a file that is lost or damaged later (`approvals.started` tells them
+  apart).
 - **Noise.** `notify = "auto"` only announces successes of runs you started
   by hand; nobody is waiting on a scheduled one. Failures notify and light the
   bar lamp as usual.
@@ -773,6 +790,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged, each schedule's next run and what it missed, bookings. Written whole, at once for results and choices and within seconds for the rest. |
 | `~/.local/state/switchyard/state.json.bad` | One that could not be read, kept when the daemon started empty instead (then `.bad.2` and so on). A problem on the board until it is gone. |
 | `~/.local/state/switchyard/last-good.json` | What the config and each manifest said when it last parsed. Mode 0600. |
+| `~/.local/state/switchyard/approvals.json` | What approved repo schedules run. `approvals.started` marks that they are asked for. |
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |
 | `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
@@ -1049,6 +1067,7 @@ and stream events.
 {"cmd":"stop","id":"undertow"}
 {"cmd":"stop_run","run":1796234567890123000}
 {"cmd":"follow","run":1796234567890123000}
+{"cmd":"approve","id":"storefront-nightly"}
 {"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
 {"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"16G","follow":true}
 {"cmd":"ack","phase":"all","id":"undertow"}
@@ -1165,7 +1184,12 @@ replay, a typed parameter) opens a menu with one row that can be held.
   random token from a file in the user's own `%LOCALAPPDATA%`.
 - Manifests run commands. Switchyard only reads manifests from paths you list
   in `scan`, `scripts` and `tasks.d`; a cloned repo's `.yard.toml` does
-  nothing until its directory matches a `scan` entry.
+  nothing until its directory matches a `scan` entry. Then its tasks are on the
+  board, where someone has to run them, and its schedules wait for `yard
+  approve` (see Schedules).
+- A `confirm` guard is kept by the daemon (see Guarded tasks). It stands
+  between a task and a slip or a script, not between you and your own user: any
+  process of yours can send the confirmation.
 - Inspection only reads repos. It runs `git` with `-c core.fsmonitor=false`
   and without hooks, so a cloned repo's config cannot make a scan run code.
   Custom checks (v2) come only from the global config, never from a repo.

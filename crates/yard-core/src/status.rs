@@ -40,6 +40,7 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             let what = v.error.as_ref().and_then(|e| error_code(&e.text)).or_else(|| v.message.clone()).unwrap_or_else(|| "failed".into());
             format!("failed {} · {what}", ago(now - v.since).replace(" ago", ""))
         }
+        Phase::Idle if v.approval.is_some() => "schedule needs approval".into(),
         Phase::Idle if v.overdue.is_some() => {
             let next = v.next_label.as_ref().map(|n| format!(" · next {n}")).unwrap_or_default();
             format!("{}{next}", v.overdue.as_ref().map(missed).unwrap_or_default())

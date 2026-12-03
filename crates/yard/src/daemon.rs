@@ -1,5 +1,6 @@
 //! The daemon: one event loop that owns every task's state.
 
+use crate::approvals::Approvals;
 use crate::history::{BadState, Delivered, Due, Failure, History, Later, Missed, Saver};
 use crate::spec::{env_file, env_ok, exit_file, spec_file, unit_name, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
@@ -303,6 +304,9 @@ pub struct Daemon {
     good: LastGood,
     /// Every file was read as it is: a task that is not known is gone.
     clean: bool,
+    approvals: Approvals,
+    /// Repo tasks whose schedule waits for approval, and why.
+    unapproved: HashMap<String, &'static str>,
     rt: HashMap<String, TaskRt>,
     runs: BTreeMap<u64, RunRec>,
     next_run: u64,
@@ -688,6 +692,7 @@ fn read_tail(path: &Path, max: u64) -> String {
 impl Daemon {
     fn new(tx: Sender<Msg>) -> Daemon {
         let good: LastGood = load_json(&good_file()).unwrap_or_default();
+        let older = paths::state_file().exists();
         let (history, bad_state) = History::load(&paths::state_file());
         Daemon {
             tx,
@@ -701,6 +706,8 @@ impl Daemon {
             settling: None,
             good,
             clean: false,
+            approvals: Approvals::load(&paths::state_dir(), older || bad_state.is_some()),
+            unapproved: HashMap::new(),
             rt: HashMap::new(),
             runs: BTreeMap::new(),
             next_run: first_run_id(now()),
@@ -877,12 +884,41 @@ impl Daemon {
         self.rt.retain(|k, _| ids.contains(k));
         self.queue.retain(|k| ids.contains(k));
         self.queue_dirty = true;
+        if known {
+            self.approvals.take_over(&self.tasks, &found.broken, &self.cfg.shell, now());
+        }
+        self.review();
         self.plan(!self.planned);
         self.planned = true;
         self.base_env = task_env(&self.cfg, |k| std::env::var(k).ok());
         self.shell = if self.cfg.shell.is_empty() { supervise::default_shell() } else { self.cfg.shell.clone() };
         self.shelf = None;
         self.dirty = true;
+    }
+
+    /// Which schedules wait for approval.
+    fn review(&mut self) {
+        let pending = |t: &TaskDef| Some((t.id.clone(), self.approvals.pending(t, &self.cfg.shell)?));
+        self.unapproved = self.tasks.iter().filter_map(pending).collect();
+    }
+
+    fn approve(&mut self, id: &str) -> Reply {
+        let Some(def) = self.def(id).cloned() else {
+            return Reply::err(format!("no task named \"{id}\""));
+        };
+        if !self.unapproved.contains_key(id) {
+            return Reply::err(format!("{id} has no schedule that waits for approval"));
+        }
+        if let Err(e) = self.approvals.approve(&def, &self.cfg.shell, now()) {
+            return Reply::err(format!("could not write the approval: {e}"));
+        }
+        self.review();
+        // What it missed meanwhile was for want of this.
+        self.made_up(id);
+        self.history_urgent = true;
+        self.dirty = true;
+        let next = self.rt(id).next_due.map(|n| format!(", next {}", yard_core::schedule::next_label(n, now()))).unwrap_or_default();
+        Reply::msg(format!("approved: {id} runs {}{next}", def.schedule.as_ref().map(|s| s.text()).unwrap_or_default()))
     }
 
     fn def(&self, id: &str) -> Option<&TaskDef> {
@@ -1018,6 +1054,7 @@ impl Daemon {
                 self.reload();
                 Reply::msg(format!("{} tasks, {} problems", self.tasks.len(), self.problems.len()))
             }
+            Request::Approve { id } => self.approve(&id),
             Request::Star { id, param, value, starred } => {
                 self.history.star(&id, &param, &value, starred, now());
                 self.history_urgent = true;
@@ -2602,8 +2639,17 @@ impl Daemon {
             if t - at > CLOCK_JUMP_SECS {
                 continue;
             }
-            if t - at > LATE_SECS && !def.catch_up {
+            if t - at > LATE_SECS && !def.catch_up && !self.unapproved.contains_key(&id) {
                 self.miss(&id, at, runs, "the machine was asleep or Switchyard was not running");
+                continue;
+            }
+            if self.unapproved.contains_key(&id) {
+                let why = "its schedule is not approved";
+                // One gap, until it is.
+                match self.history.tasks.get(&id).is_some_and(|h| h.missed.is_some()) {
+                    true => self.overdue(&id, at, runs, why),
+                    false => self.miss(&id, at, runs, why),
+                }
                 continue;
             }
             let r = self.rt(&id);
@@ -2873,6 +2919,7 @@ impl Daemon {
             next_run: s.and_then(|s| s.next),
             next_label: s.and_then(|s| s.next).map(|n| yard_core::schedule::next_label(n, t)),
             overdue: None,
+            approval: None,
             watched: true,
             target: None,
             repo_targets: vec![],
@@ -3075,7 +3122,8 @@ impl Daemon {
                 let last_used = self.history.last_used(def.stats_id());
                 // The sooner of the schedule and a one-off run, and whether it is the one-off.
                 let once = self.history.later.get(&def.id).map(|l| (l.at, true));
-                let next = match (r.next_due.map(|n| (n, false)), once) {
+                let waits = self.unapproved.get(&def.id);
+                let next = match (r.next_due.filter(|_| waits.is_none()).map(|n| (n, false)), once) {
                     (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
                     (a, b) => a.or(b),
                 };
@@ -3137,6 +3185,11 @@ impl Daemon {
                         label: yard_core::schedule::next_label(m.at, t),
                         why: m.why.clone(),
                     }),
+                    approval: waits.map(|state| Approval {
+                        state: state.to_string(),
+                        file: paths::tilde(&def.source),
+                        what: crate::approvals::describe(def),
+                    }),
                     watched: false,
                     target: def.target.as_ref().map(|name| self.target_view(&def.id, name)),
                     repo_targets: {
@@ -3165,6 +3218,25 @@ impl Daemon {
         let mut problems = self.problems.clone();
         if let Some(p) = &self.hook_problem {
             problems.push(Problem { file: paths::tilde(&paths::config_file()), message: p.clone() });
+        }
+        for t in &self.tasks {
+            if let Some(state) = self.unapproved.get(&t.id) {
+                let schedule = t.schedule.as_ref().map(|s| s.text()).unwrap_or_default();
+                problems.push(Problem {
+                    file: paths::tilde(&t.source),
+                    message: format!(
+                        "the schedule of \"{}\" ({schedule}) is {state} and does not run until `yard approve {}`: {}",
+                        t.id,
+                        t.id,
+                        crate::approvals::describe(t).join("; ")
+                    ),
+                });
+            }
+        }
+        if let Some(message) = &self.approvals.problem {
+            if !self.unapproved.is_empty() {
+                problems.push(Problem { file: paths::tilde(&paths::state_dir()), message: message.clone() });
+            }
         }
         // Until the copy is dealt with.
         if let Some(b) = self.bad_state.as_ref().filter(|b| b.kept.exists()) {

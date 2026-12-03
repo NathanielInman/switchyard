@@ -101,7 +101,11 @@ tonight" or "every morning", and the check needs no judgment:
      `"every 15m"`, five cron fields), plus `catch_up = true` when a missed
      run should still happen.
 3. Verify: `yard ls` shows the task with `next <time>` (`once` for a
-   one-off). Tell the user what will run and when.
+   one-off). A schedule in a repo's own `.yard.toml` shows "schedule is new:
+   yard approve <id>" instead, and "changed" after you edit what it runs:
+   approving is the user's call, so tell them what it runs and leave `yard
+   approve` to them. Overlays in `tasks.d/` need none. Tell the user what will
+   run and when.
 
 A failed run lights the user's bar and stays in History, and a slot that
 passed without a run marks the task overdue there (`overdue` in `yard ls
