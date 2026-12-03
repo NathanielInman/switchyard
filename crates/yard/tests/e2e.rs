@@ -562,8 +562,9 @@ fn targets_say_what_each_place_has() {
     std::fs::write(
         sb.root.join("config/tasks.d/targets.toml"),
         format!(
-            "[task.ship]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"deck\"\n\n[task.web]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"web\"\n\n[task.odd]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"Steam Deck\"\n",
-            ok = cmds::OK
+            "[task.ship]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"deck\"\n\n[task.web]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"web\"\n\n[task.odd]\ndir = \"{dir}\"\nsteps = [\"{ok}\"]\ntarget = \"Steam Deck\"\n\n[task.slow]\ndir = \"{dir}\"\nsteps = [\"{slow}\"]\ntarget = \"slow\"\n",
+            ok = cmds::OK,
+            slow = cmds::sleep(30)
         ),
     )
     .unwrap();
@@ -598,6 +599,26 @@ fn targets_say_what_each_place_has() {
     let o = sb.cmd().args(["mark", "ship", "--failed", "deck offline"]).output().unwrap();
     assert!(o.status.success(), "{o:?}");
     assert_eq!(target("deck", "failed")["failed"], "deck offline");
+    // A mark moves the lamp as a run would.
+    let t = sb.wait_for("ship", &["failed"], 5);
+    assert_eq!(t["message"], "deck offline", "{t}");
+    assert!(sb.cmd().args(["mark", "ship"]).output().unwrap().status.success());
+    sb.wait_for("ship", &["ok"], 5);
+    sb.wait_for("ship", &["idle"], 20);
+    assert!(sb.cmd().args(["mark", "ship", "--failed", "deck offline"]).output().unwrap().status.success());
+    sb.wait_for("ship", &["failed"], 5);
+    // A rerun that is stopped does not undo the failure.
+    sb.run("slow");
+    sb.wait_for("slow", &["building"], 20);
+    assert!(sb.cmd().args(["stop", "slow"]).output().unwrap().status.success());
+    sb.wait_for("slow", &["idle"], 20);
+    assert!(sb.cmd().args(["mark", "slow", "--failed", "asleep"]).output().unwrap().status.success());
+    sb.run("slow");
+    sb.wait_for("slow", &["building"], 20);
+    assert!(sb.cmd().args(["stop", "slow"]).output().unwrap().status.success());
+    sb.wait_for("slow", &["failed"], 20);
+    assert!(sb.cmd().args(["ack", "slow"]).output().unwrap().status.success());
+    assert_eq!(target("slow", "failed")["failed"], "asleep");
     commit("two");
     commit("three");
     let o = sb.cmd().args(["mark", "ship", "--commit", "HEAD~1"]).output().unwrap();
@@ -605,6 +626,17 @@ fn targets_say_what_each_place_has() {
     assert_eq!(target("deck", "behind")["behind"], 1);
     let o = sb.cmd().args(["mark", "ship"]).output().unwrap();
     assert!(o.status.success(), "{o:?}");
+    target("deck", "head");
+    // What is there is not the head when the tree had more than it.
+    std::fs::write(repo.join("f.txt"), "not committed").unwrap();
+    sb.run("ship");
+    let t = target("deck", "head+dirty");
+    assert_eq!(t["dirty"], 1, "{t}");
+    let table = String::from_utf8_lossy(&sb.cmd().arg("where").output().unwrap().stdout).to_string();
+    assert!(table.contains("head+dirty (1 uncommitted") && !table.contains("at head"), "{table}");
+    assert!(sb.cmd().args(["mark", "ship"]).output().unwrap().status.success());
+    target("deck", "head+dirty");
+    assert!(sb.cmd().args(["mark", "ship", "--commit", "HEAD"]).output().unwrap().status.success());
     target("deck", "head");
     let bad = sb.cmd().args(["mark", "ship", "--commit", "nope"]).output().unwrap();
     assert!(!bad.status.success());

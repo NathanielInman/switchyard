@@ -73,6 +73,13 @@ enum Msg {
     Begin(u64, Option<GitRef>),
     /// The installed programs, for the Shelf.
     Tools(Vec<ShelfItem>),
+    /// `yard mark`, with the commit it names.
+    Mark {
+        id: String,
+        failed: Option<String>,
+        git: Result<Option<GitRef>, String>,
+        stream: Stream,
+    },
     /// A watched timer's finished run, with its journal.
     Journal(Box<TimerRun>),
     /// Targets: commits each task's delivered one is behind its repo's head,
@@ -736,6 +743,10 @@ impl Daemon {
                     self.dirty = true;
                 }
                 Msg::Begin(run, git) => self.begin(run, git),
+                Msg::Mark { id, failed, git, mut stream } => {
+                    let reply = self.mark(&id, failed, git);
+                    write_reply(&mut stream, reply);
+                }
                 Msg::Tools(tools) => self.shelf = Some((tools, Instant::now())),
                 Msg::Journal(r) => {
                     self.journals.remove(&r.timer.id());
@@ -1028,7 +1039,18 @@ impl Daemon {
                 self.finished(run, code, oom);
                 Reply::ok()
             }
-            Request::Mark { id, commit, failed } => self.mark(&id, commit, failed),
+            Request::Mark { id, commit, failed } => match self.def(&id).map(|d| d.dir.clone()) {
+                None => Reply::err(format!("no task called {id}")),
+                Some(dir) => {
+                    // Asks git, so not on the event loop.
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let git = marked_commit(&dir, commit.as_deref());
+                        let _ = tx.send(Msg::Mark { id, failed, git, stream });
+                    });
+                    return;
+                }
+            },
             Request::Exec { dir, argv, env, mem, follow } => {
                 let r = self.exec(dir, argv, env, mem, repo.unwrap_or_default(), follow);
                 if let (true, Some(run)) = (follow && r.ok, r.run) {
@@ -1610,8 +1632,13 @@ impl Daemon {
         // The commit comes first, so that no step can move it, and git can
         // take its time: the unit starts when the answer is in.
         let (tx, dir) = (self.tx.clone(), def.dir.clone());
+        // What a place gets has to be known exactly; for the rest the count of
+        // changes the board last read will do.
+        let exact = def.target.is_some();
+        let known = self.git.get(&def.dir).map(|g| g.dirty).unwrap_or(0);
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Begin(run, git_head(&dir)));
+            let git = git_head(&dir).map(|g| GitRef { dirty: if exact { changes(&dir) } else { known }, ..g });
+            let _ = tx.send(Msg::Begin(run, git));
         });
     }
 
@@ -1634,9 +1661,8 @@ impl Daemon {
             self.stopped(&def, rec.restart.take());
             self.drop_exec(&def.id);
         } else {
-            let dirty = self.git.get(&def.dir).map(|g| g.dirty).unwrap_or(0);
             if let Some(m) = self.rt(&def.id).meta.as_mut() {
-                m.git = git.map(|g| GitRef { dirty, ..g });
+                m.git = git;
             }
             self.launch_unit(&def, rec);
         }
@@ -1650,7 +1676,10 @@ impl Daemon {
         // Nothing more off the queue: the next daemon does that.
         let queue = std::mem::take(&mut self.queue);
         for (run, task) in due {
-            let git = self.def(&task).and_then(|d| git_head(&d.dir));
+            let git = self.def(&task).and_then(|d| {
+                let dirty = if d.target.is_some() { changes(&d.dir) } else { 0 };
+                git_head(&d.dir).map(|g| GitRef { dirty, ..g })
+            });
             self.begin(run, git);
         }
         self.queue = queue;
@@ -2035,9 +2064,21 @@ impl Daemon {
         }
     }
 
-    fn git_ref(&self, dir: &Path) -> Option<GitRef> {
-        let dirty = self.git.get(dir).map(|g| g.dirty).unwrap_or(0);
-        git_head(dir).map(|g| GitRef { dirty, ..g })
+    /// What a finished try at a target means for it.
+    fn delivered(&mut self, id: &str, outcome: Outcome, git: Option<&GitRef>, message: Option<&String>, at: f64) {
+        let h = self.history.task(id);
+        match outcome {
+            Outcome::Ok => {
+                h.undelivered = None;
+                if let Some(g) = git {
+                    h.delivered = Some(Delivered { sha: g.sha.clone(), dirty: g.dirty, at });
+                }
+            }
+            Outcome::Failed => h.undelivered = Some(Failure { at, message: message.cloned(), error: None }),
+            _ => return,
+        }
+        self.history_urgent = true;
+        self.refresh_git(true);
     }
 
     /// Loads the last hour of main line runs from the history, so a restarted
@@ -2100,11 +2141,8 @@ impl Daemon {
             log,
             trigger: if m.scheduled { Trigger::Schedule } else { Trigger::Manual },
         };
-        if outcome == Outcome::Ok && def.target.is_some() {
-            if let Some(g) = &rec.git {
-                self.history.task(id).delivered = Some(Delivered { sha: g.sha.clone(), at: t });
-                self.history_dirty = true;
-            }
+        if def.target.is_some() {
+            self.delivered(id, outcome, rec.git.as_ref(), rec.message.as_ref(), t);
         }
         if def.heavy && !rec.steps.is_empty() {
             // A server's record lands when it stops, long after its build.
@@ -2119,28 +2157,21 @@ impl Daemon {
         self.end_run(rec.run, id, def.log.to_string_lossy().to_string(), end);
         self.history_rev += 1;
         self.dirty = true;
-        if def.target.is_some() {
-            self.refresh_git(true);
-        }
     }
 
     /// `yard mark`: a run of `id` that happened elsewhere (a deploy by hand,
-    /// an agent's), written to the history as one: ok at `commit` (head when
-    /// absent), or failed with `failed` as its message.
-    fn mark(&mut self, id: &str, commit: Option<String>, failed: Option<String>) -> Reply {
+    /// an agent's), written to the history as one and settling or lighting the
+    /// lamp as one: ok at the commit in `git`, or failed with `failed` as its
+    /// message.
+    fn mark(&mut self, id: &str, failed: Option<String>, git: Result<Option<GitRef>, String>) -> Reply {
         let Some(def) = self.def(id).cloned() else { return Reply::err(format!("no task called {id}")) };
         if self.rt(id).phase.active() {
             return Reply::err(format!("{id} is running; it records itself"));
         }
-        let mut git = self.git_ref(&def.dir);
-        if let Some(c) = &commit {
-            let Some(sha) = sys::short_sha(&def.dir, c) else {
-                return Reply::err(format!("{c} is not a commit in {}", paths::tilde(&def.dir)));
-            };
-            if let Some(g) = git.as_mut() {
-                g.sha = sha;
-            }
-        }
+        let git = match git {
+            Ok(g) => g,
+            Err(e) => return Reply::err(e),
+        };
         let t = now();
         let outcome = if failed.is_some() { Outcome::Failed } else { Outcome::Ok };
         let run = self.take_run_id();
@@ -2170,16 +2201,22 @@ impl Daemon {
         crate::runlog::append(&rec);
         self.run_hook(&rec, &def.tags, &def.dir);
         self.history_rev += 1;
-        let h = self.history.task(id);
-        h.last = Some(LastRun { outcome, at: t, duration: 0.0, message: failed.clone() });
-        if outcome == Outcome::Ok {
-            if let Some(g) = &git {
-                h.delivered = Some(Delivered { sha: g.sha.clone(), at: t });
+        self.history.task(id).last = Some(LastRun { outcome, at: t, duration: 0.0, message: failed.clone() });
+        if def.target.is_some() {
+            self.delivered(id, outcome, git.as_ref(), failed.as_ref(), t);
+        }
+        match &failed {
+            Some(m) => self.light(id, t, Some(m.clone()), None),
+            None => {
+                self.settle(id);
+                let r = self.rt(id);
+                r.set(Phase::Ok);
+                r.message = None;
+                r.error = None;
             }
         }
-        self.history_dirty = true;
+        self.history_urgent = true;
         self.dirty = true;
-        self.refresh_git(true);
         let sha = git.map(|g| g.sha).unwrap_or_default();
         Reply::msg(match failed {
             Some(m) => format!("{id}: marked failed ({m})"),
@@ -2759,16 +2796,22 @@ impl Daemon {
     fn target_view(&self, id: &str, name: &str) -> TargetView {
         let hist = self.history.tasks.get(id);
         let delivered = hist.and_then(|h| h.delivered.clone());
-        // A failure after the last good run means the place didn't get what was asked for.
-        let failed =
-            hist.and_then(|h| h.last.as_ref()).filter(|l| l.outcome == Outcome::Failed && delivered.as_ref().is_none_or(|d| l.at > d.at));
+        // A failure after the last good run means the place didn't get what
+        // was asked for. (Before it had a place of its own, the last run said.)
+        let last = hist.and_then(|h| h.last.as_ref()).filter(|l| l.outcome == Outcome::Failed);
+        let failed = hist
+            .and_then(|h| h.undelivered.as_ref())
+            .map(|f| (f.message.clone(), f.at))
+            .or_else(|| last.map(|l| (l.message.clone(), l.at)))
+            .filter(|(_, at)| delivered.as_ref().is_none_or(|d| *at > d.at));
         TargetView {
             name: name.to_string(),
             sha: delivered.as_ref().map(|d| d.sha.clone()),
+            dirty: delivered.as_ref().map(|d| d.dirty).unwrap_or(0),
             at: delivered.as_ref().map(|d| d.at),
             behind: self.behind.get(id).copied().flatten(),
-            failed: failed.map(|l| l.message.clone().unwrap_or_else(|| "failed".into())),
-            failed_at: failed.map(|l| l.at),
+            failed: failed.clone().map(|(m, _)| m.unwrap_or_else(|| "failed".into())),
+            failed_at: failed.map(|(_, at)| at),
         }
     }
 
@@ -3398,6 +3441,22 @@ impl Daemon {
             ..TaskDef::adopted(&rec.task, &label, &paths::home(), log, rec.heavy)
         })
     }
+}
+
+/// Uncommitted changes in `dir`.
+fn changes(dir: &Path) -> u32 {
+    sys::git_info(dir).map(|g| g.dirty).unwrap_or(0)
+}
+
+/// What `yard mark` says is there: `commit`, or the head and what is
+/// uncommitted on top of it.
+fn marked_commit(dir: &Path, commit: Option<&str>) -> Result<Option<GitRef>, String> {
+    let head = git_head(dir);
+    let Some(c) = commit else {
+        return Ok(head.map(|g| GitRef { dirty: changes(dir), ..g }));
+    };
+    let sha = sys::short_sha(dir, c).ok_or_else(|| format!("{c} is not a commit in {}", paths::tilde(dir)))?;
+    Ok(head.map(|g| GitRef { sha, ..g }))
 }
 
 /// The commit and branch checked out in `dir`.

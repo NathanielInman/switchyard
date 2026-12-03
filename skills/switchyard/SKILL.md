@@ -129,8 +129,9 @@ Tasks with a `target` say what each place has. To answer "is the deck
 current?" or to catch places up:
 
 1. `yard where --json`: one row per repo, each target with `state` (`head`,
-   `behind`, `failed`, `never`), `sha`, `behind` (commits), `at` and
-   `failed` (the message).
+   `head+dirty`, `behind`, `failed`, `never`), `sha`, `dirty` (uncommitted
+   changes it was built with), `behind` (commits), `at` and `failed` (the
+   message). Only `head` is current.
 2. To catch a place up, `yard run` its task (the `task` field) and poll
    `yard ls --json` as below. A task with `confirm` set waits for the user.
 3. A deploy you did outside Switchyard (a script by hand): record it with

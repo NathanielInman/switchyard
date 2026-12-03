@@ -342,7 +342,7 @@ impl Tile {
             let l = gtk::Label::new(Some(&t.chip()));
             l.add_css_class("badge");
             l.add_css_class("place");
-            l.add_css_class(t.state());
+            l.add_css_class(&t.state().replace('+', "-"));
             l.set_tooltip_text(Some(&t.detail(now)));
             self.places.append(&l);
         }

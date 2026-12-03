@@ -38,9 +38,17 @@ pub struct TaskHist {
     /// mark`) put there.
     #[serde(default)]
     pub delivered: Option<Delivered>,
+    /// For a task with a `target`: the latest try, when it failed. A stopped
+    /// one after it is no news; the next good one ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered: Option<Failure>,
 }
 
-/// A failure nobody has acknowledged.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A failure, and when it was.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Failure {
@@ -53,6 +61,9 @@ pub struct Failure {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Delivered {
     pub sha: String,
+    /// Uncommitted changes in the tree it was built from.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dirty: u32,
     /// Unix seconds.
     pub at: f64,
 }

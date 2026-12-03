@@ -247,7 +247,7 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
 fn place_color(state: &str) -> Color32 {
     match state {
         "failed" => STOP,
-        "behind" => CAUTION,
+        "behind" | "head+dirty" => CAUTION,
         "head" => GO,
         _ => DIM,
     }

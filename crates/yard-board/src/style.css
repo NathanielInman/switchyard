@@ -175,7 +175,7 @@ entry.search:focus-within { border-color: @yard_accent; }
 .tile .badge.ok { color: @yard_go; border-color: alpha(@yard_go, 0.5); }
 /* Targets: what each place has (manifest `target`). */
 .tile .place.head { color: @yard_go; border-color: alpha(@yard_go, 0.5); }
-.tile .place.behind { color: @yard_caution; border-color: alpha(@yard_caution, 0.5); }
+.tile .place.behind, .tile .place.head-dirty { color: @yard_caution; border-color: alpha(@yard_caution, 0.5); }
 .tile .place.failed { color: @yard_stop; border-color: alpha(@yard_stop, 0.5); }
 .tile .place.unknown, .tile .place.never { color: @yard_dim; }
 .tile.target-behind:not(.selected) { border-color: alpha(@yard_caution, 0.7); }

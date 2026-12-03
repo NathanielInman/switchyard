@@ -556,12 +556,15 @@ letters, digits, `-` and `_`, at most 24 characters, and belongs to one task
 (it is not taken from `[defaults]`).
 
 What a place has comes from History. A task's last good run with a target
-records the commit it started on as **delivered**; a later failure is shown
-against it until the next good run. `yard mark <id>` records a run that
-happened outside Switchyard (a deploy by hand, by an agent, from another
-tool) as a History record with `trigger: mark`: ok at the repo's head or at
-`--commit`, or failed with `--failed <reason>` (a handheld that was asleep).
-A running task refuses a mark; it records itself.
+records the commit it started on, and how many uncommitted changes the tree had
+then, as **delivered**; a later failure is shown against it until the next good
+run, whatever happens to its lamp and to runs that are stopped in between.
+`yard mark <id>` records a run that happened outside Switchyard (a deploy by
+hand, by an agent, from another tool) as a History record with `trigger:
+mark`: ok at the repo's head (and what is uncommitted on it) or at `--commit`,
+or failed with `--failed <reason>` (a handheld that was asleep). It moves the
+lamp as a run would: ok settles a red one, a failure lights it, and the hook
+hears of both. A running task refuses a mark; it records itself.
 
 The daemon counts the commits on the repo's head since each delivered one
 (`git rev-list --count <sha>..HEAD`) with its other git reads, every 30
@@ -571,6 +574,7 @@ where` counts fresh each time it runs. A target is then one of:
 | State | Meaning |
 |---|---|
 | `head` | the delivered commit is the repo's head |
+| `head+dirty` | it is, but the tree had uncommitted changes: what is there is no commit's |
 | `behind` | the head has moved on by `behind` commits |
 | `failed` | the latest try failed after the last good one |
 | `never` | nothing delivered yet |
@@ -578,8 +582,8 @@ where` counts fresh each time it runs. A target is then one of:
 
 Each `TaskView` carries its own `target` and `repo_targets`, the targets of
 every task in the same directory. Both boards draw a task's own target as a
-chip along the bottom of its tile ("web ●", "deck 23▼", "deck ✕", a dash
-for nothing yet), with a tooltip naming the commit and its age, and while the task
+chip along the bottom of its tile ("web ●", "web head+dirty", "deck 23▼",
+"deck ✕", a dash for nothing yet), with a tooltip naming the commit and its age, and while the task
 itself is idle the tile's edge takes its state: amber for behind, red for
 failed. A tile without a target shows none, whatever the rest of its repo has.
 `yard where` prints one row per repo and one column per target name;

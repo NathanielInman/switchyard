@@ -581,8 +581,9 @@ pub fn where_(rest: &[String]) -> Result<i32> {
         match t.state {
             "failed" => (format!("failed: {} ({})", v.failed.clone().unwrap_or_default(), when(v.failed_at)), "31"),
             "never" => ("never".into(), "90"),
-            "unknown" => (format!("{} (not in this repo)", v.sha.clone().unwrap_or_default()), "90"),
-            "behind" => (format!("{} behind ({}, {})", v.behind.unwrap_or(0), v.sha.clone().unwrap_or_default(), when(v.at)), "33"),
+            "unknown" => (format!("{} (not in this repo)", v.commit()), "90"),
+            "behind" => (format!("{} behind ({}, {})", v.behind.unwrap_or(0), v.commit(), when(v.at)), "33"),
+            "head+dirty" => (format!("head+dirty ({} uncommitted, {})", v.dirty, when(v.at)), "33"),
             _ => (format!("at head ({})", when(v.at)), "32"),
         }
     };

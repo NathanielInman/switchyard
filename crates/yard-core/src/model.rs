@@ -119,6 +119,9 @@ pub struct TargetView {
     pub name: String,
     /// The commit the last good run (or `yard mark`) started on.
     pub sha: Option<String>,
+    /// Uncommitted changes in the tree it was built from: what is there is no
+    /// commit's.
+    pub dirty: u32,
     /// Unix seconds that run ended.
     pub at: Option<f64>,
     /// Commits on the repo's head since `sha`; None until counted, or when
@@ -131,8 +134,9 @@ pub struct TargetView {
 }
 
 impl TargetView {
-    /// "head", "behind", "failed", "never" or "unknown" (not counted yet, or
-    /// its commit is no longer in the repo): how a chip is drawn.
+    /// "head", "head+dirty" (the head commit and uncommitted changes), "behind",
+    /// "failed", "never" or "unknown" (not counted yet, or its commit is no
+    /// longer in the repo): how a chip is drawn.
     pub fn state(&self) -> &'static str {
         if self.failed.is_some() {
             "failed"
@@ -140,6 +144,7 @@ impl TargetView {
             "never"
         } else {
             match self.behind {
+                Some(0) if self.dirty > 0 => "head+dirty",
                 Some(0) => "head",
                 Some(_) => "behind",
                 None => "unknown",
@@ -147,13 +152,25 @@ impl TargetView {
         }
     }
 
-    /// The chip's words: "web ●", "deck 23▼", "deck ✕", "steam –".
+    /// What is there, as a commit: "abc1234", "abc1234+dirty".
+    pub fn commit(&self) -> String {
+        let sha = self.sha.as_deref().unwrap_or_default();
+        if self.dirty > 0 {
+            format!("{sha}+dirty")
+        } else {
+            sha.to_string()
+        }
+    }
+
+    /// The chip's words: "web ●", "web head+dirty", "deck 23▼", "deck ✕", and a
+    /// dash for nothing yet.
     pub fn chip(&self) -> String {
         match self.state() {
             "failed" => format!("{} ✕", self.name),
             "never" => format!("{} –", self.name),
             "behind" => format!("{} {}▼", self.name, self.behind.unwrap_or(0)),
             "unknown" => format!("{} ?", self.name),
+            "head+dirty" => format!("{} head+dirty", self.name),
             _ => format!("{} ●", self.name),
         }
     }
@@ -161,11 +178,16 @@ impl TargetView {
     /// The chip's tooltip: what is there, and since when.
     pub fn detail(&self, now: f64) -> String {
         let when = |at: Option<f64>| at.map(|a| ago(now - a)).unwrap_or_default();
+        let sha = match self.dirty {
+            0 => self.commit(),
+            1 => format!("{} and 1 uncommitted change", self.sha.as_deref().unwrap_or_default()),
+            n => format!("{} and {n} uncommitted changes", self.sha.as_deref().unwrap_or_default()),
+        };
         let has = match (&self.sha, self.state()) {
             (None, _) => format!("{}: nothing delivered yet", self.name),
-            (Some(sha), "behind") => format!("{}: {sha}, {} commits behind head ({})", self.name, self.behind.unwrap_or(0), when(self.at)),
-            (Some(sha), "unknown") => format!("{}: {sha} ({}), not yet counted against head", self.name, when(self.at)),
-            (Some(sha), _) => format!("{}: {sha} ({})", self.name, when(self.at)),
+            (_, "behind") => format!("{}: {sha}, {} commits behind head ({})", self.name, self.behind.unwrap_or(0), when(self.at)),
+            (_, "unknown") => format!("{}: {sha} ({}), not yet counted against head", self.name, when(self.at)),
+            _ => format!("{}: {sha} ({})", self.name, when(self.at)),
         };
         match &self.failed {
             Some(m) => format!("{has}\nlast try failed: {m} ({})", when(self.failed_at)),
@@ -514,6 +536,7 @@ mod tests {
             behind,
             failed: failed.map(String::from),
             failed_at: Some(10.0),
+            ..Default::default()
         };
         let head = t(Some("abc1234"), Some(0), None);
         let behind = t(Some("abc1234"), Some(23), None);
@@ -529,7 +552,12 @@ mod tests {
         assert!(failed.detail(3600.0).contains("last try failed: deck offline"));
         assert_eq!(TargetView::worst(&[head.clone(), behind.clone()]), "behind");
         assert_eq!(TargetView::worst(&[behind, failed]), "failed");
-        assert_eq!(TargetView::worst(&[head, never]), "");
+        let dirty = TargetView { dirty: 2, ..head.clone() };
+        assert_eq!((dirty.state(), dirty.chip()), ("head+dirty", "deck head+dirty".to_string()));
+        assert!(dirty.detail(3600.0).contains("abc1234 and 2 uncommitted changes"), "{}", dirty.detail(3600.0));
+        let stale = TargetView { dirty: 1, behind: Some(3), ..head.clone() };
+        assert_eq!((stale.state(), stale.commit()), ("behind", "abc1234+dirty".to_string()));
+        assert_eq!(TargetView::worst(&[head, never, dirty]), "");
     }
     use super::*;
 
