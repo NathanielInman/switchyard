@@ -790,6 +790,11 @@ impl Board {
         self.start_ticker();
     }
 
+    /// Before the process exits.
+    pub fn shutdown(&self) {
+        self.outside.shutdown();
+    }
+
     fn hide(self: &Rc<Self>) {
         if !self.visible.get() {
             return;

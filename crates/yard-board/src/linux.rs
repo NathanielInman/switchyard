@@ -95,6 +95,16 @@ pub fn main() -> glib::ExitCode {
         };
         let board = Board::new(app, tx.clone());
         std::mem::forget(app.hold());
+        // Stopped while open (a logout, an upgrade), the board takes its
+        // mouse binds back out of Hyprland before it goes.
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            let (board, app) = (board.clone(), app.clone());
+            glib_unix::unix_signal_add_local(signal, move || {
+                board.shutdown();
+                app.quit();
+                glib::ControlFlow::Break
+            });
+        }
         std::thread::spawn(move || connection(tx));
         glib::spawn_future_local(async move {
             let _drawers = drawers;
