@@ -142,7 +142,10 @@ run = "{beat}"
         self.daemon = Some(child);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
-            if self.cmd().arg("status").output().is_ok_and(|o| o.status.success()) {
+            // Not `yard status`, which would start a daemon of its own.
+            if self.request(r#"{"cmd":"ping"}"#).is_some_and(|r| r.contains("\"ok\":true")) {
+                let gone = self.daemon.as_mut().unwrap().try_wait().unwrap();
+                assert!(gone.is_none(), "another daemon answered: {gone:?}");
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
