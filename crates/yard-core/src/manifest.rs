@@ -745,13 +745,16 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
 
 /// Parses one manifest file's text.
 pub fn parse_manifest(text: &str, source: &Path, origin: Origin, log_dir: &Path, problems: &mut Vec<Problem>) -> Vec<TaskDef> {
-    let raw: RawManifest = match toml::from_str(text) {
-        Ok(r) => r,
+    match toml::from_str(text) {
+        Ok(raw) => resolve_all(raw, source, origin, log_dir, problems),
         Err(e) => {
             problems.push(Problem { file: paths::tilde(source), message: e.to_string().trim().to_string() });
-            return vec![];
+            vec![]
         }
-    };
+    }
+}
+
+fn resolve_all(raw: RawManifest, source: &Path, origin: Origin, log_dir: &Path, problems: &mut Vec<Problem>) -> Vec<TaskDef> {
     let base = source.parent().unwrap_or(Path::new("/"));
     let ctx = Ctx { base, source, origin, log_dir };
     let defaults = raw.defaults.unwrap_or_default();
@@ -901,17 +904,79 @@ pub fn fingerprint(cfg: &Config) -> Fingerprint {
     fp
 }
 
+/// The text each config file and manifest had when it last parsed. A file that
+/// is half saved or has a slip in it counts as it was until it parses again;
+/// only one that is gone is gone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastGood {
+    texts: BTreeMap<String, String>,
+    #[serde(skip)]
+    changed: bool,
+}
+
+impl LastGood {
+    /// Reads and parses a file: what it says, or said when it last parsed, and
+    /// why it cannot be read now. Both are none for a file that is not there.
+    pub fn read<T>(&mut self, path: &Path, parse: impl Fn(&str) -> Result<T, String>) -> (Option<T>, Option<String>) {
+        let key = path.to_string_lossy().to_string();
+        let why = match std::fs::read_to_string(path) {
+            Ok(text) => match parse(&text) {
+                Ok(v) => {
+                    if self.texts.get(&key) != Some(&text) {
+                        self.texts.insert(key, text);
+                        self.changed = true;
+                    }
+                    return (Some(v), None);
+                }
+                Err(e) => e,
+            },
+            // A link whose target is away for a moment is not a file deleted.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
+                self.changed |= self.texts.remove(&key).is_some();
+                return (None, None);
+            }
+            Err(e) => e.to_string(),
+        };
+        match self.texts.get(&key).and_then(|t| parse(t).ok()) {
+            Some(v) => (Some(v), Some(format!("{why}\n(until it parses, the last version that did counts)"))),
+            None => (None, Some(why)),
+        }
+    }
+
+    /// True once after something changed.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+}
+
 pub struct Discovery {
     pub tasks: Vec<TaskDef>,
     pub problems: Vec<Problem>,
+    /// Every file was read as it is and no task in one was left out: what is
+    /// not in `tasks` does not exist.
+    pub clean: bool,
 }
 
 /// Loads every task. Repo manifests first, then scripts, then overlays; a
 /// later definition of the same id replaces the earlier one with a note.
-pub fn discover(cfg: &Config) -> Discovery {
+pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
     let log_dir = cfg.log_dir();
     let mut problems = vec![];
     let mut tasks: Vec<TaskDef> = vec![];
+    let mut clean = true;
+    let mut manifest = |f: &Path, origin: Origin, problems: &mut Vec<Problem>| -> Vec<TaskDef> {
+        let (raw, why) = good.read(f, |t| toml::from_str::<RawManifest>(t).map_err(|e| e.to_string().trim().to_string()));
+        if let Some(message) = why {
+            clean = false;
+            problems.push(Problem { file: paths::tilde(f), message });
+        }
+        let Some(raw) = raw else { return vec![] };
+        let said = raw.task.len();
+        let found = resolve_all(raw, f, origin, &log_dir, problems);
+        clean &= found.len() == said;
+        found
+    };
     let push = |t: TaskDef, tasks: &mut Vec<TaskDef>, problems: &mut Vec<Problem>| {
         if let Some(i) = tasks.iter().position(|x| x.id == t.id) {
             problems.push(Problem {
@@ -924,11 +989,8 @@ pub fn discover(cfg: &Config) -> Discovery {
         }
     };
     for d in cfg.scan_dirs() {
-        let f = d.join(MANIFEST_NAME);
-        if let Ok(text) = std::fs::read_to_string(&f) {
-            for t in parse_manifest(&text, &f, Origin::Repo, &log_dir, &mut problems) {
-                push(t, &mut tasks, &mut problems);
-            }
+        for t in manifest(&d.join(MANIFEST_NAME), Origin::Repo, &mut problems) {
+            push(t, &mut tasks, &mut problems);
         }
     }
     for f in script_files(cfg) {
@@ -943,13 +1005,11 @@ pub fn discover(cfg: &Config) -> Discovery {
         }
     }
     for f in overlay_files() {
-        if let Ok(text) = std::fs::read_to_string(&f) {
-            for t in parse_manifest(&text, &f, Origin::Overlay, &log_dir, &mut problems) {
-                push(t, &mut tasks, &mut problems);
-            }
+        for t in manifest(&f, Origin::Overlay, &mut problems) {
+            push(t, &mut tasks, &mut problems);
         }
     }
-    Discovery { tasks, problems }
+    Discovery { tasks, problems, clean }
 }
 
 #[cfg(test)]
@@ -1156,6 +1216,43 @@ mod tests {
         assert!(m.schedule.is_none());
         assert!(m.catch_up);
         assert!(t.iter().find(|t| t.id == "typo").unwrap().schedule.is_none());
+    }
+
+    #[test]
+    fn a_broken_file_counts_as_it_was() {
+        let d = std::env::temp_dir().join(format!("yard-good-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.toml");
+        let parse = |t: &str| toml::from_str::<RawManifest>(t).map(|m| m.task.len()).map_err(|e| e.to_string());
+        let mut good = LastGood::default();
+        assert_eq!(good.read(&f, parse), (None, None));
+        std::fs::write(&f, "[task.oops").unwrap();
+        let (n, why) = good.read(&f, parse);
+        assert!(n.is_none() && why.is_some());
+        std::fs::write(&f, "[task.a]\nrun = 'x'").unwrap();
+        assert_eq!(good.read(&f, parse), (Some(1), None));
+        assert!(good.take_changed() && !good.take_changed());
+        // Also for the next daemon.
+        let mut good: LastGood = serde_json::from_str(&serde_json::to_string(&good).unwrap()).unwrap();
+        for broken in [&b"[task.a]\nrun = 'x"[..], b"\xff\xfe"] {
+            std::fs::write(&f, broken).unwrap();
+            let (n, why) = good.read(&f, parse);
+            assert_eq!(n, Some(1));
+            assert!(why.unwrap().contains("the last version that did"));
+        }
+        #[cfg(unix)]
+        {
+            // A link whose target is away for a moment.
+            std::fs::remove_file(&f).unwrap();
+            std::os::unix::fs::symlink(d.join("gone.toml"), &f).unwrap();
+            assert_eq!(good.read(&f, parse).0, Some(1));
+        }
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(good.read(&f, parse), (None, None));
+        std::fs::write(&f, "nope").unwrap();
+        assert_eq!(good.read(&f, parse).0, None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

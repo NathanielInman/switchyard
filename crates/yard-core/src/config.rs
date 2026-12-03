@@ -232,6 +232,16 @@ impl Config {
         Self::load_from(&paths::config_file())
     }
 
+    /// As [`Config::load`], for a daemon that remembers the last version that
+    /// parsed. False when there is none to go by: what comes back is made up.
+    pub fn load_good(good: &mut crate::manifest::LastGood) -> (Config, Vec<Problem>, bool) {
+        let path = paths::config_file();
+        let (cfg, why) = good.read(&path, |t| toml::from_str::<Config>(t).map_err(|e| e.to_string().trim().to_string()));
+        let known = cfg.is_some() || why.is_none();
+        let problems = why.into_iter().map(|message| Problem { file: paths::tilde(&path), message }).collect();
+        (cfg.unwrap_or_default(), problems, known)
+    }
+
     pub fn load_from(path: &std::path::Path) -> (Config, Vec<Problem>) {
         match std::fs::read_to_string(path) {
             Err(_) => (Config::default(), vec![]),

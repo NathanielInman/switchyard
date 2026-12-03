@@ -18,7 +18,7 @@ use yard_core::config::{Config, TimerConfig};
 use yard_core::errors::{failing_section, find_first_error, ErrorHit};
 use yard_core::history::{GitRef, RunRecord, StepTime, Trigger};
 use yard_core::inspect::{InspectionData, Signals, Status};
-use yard_core::manifest::{self, Confirm, NotifyMode, Rerun, Step, TaskDef};
+use yard_core::manifest::{self, Confirm, LastGood, NotifyMode, Rerun, Step, TaskDef};
 use yard_core::model::*;
 use yard_core::paths;
 use yard_core::protocol::*;
@@ -143,6 +143,8 @@ struct Pending {
     run: Option<u64>,
     /// Its caller follows it: without one it has no reason to start.
     followed: bool,
+    /// The booking it keeps, which stays until the run is on its way.
+    booked: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +254,7 @@ struct RunMeta {
     variant: Option<String>,
     git: Option<GitRef>,
     scheduled: bool,
+    booked: Option<f64>,
 }
 
 impl RunMeta {
@@ -288,6 +291,13 @@ pub struct Daemon {
     tasks: Vec<TaskDef>,
     problems: Vec<Problem>,
     fp: manifest::Fingerprint,
+    /// A change seen on the last look: loaded once it looks the same again, so
+    /// a file is not read while it is being written.
+    settling: Option<manifest::Fingerprint>,
+    /// What each file said when it last parsed.
+    good: LastGood,
+    /// Every file was read as it is: a task that is not known is gone.
+    clean: bool,
     rt: HashMap<String, TaskRt>,
     runs: BTreeMap<u64, RunRec>,
     next_run: u64,
@@ -400,7 +410,7 @@ pub fn run() -> Result<()> {
     }
 
     let mut d = Daemon::new(tx);
-    d.reload(true);
+    d.reload();
     d.adopt();
     d.seed_line();
     eprintln!("switchyard: {} tasks, {} backend, {}", d.tasks.len(), d.sup.name(), yard_core::transport::endpoint().display());
@@ -665,17 +675,20 @@ fn read_tail(path: &Path, max: u64) -> String {
 
 impl Daemon {
     fn new(tx: Sender<Msg>) -> Daemon {
-        let (cfg, problems) = Config::load();
+        let good: LastGood = load_json(&good_file()).unwrap_or_default();
         let (history, bad_state) = History::load(&paths::state_file());
         Daemon {
             tx,
             sup: supervise::pick(),
             exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yard")),
             shell: vec![],
-            cfg,
+            cfg: Config::default(),
             tasks: vec![],
-            problems,
+            problems: vec![],
             fp: vec![],
+            settling: None,
+            good,
+            clean: false,
             rt: HashMap::new(),
             runs: BTreeMap::new(),
             next_run: first_run_id(now()),
@@ -793,13 +806,22 @@ impl Daemon {
 
     // ----------------------------------------------------------- loading
 
-    fn reload(&mut self, force: bool) {
-        let (cfg, cfg_problems) = Config::load();
-        let fp = manifest::fingerprint(&cfg);
-        if !force && fp == self.fp {
-            return;
+    /// Loads what changed, once it has stopped changing.
+    fn reload_changed(&mut self) {
+        let fp = manifest::fingerprint(&self.cfg);
+        if fp == self.fp {
+            self.settling = None;
+        } else if self.settling.as_ref() == Some(&fp) {
+            self.reload();
+        } else {
+            self.settling = Some(fp);
         }
-        self.fp = fp;
+    }
+
+    fn reload(&mut self) {
+        let (cfg, cfg_problems, known) = Config::load_good(&mut self.good);
+        self.settling = None;
+        self.fp = manifest::fingerprint(&cfg);
         let inspection_changed = self.cfg.inspection != cfg.inspection;
         self.cfg = cfg;
         if inspection_changed {
@@ -807,7 +829,12 @@ impl Daemon {
             self.insp = Insp { cache, ..Default::default() };
             self.insp.loaded = !self.insp.cache.is_empty();
         }
-        let found = manifest::discover(&self.cfg);
+        let found = manifest::discover(&self.cfg, &mut self.good);
+        self.clean = known && cfg_problems.is_empty() && found.clean;
+        if self.good.take_changed() {
+            let _ = std::fs::create_dir_all(paths::state_dir());
+            save_json(&good_file(), &self.good);
+        }
         let mut tasks = found.tasks;
         // A task that disappears while it runs stays until it finishes.
         for t in &self.tasks {
@@ -968,7 +995,7 @@ impl Daemon {
                 return;
             }
             Request::Reload => {
-                self.reload(true);
+                self.reload();
                 Reply::msg(format!("{} tasks, {} problems", self.tasks.len(), self.problems.len()))
             }
             Request::Star { id, param, value, starred } => {
@@ -1667,6 +1694,7 @@ impl Daemon {
                 variant: variant.as_ref().map(|v| v.name.clone()),
                 mem_cap,
                 scheduled: p.scheduled,
+                booked: p.booked,
                 ..Default::default()
             });
         }
@@ -1809,7 +1837,24 @@ impl Daemon {
         self.show_phase(&def.id, &rec);
         self.runs.insert(rec.id, rec);
         self.save_runs();
+        self.keep_booking(&def.id);
         self.dirty = true;
+    }
+
+    /// The run in flight is the one that was booked: the booking is kept, in
+    /// the other sense of the word, and goes.
+    fn keep_booking(&mut self, id: &str) {
+        if let Some(at) = self.rt.get(id).and_then(|r| r.meta.as_ref()?.booked) {
+            self.unbook(id, at);
+        }
+    }
+
+    fn unbook(&mut self, id: &str, at: f64) {
+        if self.history.later.get(id).is_some_and(|l| l.at == at) {
+            self.history.later.remove(id);
+            self.history_urgent = true;
+            self.dirty = true;
+        }
     }
 
     fn stop(&mut self, id: &str) -> Reply {
@@ -1849,10 +1894,14 @@ impl Daemon {
                 let run = self.rt(id).run;
                 if let Some(rec) = run.and_then(|r| self.runs.get_mut(&r)) {
                     rec.stopping = true;
-                    rec.restart = None;
+                    let called_off = rec.restart.take().and_then(|p| p.booked);
                     if rec.starting.is_none() {
                         let h = rec.handle.clone();
                         self.sup.stop(&h);
+                    }
+                    // The restart that was to be the booked run.
+                    if let Some(at) = called_off {
+                        self.unbook(id, at);
                     }
                 }
                 Reply::msg(format!("stopping {label}"))
@@ -2003,6 +2052,7 @@ impl Daemon {
     fn stopped(&mut self, def: &TaskDef, restart: Option<Pending>) {
         self.rt(&def.id).clear_live();
         self.rest(&def.id);
+        self.keep_booking(&def.id);
         self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Stopped, at: now(), duration: 0.0, message: None });
         self.history_dirty = true;
         self.write_record(&def.id, Outcome::Stopped, 0, None, None);
@@ -2047,6 +2097,8 @@ impl Daemon {
         let label = self.def(id).map(|d| d.label.clone()).unwrap_or_else(|| id.to_string());
         let notify = self.def(id).map(|d| d.notify != NotifyMode::Never).unwrap_or(true);
         self.rt(id).clear_live();
+        // It could not be, but it was tried, and the lamp says so.
+        self.keep_booking(id);
         self.light(id, now(), Some(message.clone()), None);
         let stats = self.stats_of(id);
         self.history.task(&stats).last =
@@ -2360,8 +2412,8 @@ impl Daemon {
         if !self.queue.is_empty() && self.mainline.len() < self.cfg.mainline.max_jobs.max(1) {
             self.schedule();
         }
-        if self.ticks.is_multiple_of(3) {
-            self.reload(false);
+        if self.ticks.is_multiple_of(3) || self.settling.is_some() {
+            self.reload_changed();
         }
         if self.board_visible && self.git_at.is_none_or(|g| g.elapsed() > Duration::from_secs(30)) {
             self.refresh_git(false);
@@ -2452,24 +2504,48 @@ impl Daemon {
             let _ = self.request_run(&id, Pending { scheduled: true, ..Default::default() });
         }
         // One-off runs. One that finds its task building or queued waits for
-        // the next tick; a running one restarts, as a click would.
-        let due: Vec<String> = self.history.later.iter().filter(|(_, l)| t >= l.at).map(|(id, _)| id.clone()).collect();
-        for id in due {
-            if self.def(&id).is_none() {
-                eprintln!("switchyard: {id}: dropped its one-off run, the task is gone");
-                self.history.later.remove(&id);
-                self.history_dirty = true;
+        // the next tick; a running one restarts, as a click would, unless a
+        // click would do nothing (`rerun = "ignore"`): then it waits too.
+        let due: Vec<(String, Later)> =
+            self.history.later.iter().filter(|(_, l)| t >= l.at).map(|(id, l)| (id.clone(), l.clone())).collect();
+        for (id, l) in due {
+            let Some(def) = self.def(&id) else {
+                // Its file may only be half saved.
+                if self.clean {
+                    self.lost_booking(&id, &l, "its task is gone");
+                }
+                continue;
+            };
+            let ignores = def.rerun == Rerun::Ignore;
+            let under_way = self.runs.values().any(|r| r.task == id && (r.starting.is_some() || r.stopping));
+            let phase = self.rt(&id).phase;
+            if under_way || matches!(phase, Phase::Building | Phase::Queued | Phase::Waiting) || (phase == Phase::Running && ignores) {
                 continue;
             }
-            if matches!(self.rt(&id).phase, Phase::Building | Phase::Queued | Phase::Waiting) {
-                continue;
-            }
-            let Some(l) = self.history.later.remove(&id) else { continue };
-            self.history_dirty = true;
+            let p = Pending {
+                params: l.params.clone(),
+                variant: l.variant.clone(),
+                clean: l.clean,
+                scheduled: true,
+                booked: Some(l.at),
+                ..Default::default()
+            };
             self.dirty = true;
-            let _ = self
-                .request_run(&id, Pending { params: l.params, variant: l.variant, clean: l.clean, scheduled: true, ..Default::default() });
+            let r = self.request_run(&id, p);
+            if let Some(e) = r.error {
+                self.lost_booking(&id, &l, &e);
+            } else if self.queue.contains(&id) {
+                // On disk with the queue from here on.
+                self.save_queue();
+                self.unbook(&id, l.at);
+            }
         }
+    }
+
+    /// A booking that can never be kept.
+    fn lost_booking(&mut self, id: &str, l: &Later, why: &str) {
+        eprintln!("switchyard: {id}: dropped its one-off run at {}: {why}", local_time(l.at));
+        self.unbook(id, l.at);
     }
 
     // ----------------------------------------------------------- watched timers
@@ -3437,6 +3513,8 @@ impl Daemon {
                 RunPhase::Build => Phase::Building,
                 RunPhase::Launch => Phase::Running,
             };
+            // The daemon may have gone between starting it and saying so.
+            self.keep_booking(&rec.task);
             if rec.heavy && rec.phase == RunPhase::Build && !self.mainline.contains(&rec.task) {
                 self.mainline.push(rec.task.clone());
             }
@@ -3462,6 +3540,9 @@ impl Daemon {
             if let (true, Some(run)) = (q.pending.followed, q.pending.run) {
                 // Its caller is on its way back.
                 self.lost.insert(run, Instant::now());
+            }
+            if let Some(at) = q.pending.booked {
+                self.unbook(&q.task, at);
             }
             let r = self.rt(&q.task);
             r.set(Phase::Queued);
@@ -3543,6 +3624,12 @@ fn git_head(dir: &Path) -> Option<GitRef> {
 
 fn active_file() -> PathBuf {
     paths::runs_dir().join("active.json")
+}
+
+/// What each config file and manifest said when it last parsed. They may hold
+/// secrets in their `env`, so it is private.
+fn good_file() -> PathBuf {
+    paths::state_dir().join("last-good.json")
 }
 
 fn queue_file() -> PathBuf {

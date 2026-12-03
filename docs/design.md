@@ -293,8 +293,12 @@ time; a new one replaces it, and `yard stop <id>` cancels it while the task is
 not running. Bookings live in `state.json`, so they survive a restart, and one
 that falls due while the daemon is down runs as soon as it is back, however
 late: someone asked for it. At its time the run starts like a click with the
-booked params and variant; a task still building or queued then gets it on the
-next tick, and a running one restarts. It counts as scheduled (quiet on
+booked params and variant; a task still building or queued then gets it when
+that is over, a running one restarts, and one with `rerun = "ignore"` gets it
+when its run has ended. The booking stays until the run has started or is in
+the queue file, so a daemon killed in between starts it again. It is dropped
+only when its task is gone, which a file that does not parse does not mean. It
+counts as scheduled (quiet on
 success, `trigger: schedule` in History), and the tile reads "next 18:00 once"
 until then.
 
@@ -752,6 +756,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
 | `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged. Written whole, at once for results and choices and within seconds for the rest. |
 | `~/.local/state/switchyard/state.json.bad` | One that could not be read, kept when the daemon started empty instead (then `.bad.2` and so on). A problem on the board until it is gone. |
+| `~/.local/state/switchyard/last-good.json` | What the config and each manifest said when it last parsed. Mode 0600. |
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |
 | `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
@@ -932,6 +937,16 @@ Commands may use `{param}` placeholders and these environment variables:
 `[defaults]` passes every key on to the file's tasks except `pin` and
 `schedule`, which belong to one task each: a shared time would start the
 whole file at once.
+
+### A file that does not parse
+
+The daemon looks at the config, the manifests and the scripts every three
+seconds and loads a change once it looks the same a second later, so a save in
+progress is not read halfway. A config or manifest that does not parse (or
+cannot be read, or is a link whose target is away) is a problem on the board,
+and until it does the last version that did counts: its tasks, schedules,
+hooks, timers and tabs go on, also after a restart (`last-good.json`). Only a
+file that is gone takes its tasks with it. `yard reload` looks at once.
 
 ### Guarded tasks
 

@@ -831,6 +831,162 @@ fn an_isolated_yard_never_sets_up_or_takes_down_the_installed_one() {
     assert!(!sb.root.join("xdg").exists());
 }
 
+/// A one-off `id` booked `when`, without asking how it went.
+fn book(sb: &Sandbox, id: &str, when: &str) {
+    let o = sb.cmd().args(["run", id, "--at", when]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+}
+
+/// Outcomes of `id`'s runs, oldest first.
+fn outcomes(sb: &Sandbox, id: &str) -> Vec<String> {
+    let o = sb.cmd().args(["history", id, "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&o.stdout).unwrap();
+    h["records"].as_array().unwrap().iter().map(|r| r["outcome"].as_str().unwrap_or("").to_string()).collect()
+}
+
+fn until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(secs), "{what} never happened");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+#[test]
+fn a_half_saved_file_takes_nothing_with_it() {
+    let mut sb = Sandbox::new("half-saved");
+    let overlay = sb.root.join("config/tasks.d/e2e.toml");
+    let config = sb.root.join("config/config.toml");
+    let (good_overlay, good_config) = (std::fs::read_to_string(&overlay).unwrap(), std::fs::read_to_string(&config).unwrap());
+    let reload = |sb: &Sandbox| {
+        sb.cmd().arg("reload").output().unwrap();
+    };
+    sb.run("bad");
+    sb.wait_for("bad", &["failed"], 30);
+    book(&sb, "good", "in 2s");
+    book(&sb, "heavy-a", "in 1h");
+    // Both are broken, one like a save in progress and one like a slip.
+    let half = good_overlay.split_once("[task.server]").unwrap().0;
+    std::fs::write(&overlay, format!("{half}[task.ser")).unwrap();
+    std::fs::write(&config, good_config.replace("ok_flash", "ok_falsh")).unwrap();
+    reload(&sb);
+    let o = sb.cmd().arg("ls").output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(err.contains("ok_falsh") && err.matches("the last version that did counts").count() == 2, "{err}");
+    assert_eq!(sb.task("bad")["phase"], "failed");
+    // A due booking runs all the same, and one further off stays.
+    until("the booked run", 30, || outcomes(&sb, "good") == ["ok"]);
+    assert!(sb.task("heavy-a")["next_label"].as_str().unwrap_or("").ends_with("once"));
+    // So it does for a daemon that starts on them.
+    sb.stop_daemon();
+    sb.start();
+    assert_eq!(sb.task("bad")["phase"], "failed");
+    assert!(sb.task("heavy-a")["next_label"].as_str().unwrap_or("").ends_with("once"));
+    // One that knows no last version of them keeps the booking for later.
+    sb.stop_daemon();
+    std::fs::remove_file(sb.root.join("state/last-good.json")).unwrap();
+    let state = sb.root.join("state/state.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    v["later"]["heavy-a"]["at"] = serde_json::json!(1000);
+    std::fs::write(&state, v.to_string()).unwrap();
+    sb.start();
+    assert_eq!(sb.task("heavy-a"), Value::Null);
+    std::thread::sleep(Duration::from_secs(3));
+    std::fs::write(&overlay, &good_overlay).unwrap();
+    std::fs::write(&config, &good_config).unwrap();
+    reload(&sb);
+    until("the kept booking", 30, || outcomes(&sb, "heavy-a") == ["ok"]);
+    // A file that is whole and has no such task is another matter.
+    book(&sb, "light-b", "in 2s");
+    std::fs::write(&overlay, good_overlay.replace("[task.light-b]", "[task.light-c]")).unwrap();
+    reload(&sb);
+    std::thread::sleep(Duration::from_secs(4));
+    std::fs::write(&overlay, &good_overlay).unwrap();
+    reload(&sb);
+    assert!(sb.task("light-b")["next_run"].is_null(), "{}", sb.task("light-b"));
+}
+
+#[test]
+fn a_file_is_read_once_it_stopped_changing() {
+    let sb = Sandbox::new("settle");
+    let overlay = sb.root.join("config/tasks.d/e2e.toml");
+    let text = std::fs::read_to_string(&overlay).unwrap();
+    // An editor that truncates and takes a while: no tile blinks.
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let editor = {
+        let (busy, overlay, text) = (busy.clone(), overlay.clone(), text.clone());
+        std::thread::spawn(move || {
+            while busy.load(std::sync::atomic::Ordering::SeqCst) {
+                for (t, ms) in [("", 150), (text.as_str(), 30)] {
+                    std::fs::write(&overlay, t).unwrap();
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+        })
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(sb.task("good")["id"], "good", "after {:?}", start.elapsed());
+    }
+    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    editor.join().unwrap();
+    std::fs::write(&overlay, text + "\n[task.added]\nsteps = [\"true\"]\n").unwrap();
+    until("the new tile", 15, || sb.task("added")["id"] == "added");
+}
+
+#[test]
+fn a_booking_waits_for_a_task_that_ignores_reruns() {
+    let sb = Sandbox::new("rerun-ignore");
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/app.toml"),
+        format!("[task.app]\ndir = \"{work}\"\nrerun = \"ignore\"\nnotify = \"never\"\nrun = {}\n", toml_str(&cmds::sleep(4))),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    sb.run("app");
+    sb.wait_for("app", &["running"], 30);
+    book(&sb, "app", "in 1s");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(outcomes(&sb, "app").len(), 0, "the run in flight was not left alone");
+    assert!(sb.task("app")["next_label"].as_str().unwrap_or("").ends_with("once"), "{}", sb.task("app"));
+    until("the booked run", 40, || outcomes(&sb, "app") == ["ok", "ok"]);
+    assert!(sb.task("app")["next_run"].is_null());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_booking_outlives_a_daemon_killed_while_it_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sb = Sandbox::new("booked-kill");
+    sb.stop_daemon();
+    let bin = sb.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let f = bin.join("git");
+    std::fs::write(&f, "#!/bin/sh\ncase \"$*\" in *'log -1'*) sleep 2;; esac; exit 1\n").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sb.path = Some(format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    sb.start();
+    // Asked for, and no unit yet: it is neither running nor queued anywhere.
+    book(&sb, "good", "in 1s");
+    sb.wait_for("good", &["building"], 20);
+    sb.kill_daemon();
+    sb.start();
+    until("the booked run", 30, || outcomes(&sb, "good") == ["ok"]);
+    // Queued, which is on disk: once is enough.
+    sb.run("heavy-a");
+    sb.wait_for("heavy-a", &["building"], 20);
+    book(&sb, "heavy-b", "in 1s");
+    sb.wait_for("heavy-b", &["queued"], 20);
+    sb.kill_daemon();
+    sb.start();
+    until("the queued booked run", 40, || outcomes(&sb, "heavy-b") == ["ok"]);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(outcomes(&sb, "heavy-b"), ["ok"]);
+    assert_eq!(outcomes(&sb, "good"), ["ok"]);
+}
+
 #[test]
 fn a_guarded_task_runs_only_when_confirmed() {
     let mut sb = Sandbox::new("confirm");
@@ -1450,7 +1606,10 @@ fn a_broken_config_at_start_keeps_what_runs_and_waits() {
     let good = std::fs::read_to_string(&overlay).unwrap();
     std::fs::write(&overlay, "[task.oops\n").unwrap();
     sb.start();
-    assert_eq!(sb.task("good"), Value::Null, "the overlay still parses");
+    // The last version that parsed counts, and the board says so.
+    assert_eq!(sb.task("good")["phase"], "idle");
+    let o = sb.cmd().arg("ls").output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("the last version that did counts"), "{o:?}");
     assert_eq!(sb.task("server")["phase"], "running");
     assert_eq!(sb.task("light-a")["phase"], "building");
     assert_eq!(sb.task("heavy-b")["phase"], "queued");
