@@ -20,7 +20,10 @@ fn load(path: &str, phase: &str) -> Result<RunSpec> {
     let spec: RunSpec = serde_json::from_str(&text)?;
     #[cfg(windows)]
     crate::supervise::job::hold(&crate::spec::unit_name(&spec.task, spec.run, phase));
-    if spec.env_file {
+    // A run that began under a daemon from before these files has a spec that
+    // does not mention one; its launch under this daemon comes with it.
+    let env_file = crate::spec::env_file(spec.run, phase);
+    if spec.env_file || Path::new(path).with_file_name(env_file.file_name().unwrap_or_default()).exists() {
         match crate::spec::take_env(Path::new(path), spec.run, phase) {
             Ok(env) => env.iter().filter(|(k, v)| crate::spec::env_ok(k, v)).for_each(|(k, v)| std::env::set_var(k, v)),
             Err(e) => {
