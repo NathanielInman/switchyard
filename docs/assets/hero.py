@@ -4,9 +4,9 @@
 A 14 second loop under the floating Platform bar. The signal says two things are building. A click
 springs the board out of it: storefront finishes on the main line and
 android takes its place, ledger-api fails, a click on its tile opens the log
-on the TypeScript error (the board grows to fit it), and the error is copied.
-A click outside closes the board with the signal still red, and a
-right-click on the signal acknowledges the failure.
+on the TypeScript error (the board grows to fit it), which acknowledges the
+failure: the signal goes back to amber. The error is copied, and a click
+outside closes the board.
 
 The board is drawn by the board_* functions below in its own coordinates
 (the top-left of the panel) at its real size, with no bar or desktop state,
@@ -48,7 +48,7 @@ CLICK_TILE = 7.0
 CLICK_COPY = 9.2
 TOAST_END = 10.6
 CLICK_OUT, CLOSED = 11.0, 11.45
-ACK = 12.2
+ACK = CLICK_TILE + 0.2  # opening its log says you have seen it
 RESET = 13.4
 
 
@@ -117,7 +117,7 @@ LOG_ACTIONS_Y = LOG_WELL_Y + LOG_WELL_H + 8
 BH_LOG = LOG_ACTIONS_Y + 24 + 10 + 31  # actions, spacing, footer; no Recent
 GROW = BH_LOG - BH_GRID  # the log page is taller, and the panel grows upward
 
-LOG_ACTIONS = ["y  copy error", "e  open :212", "r  run again", "f  follow", "a  acknowledge", "esc  back"]
+LOG_ACTIONS = ["y  copy error", "e  open :212", "r  run again", "f  follow", "esc  back"]
 
 
 def action_x():
@@ -416,8 +416,8 @@ ALT = (
     "springs the board out of it: Projects, Deploys, Desk, History, Inspection and Shelf tabs, the main line with its "
     "memory gauge, and eight tiles. storefront finishes on the main line "
     "and android takes its place, then ledger-api fails and the signal turns red. A click on its tile opens the log "
-    "on the TypeScript error, and y copies it with context. The board closes with the signal still red until a "
-    "right-click acknowledges the failure."
+    "on the TypeScript error, which acknowledges the failure: the signal is amber again. The error is copied with "
+    "its context and the board closes."
 )
 
 add(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{FONT}" xml:space="preserve" role="img" aria-label="{esc(ALT)}">')
@@ -633,10 +633,8 @@ for yy in (BAR_Y, BAR_Y + BAR_H - 1):
     add(f'<rect x="{lamps_x - COUNT_W + 8:.1f}" y="{yy}" width="{COUNT_W + 4:.1f}" height="1" fill="{PILL_LINE}"/>')
 add("</g>")
 
-# Hover under the signal while the cursor is on it (wide on open, narrow on
-# the right-click).
+# Hover under the signal while the cursor is on it.
 hover(sig_x - COUNT_W, MOD + COUNT_W, [(CLICK_SIG - 0.15, 2.4)])
-hover(sig_x, MOD, [(ACK - 0.15, ACK + 0.6)])
 
 # Switchyard's signal. Amber "2" while two build, red alone once ledger-api
 # fails, amber again once the failure is acknowledged.
@@ -792,7 +790,7 @@ add("</g></g>")
 tile_cx, tile_cy = BX + BOARD_SPOTS["tile:ledger-api"][0], BY + BOARD_SPOTS["tile:ledger-api"][1]
 copy_cx, copy_cy = BX + action_x()[0][0] + action_x()[0][1] - 16, BY - GROW + BOARD_SPOTS["copy"][1]
 OUT_X, OUT_Y = 120, 470
-clicks = [(CLICK_SIG, SIG_CX_WIDE, CY), (CLICK_TILE, tile_cx, tile_cy), (CLICK_COPY, copy_cx, copy_cy), (CLICK_OUT, OUT_X, OUT_Y), (ACK, SIG_CX, CY)]
+clicks = [(CLICK_SIG, SIG_CX_WIDE, CY), (CLICK_TILE, tile_cx, tile_cy), (CLICK_COPY, copy_cx, copy_cy), (CLICK_OUT, OUT_X, OUT_Y)]
 for t, cx_, cy_ in clicks:
     k = anim("opacity", [(0, 0), (t - 0.01, 0), (t, 0.9), (t + 0.45, 0), (T, 0)])
     k2 = anim("transform", [(0, "scale(.3)"), (t, "scale(.3)"), (t + 0.45, "scale(1.6)"), (T, "scale(1.6)")])
@@ -810,7 +808,7 @@ cur = anim("transform", [
     (CLICK_TILE - 0.15, tr(tile_cx, tile_cy)), (8.4, tr(tile_cx, tile_cy)),
     (CLICK_COPY - 0.15, tr(copy_cx, copy_cy)), (10.0, tr(copy_cx, copy_cy)),
     (CLICK_OUT - 0.15, tr(OUT_X, OUT_Y)), (11.4, tr(OUT_X, OUT_Y)),
-    (ACK - 0.15, tr(SIG_CX, CY)), (ACK + 0.5, tr(SIG_CX, CY)), (T, tr(760, 330)),
+    (T, tr(760, 330)),
 ])
 add(f'<g id="cursor" class="a" style="animation-name:{cur};animation-timing-function:cubic-bezier(.45,0,.25,1);transform:{tr(*rest)}">')
 add('<path d="M0,0 L0,22 L6,17 L10,26 L14,24 L10,15 L18,15 Z" fill="#eceff4" stroke="#1d2024" stroke-width="1.4" stroke-linejoin="round"/>')

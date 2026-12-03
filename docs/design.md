@@ -46,6 +46,7 @@ tour; this is the spec.
 | Main line | Where heavy builds take turns, guarded by a free-memory check and a shared core budget. |
 | Schedule | When a task runs on its own: `hourly`, `03:00`, five cron fields. |
 | Watched timer | A systemd timer someone else installed, shown as a read-only tile. |
+| Acknowledge (ack) | Saying you have seen a failure, which puts its red lamp out. |
 | Board | The panel window. |
 | Shelf | A dense list for tasks you rarely run, CLI tools and key binds. |
 | Inspection | The optional tab with one row per repo under `inspection.roots`. |
@@ -166,7 +167,7 @@ step can hand a value to the run command (for example a mirror path).
 idle -> queued -> waiting (memory) -> building -> running -> ok -> idle
                                          |           |
                                          v           v
-                                       failed -> seen -> idle
+                                       failed -> idle (acknowledged)
 ```
 
 - `queued`: a heavy task waiting for the main line.
@@ -174,10 +175,17 @@ idle -> queued -> waiting (memory) -> building -> running -> ok -> idle
   `mainline.min_free`.
 - `ok` is shown for `ok_flash` seconds (default 6), then the tile returns to
   idle with "ok 2m ago" as its last result.
-- **Two-step acknowledge.** Opening the board turns every `failed` task into
-  `seen`: the bar lamp clears because you have looked. Closing the board turns
-  `seen` into `idle`, because you had the board open and saw which one broke.
-  The tile keeps "failed 6m ago" as its last result either way.
+- **Acknowledge.** A failure stays red, on its tile and in the bar, until one
+  of these: `a` in its log, `yard ack <id>`, a right click on the signal (`yard
+  ack`, every failure at once; on macOS and Windows its menu), a later run that
+  passes, or someone opening that task's log on the board: a click, Enter or
+  its letter on the red tile, "Open log" in its variants, its job on the main
+  line, `t` in the log. Nothing else does. Opening and closing the board is not
+  reading a log, nor is the log a board opens by itself on a fresh failure (the
+  newest, once), nor `yard log`, nor a rerun that gets stopped. The failure is
+  kept in `state.json`, so a restart, a logout or a manifest that is gone for a
+  moment does not put the lamp out. An acknowledged tile is idle with "failed
+  6m ago" as its last result, and a click runs it again.
 - Clicking a task that is building does nothing but say so. Clicking a task
   that is running restarts it.
 
@@ -978,7 +986,7 @@ and stream events.
 {"cmd":"follow","run":1796234567890123000}
 {"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
 {"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"16G","follow":true}
-{"cmd":"ack","phase":"open"}
+{"cmd":"ack","phase":"all","id":"undertow"}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
 ```
@@ -1065,8 +1073,9 @@ Both boards take the table from `yard_core::keys`, which also says:
 - Enter with nothing selected runs nothing. The selection is a task's, stays
   with it when the grid changes, and is scrolled into view.
 - A log that opened by itself (opening the board on a fresh failure, or a
-  press on a tile that failed within the last two seconds) ignores its letters
-  for 600 ms, so a finger aimed at the grid acknowledges nothing.
+  press on a tile that failed within the last two seconds) acknowledges nothing,
+  and ignores its letters for 600 ms, so a finger aimed at the grid does not
+  either.
 
 A mouse press runs its tile when the left button comes up over it without
 having left it; right opens the variants and the middle button does nothing. A

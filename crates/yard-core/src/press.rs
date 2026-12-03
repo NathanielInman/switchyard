@@ -20,7 +20,7 @@ pub struct RunArgs {
 
 /// Whether pressing the tile starts a hold. A failed tile opens its log.
 pub fn needs_hold(v: &TaskView) -> bool {
-    v.confirm == Confirm::Hold && !matches!(v.phase, Phase::Failed | Phase::Seen)
+    v.confirm == Confirm::Hold && v.phase != Phase::Failed
 }
 
 /// A hold-to-confirm in progress. `K` is the toolkit's physical key.
@@ -127,7 +127,7 @@ mod tests {
     fn a_failed_guarded_tile_opens_its_log() {
         let mut v = TaskView { confirm: Confirm::Hold, ..Default::default() };
         assert!(needs_hold(&v));
-        v.phase = Phase::Seen;
+        v.phase = Phase::Failed;
         assert!(!needs_hold(&v));
     }
 }

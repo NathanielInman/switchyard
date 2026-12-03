@@ -35,7 +35,7 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             Some(l) if l.duration >= 1.0 => format!("ok · {}", duration(l.duration)),
             _ => "ok".into(),
         },
-        Phase::Failed | Phase::Seen => {
+        Phase::Failed => {
             let what = v.error.as_ref().and_then(|e| error_code(&e.text)).or_else(|| v.message.clone()).unwrap_or_else(|| "failed".into());
             format!("failed {} · {what}", ago(now - v.since).replace(" ago", ""))
         }
@@ -60,6 +60,24 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             },
         },
     }
+}
+
+/// What went wrong, for the head of its log: the failure its lamp is red for,
+/// or the last run's once that was acknowledged.
+pub fn failure(v: &TaskView) -> Option<String> {
+    let message = match (v.phase, &v.last) {
+        (Phase::Failed, _) => v.message.clone(),
+        (Phase::Idle, Some(l)) if l.outcome == Outcome::Failed => l.message.clone(),
+        _ => return None,
+    };
+    Some(message.unwrap_or_else(|| "failed".into()))
+}
+
+/// The failure a board opens by itself when it is shown: the newest, once.
+/// `shown` is when the newest one already opened like that failed.
+pub fn fresh_failure(tasks: &[TaskView], shown: f64) -> Option<(String, f64)> {
+    let newest = tasks.iter().filter(|t| t.phase == Phase::Failed).max_by(|a, b| a.since.total_cmp(&b.since))?;
+    (newest.since > shown).then(|| (newest.id.clone(), newest.since))
 }
 
 /// The line under a tile's name: its latest parameter value ("seed 7731904"),
@@ -135,6 +153,25 @@ mod tests {
         assert_eq!(target_edge(&deploy), "failed");
         deploy.phase = Phase::Building;
         assert_eq!(target_edge(&deploy), "");
+    }
+
+    #[test]
+    fn a_failure_opens_by_itself_once() {
+        let t = |id: &str, phase: Phase, since: f64| TaskView { id: id.into(), phase, since, ..Default::default() };
+        let tasks = [t("a", Phase::Failed, 10.0), t("b", Phase::Failed, 20.0), t("c", Phase::Ok, 30.0)];
+        let (id, at) = fresh_failure(&tasks, 0.0).unwrap();
+        assert_eq!((id.as_str(), at), ("b", 20.0));
+        assert_eq!(fresh_failure(&tasks, at), None);
+        assert_eq!(fresh_failure(&tasks[2..], 0.0), None);
+    }
+
+    #[test]
+    fn an_acknowledged_failure_still_heads_its_log() {
+        let last = crate::model::LastRun { outcome: Outcome::Failed, at: 0.0, duration: 0.0, message: Some("exit 3".into()) };
+        let mut v = TaskView { phase: Phase::Idle, last: Some(last), ..Default::default() };
+        assert_eq!(failure(&v).as_deref(), Some("exit 3"));
+        v.phase = Phase::Building;
+        assert_eq!(failure(&v), None);
     }
 
     #[test]

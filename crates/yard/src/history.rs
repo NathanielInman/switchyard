@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
+use yard_core::errors::ErrorHit;
 use yard_core::model::{LastRun, ParamUse};
 
 const KEEP_RUNS: usize = 50;
@@ -29,10 +30,24 @@ pub struct TaskHist {
     pub last: Option<LastRun>,
     #[serde(default)]
     pub params: BTreeMap<String, Vec<ParamUse>>,
+    /// The failure its lamp is red for, until someone acknowledges it or a
+    /// later run passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<Failure>,
     /// For a task with a `target`: the commit its last good run (or `yard
     /// mark`) put there.
     #[serde(default)]
     pub delivered: Option<Delivered>,
+}
+
+/// A failure nobody has acknowledged.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Failure {
+    /// Unix seconds.
+    pub at: f64,
+    pub message: Option<String>,
+    pub error: Option<ErrorHit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

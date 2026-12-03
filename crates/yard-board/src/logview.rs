@@ -138,12 +138,9 @@ impl LogView {
         self.lamp.add_css_class(v.phase.as_str());
         self.name.set_text(&v.label);
         let now = crate::board::now_corrected();
-        let msg = match v.phase {
-            Phase::Failed | Phase::Seen => v.message.clone().unwrap_or_else(|| "failed".into()),
-            _ => yard_core::status::status_line(v, now),
-        };
-        self.message.set_text(&msg);
-        if matches!(v.phase, Phase::Failed | Phase::Seen) {
+        let failure = yard_core::status::failure(v);
+        self.message.set_text(&failure.clone().unwrap_or_else(|| yard_core::status::status_line(v, now)));
+        if failure.is_some() {
             self.message.add_css_class("message");
         } else {
             self.message.remove_css_class("message");
@@ -168,7 +165,7 @@ impl LogView {
             None => relabel(&self.open_btn, "e  open repo"),
         }
         if let Some(c) = self.ack_btn.parent() {
-            c.set_visible(matches!(v.phase, Phase::Failed | Phase::Seen));
+            c.set_visible(v.phase == Phase::Failed);
         }
         if self.follow.get() {
             self.follow_btn.add_css_class("active");

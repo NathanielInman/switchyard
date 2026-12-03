@@ -5,7 +5,7 @@
 <h1 align="center">Switchyard</h1>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A floating waybar of frosted pills whose Switchyard signal is amber with a 2: two builds are going. A click springs the board out of it: Projects, Deploys, Desk, History, Inspection and Shelf tabs, the main line with its memory gauge, and eight tiles. storefront finishes on the main line and android takes its place, then ledger-api fails and the signal turns red. A click on its tile opens the log on the TypeScript error, and y copies it with context. The board closes with the signal still red until a right-click acknowledges the failure.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A floating waybar of frosted pills whose Switchyard signal is amber with a 2: two builds are going. A click springs the board out of it: Projects, Deploys, Desk, History, Inspection and Shelf tabs, the main line with its memory gauge, and eight tiles. storefront finishes on the main line and android takes its place, then ledger-api fails and the signal turns red. A click on its tile opens the log on the TypeScript error, which acknowledges the failure: the signal is amber again. The error is copied with its context and the board closes.">
 </p>
 
 <p align="center">
@@ -85,7 +85,9 @@ Switchyard replaces that pile with one small daemon and one panel:
 - **Every task has a lamp.** Idle, queued, building, running, ok, failed. The
   bar icon shows the one that needs you.
 - **Failures explain themselves.** The log opens on the first real error, with
-  a key to copy it and a key to jump to the line in your editor.
+  a key to copy it and a key to jump to the line in your editor. A lamp stays
+  red, across restarts too, until you open that log, acknowledge the failure
+  or the task passes.
 - **Heavy builds take turns.** On the "main line", started only when enough
   memory is free, capped and at idle CPU priority so your browser, music and
   calls keep running. A build that turns out to use a core or two shares the
@@ -309,7 +311,7 @@ yard stop <id>             stop a task or cancel its --at run
 yard log <id> [-f]         print or follow a task's log
 yard history [id]          what ran, folded into episodes by day
 yard inspect [repo]        what each repo needs from you (with [inspection])
-yard ack                   acknowledge failures
+yard ack [id]              acknowledge failures: clear the red lamps
 yard exec -- <command>     run a heavy command on the main line, output here
 yard where                 what each target has: at head, behind or failed
 yard mark <id>             record a deploy done outside Switchyard

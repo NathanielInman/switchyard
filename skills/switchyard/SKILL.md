@@ -147,6 +147,9 @@ current?" or to catch places up:
    are signals (an OOM kill shows up this way).
 3. Fix the cause in the code or the manifest. A build killed for memory
    wants `mem` raised or `heavy = true`, not a retry.
+   The lamp stays red until the user opens that log on the board or
+   acknowledges it, or the task passes; reading it with `yard log` clears
+   nothing. Leave `yard ack` to the user.
 4. Rerun with `yard run <id>`. It returns at once; poll `yard ls --json` until
    the task's `phase` is `ok`, `running` or `failed`. Done when it is `ok` or
    `running`, or when a failure is explained to the user with the error line.

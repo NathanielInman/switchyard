@@ -800,6 +800,76 @@ fn an_isolated_yard_never_sets_up_or_takes_down_the_installed_one() {
 }
 
 #[test]
+fn a_failure_stays_until_it_is_acknowledged_or_passes() {
+    let mut sb = Sandbox::new("ack");
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    let script = cmds::pick(
+        "if [ -f pass ]; then exit 0; fi; if [ -f wait ]; then sleep 60; fi; echo 'error: not yet'; exit 3",
+        "if exist pass exit /b 0& if exist wait ping -n 61 127.0.0.1 > nul& echo error: not yet& exit /b 3",
+    );
+    std::fs::write(
+        sb.root.join("config/tasks.d/flaky.toml"),
+        format!("[task.flaky]\ndir = \"{work}\"\nnotify = \"never\"\nsteps = [{}]\n", toml_str(&script)),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    sb.run("flaky");
+    let red = |sb: &Sandbox, why: &str| {
+        let t = sb.task("flaky");
+        assert_eq!(t["phase"], "failed", "{why}: {t}");
+        assert!(t["message"].as_str().unwrap_or("").contains("exit 3"), "{why}: {t}");
+        assert_eq!(t["error"]["text"], "error: not yet", "{why}: {t}");
+    };
+    sb.wait_for("flaky", &["failed"], 30);
+    // Looking at the board, as older boards say it, and reading the log here.
+    for r in [r#"{"cmd":"ack","phase":"open"}"#, r#"{"cmd":"ack","phase":"close"}"#, r#"{"cmd":"board_visible","visible":true}"#] {
+        assert!(sb.request(r).unwrap().contains("\"ok\":true"));
+    }
+    assert!(sb.cmd().args(["log", "flaky"]).output().unwrap().status.success());
+    red(&sb, "after a look");
+    let since = sb.task("flaky")["since"].clone();
+    // However the daemon went.
+    sb.stop_daemon();
+    sb.start();
+    red(&sb, "after a restart");
+    assert_eq!(sb.task("flaky")["since"], since);
+    sb.kill_daemon();
+    sb.start();
+    red(&sb, "after a kill");
+    // A rerun that is stopped settles nothing, nor does one that never starts.
+    std::fs::write(sb.root.join("work/wait"), "").unwrap();
+    sb.run("flaky");
+    sb.wait_for("flaky", &["building"], 10);
+    sb.cmd().args(["stop", "flaky"]).output().unwrap();
+    sb.wait_for("flaky", &["failed"], 30);
+    red(&sb, "after a stopped rerun");
+    // Its manifest goes and comes back.
+    let file = sb.root.join("config/tasks.d/flaky.toml");
+    std::fs::rename(&file, sb.root.join("flaky.toml")).unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    assert_eq!(sb.task("flaky"), Value::Null);
+    std::fs::rename(sb.root.join("flaky.toml"), &file).unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    red(&sb, "after its manifest came back");
+    // Acknowledged, also for the next daemon.
+    sb.cmd().args(["ack", "flaky"]).output().unwrap();
+    assert_eq!(sb.task("flaky")["phase"], "idle");
+    sb.stop_daemon();
+    sb.start();
+    assert_eq!(sb.task("flaky")["phase"], "idle");
+    // A pass settles it too.
+    std::fs::remove_file(sb.root.join("work/wait")).unwrap();
+    sb.run("flaky");
+    sb.wait_for("flaky", &["failed"], 30);
+    std::fs::write(sb.root.join("work/pass"), "").unwrap();
+    sb.run("flaky");
+    sb.wait_for("flaky", &["ok", "idle"], 30);
+    sb.stop_daemon();
+    sb.start();
+    assert_eq!(sb.task("flaky")["phase"], "idle");
+}
+
+#[test]
 fn a_state_file_that_does_not_parse_is_kept_and_said() {
     let mut sb = Sandbox::new("bad-state");
     sb.stop_daemon();

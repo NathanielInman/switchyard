@@ -83,7 +83,7 @@ pub fn cross(p: &egui::Painter, c: Pos2, d: f32, s: Stroke) {
 
 pub fn phase_color(p: Phase) -> Color32 {
     match p {
-        Phase::Failed | Phase::Seen => STOP,
+        Phase::Failed => STOP,
         Phase::Building | Phase::Queued | Phase::Waiting => CAUTION,
         Phase::Running => FROST,
         Phase::Ok => GO,
@@ -149,7 +149,7 @@ pub struct TileLook {
 pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     let o = look.opacity;
     let pc = phase_color(v.phase);
-    let bg = if matches!(v.phase, Phase::Failed | Phase::Seen) {
+    let bg = if v.phase == Phase::Failed {
         lerp(TILE, STOP, palette::FAILED_TINT as f32)
     } else if look.hover {
         TILE_HOVER

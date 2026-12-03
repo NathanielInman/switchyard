@@ -18,11 +18,11 @@ pub enum SubKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AckPhase {
-    /// The board opened: failed becomes seen.
+    /// Boards before protocol version 2 sent these when they opened and
+    /// closed. Looking at the board acknowledges nothing, so they do nothing.
     Open,
-    /// The board closed: seen becomes idle.
     Close,
-    /// Clear everything at once (bar right-click, `yard ack`).
+    /// Clears a task's failure, or every one (bar right-click, `yard ack`).
     All,
 }
 

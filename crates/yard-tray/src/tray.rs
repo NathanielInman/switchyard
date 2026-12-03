@@ -81,7 +81,7 @@ fn signal(lit: [Option<[u8; 3]>; 3]) -> Icon {
 
 fn icon_for(p: Phase) -> Icon {
     match p {
-        Phase::Failed | Phase::Seen => signal([Some(RED), None, None]),
+        Phase::Failed => signal([Some(RED), None, None]),
         Phase::Building | Phase::Queued | Phase::Waiting => signal([None, Some(AMBER), None]),
         Phase::Ok => signal([None, None, Some(GREEN)]),
         Phase::Running => signal([None, None, Some(FROST)]),

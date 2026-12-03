@@ -141,6 +141,8 @@ pub struct App {
     hold: Option<Hold<Key>>,
     press: Option<Press>,
     log_guard: Guard,
+    /// When the newest failure that opened by itself failed.
+    failure_shown: f64,
     /// Key events, taken before egui sees them.
     key_events: Vec<UiEvent>,
     /// The keys that are down.
@@ -290,6 +292,7 @@ impl App {
             hold: None,
             press: None,
             log_guard: Guard::default(),
+            failure_shown: 0.0,
             key_events: vec![],
             held: Held::default(),
             toast: None,
@@ -385,16 +388,16 @@ impl App {
             }
             _ => None,
         };
-        let failed = self.snap.as_ref().and_then(|s| {
-            s.tasks.iter().filter(|t| t.phase == Phase::Failed).max_by(|a, b| a.since.partial_cmp(&b.since).unwrap()).map(|t| t.id.clone())
-        });
+        // A fresh failure opens straight to its log, once. That is not reading it.
+        let failed = self.snap.as_ref().and_then(|s| yard_core::status::fresh_failure(&s.tasks, self.failure_shown));
         self.menu = None;
         self.let_go();
         self.held.clear();
         self.filter.clear();
         self.selected = None;
         match failed {
-            Some(id) => {
+            Some((id, at)) => {
+                self.failure_shown = at;
                 self.open_log(&id);
                 self.log_guard.arm(Instant::now());
             }
@@ -416,7 +419,6 @@ impl App {
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         if !was {
             self.send_quiet(Request::BoardVisible { visible: true });
-            self.send_quiet(Request::Ack { phase: AckPhase::Open, id: None });
         }
     }
 
@@ -452,7 +454,6 @@ impl App {
         self.hide_at = Some(Instant::now() + Duration::from_millis(130));
         self.last_hidden = Some(Instant::now());
         self.send_quiet(Request::BoardVisible { visible: false });
-        self.send_quiet(Request::Ack { phase: AckPhase::Close, id: None });
     }
 
     // ------------------------------------------------------------- data
@@ -688,11 +689,14 @@ impl App {
     /// is down, which a guarded task's hold waits on.
     fn activate(&mut self, id: &str, key: Option<Key>) {
         let Some(v) = self.task(id) else { return };
-        if matches!(v.phase, Phase::Failed | Phase::Seen) {
-            self.open_log(id);
-            // It failed as the finger came down: the next key is not for it.
+        if v.phase == Phase::Failed {
             if self.now() - v.since < keys::FRESH_FAILURE {
+                // It failed as the finger came down: the press was not for its
+                // log, and the next key is not either.
+                self.open_log(id);
                 self.log_guard.arm(Instant::now());
+            } else {
+                self.read_log(id);
             }
             return;
         }
@@ -713,6 +717,18 @@ impl App {
             Confirm::None => self.run(id, run),
             Confirm::Type => self.open_type_confirm(id, run),
             Confirm::Hold => self.open_hold_confirm(id, run),
+        }
+    }
+
+    /// Opens a log because it was asked for, which acknowledges the failure.
+    fn read_log(&mut self, id: &str) {
+        self.open_log(id);
+        self.acknowledge(id);
+    }
+
+    fn acknowledge(&mut self, id: &str) {
+        if self.connected && self.task(id).is_some_and(|v| v.phase == Phase::Failed) {
+            self.send_quiet(Request::Ack { phase: AckPhase::All, id: Some(id.to_string()) });
         }
     }
 
@@ -790,7 +806,9 @@ impl App {
                 self.set_mode(Mode::Grid);
             }
             't' => {
-                if self.send(Request::Open { what: OpenWhat::Log, id: Some(id), file: None, line: None, tool: None, dir: None }) {
+                let open = Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None };
+                if self.send(open) {
+                    self.acknowledge(&id);
                     self.hide();
                 }
             }
@@ -956,7 +974,7 @@ impl App {
                 self.menu = None;
                 self.send(Request::Stop { id });
             }
-            Action::Log => self.open_log(&id),
+            Action::Log => self.read_log(&id),
             Action::Editor => {
                 self.menu = None;
                 if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file: None, line: None, tool: None, dir: None }) {
@@ -1377,7 +1395,7 @@ impl App {
         let Some(s) = self.snap.as_ref() else { return };
         let pulse = 0.55 + 0.45 * ((self.now() * std::f64::consts::TAU / 1.4).sin() as f32 * 0.5 + 0.5);
         if let Some(id) = crate::lineview::show(ui, s, self.now(), &mut self.line_detail, pulse) {
-            self.open_log(&id);
+            self.read_log(&id);
         }
     }
 
@@ -1500,9 +1518,9 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
             draw::lamp(ui.painter(), r.center(), v.phase, 1.0, 0.0, 1.0);
             ui.label(egui::RichText::new(&v.label).font(mono(14.0)).color(FG).strong());
-            let (msg, col) = match v.phase {
-                Phase::Failed | Phase::Seen => (v.message.clone().unwrap_or_else(|| "failed".into()), STOP),
-                _ => (yard_core::status::status_line(&v, now), DIM),
+            let (msg, col) = match yard_core::status::failure(&v) {
+                Some(m) => (m, STOP),
+                None => (yard_core::status::status_line(&v, now), DIM),
             };
             ui.label(egui::RichText::new(msg).color(col));
         });
@@ -1582,7 +1600,7 @@ impl App {
             if btn(ui, "f  follow", false, follow) {
                 clicked = Some('f');
             }
-            if matches!(v.phase, Phase::Failed | Phase::Seen) && btn(ui, "a  acknowledge", false, false) {
+            if v.phase == Phase::Failed && btn(ui, "a  acknowledge", false, false) {
                 clicked = Some('a');
             }
             if btn(ui, "esc  back", false, false) {

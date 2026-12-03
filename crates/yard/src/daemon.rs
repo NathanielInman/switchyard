@@ -1,6 +1,6 @@
 //! The daemon: one event loop that owns every task's state.
 
-use crate::history::{BadState, Delivered, History, Later, Saver};
+use crate::history::{BadState, Delivered, Failure, History, Later, Saver};
 use crate::spec::{env_file, env_ok, exit_file, spec_file, unit_name, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
@@ -808,17 +808,17 @@ impl Daemon {
             let file = paths::tilde(&paths::config_file());
             self.problems.extend(i.problems().into_iter().map(|message| Problem { file: file.clone(), message }));
         }
-        for t in &self.tasks {
-            self.rt.entry(t.id.clone()).or_insert_with(|| TaskRt { since: now(), ..Default::default() });
-        }
         self.watch = self.usable_timers();
-        for w in &self.watch {
-            self.rt.entry(w.id()).or_insert_with(|| TaskRt { since: now(), ..Default::default() });
+        // A new tile starts as the last one of its name was left: red, if so.
+        let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(self.watch.iter().map(|w| w.id())).collect();
+        for id in &ids {
+            if !self.rt.contains_key(id) {
+                self.rest(id);
+            }
         }
         let watched: Vec<String> = self.watch.iter().map(|w| w.id()).collect();
         self.tstate.retain(|k, _| watched.contains(k));
         self.timers_at = None;
-        let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(watched).collect();
         self.rt.retain(|k, _| ids.contains(k));
         self.queue.retain(|k| ids.contains(k));
         self.queue_dirty = true;
@@ -837,6 +837,49 @@ impl Daemon {
     /// What a task's durations, CPU use and last result are kept under.
     fn stats_of(&self, id: &str) -> String {
         self.def(id).map(|d| d.stats_id()).unwrap_or(id).to_string()
+    }
+
+    /// What a task is while nothing of it runs: red for a failure nobody has
+    /// acknowledged, idle otherwise.
+    fn rest(&mut self, id: &str) {
+        let failed = self.history.tasks.get(id).and_then(|h| h.failed.clone());
+        let r = self.rt(id);
+        match failed {
+            Some(f) => {
+                r.phase = Phase::Failed;
+                r.since = f.at;
+                r.message = f.message;
+                r.error = f.error;
+            }
+            None => {
+                r.set(Phase::Idle);
+                r.message = None;
+            }
+        }
+    }
+
+    /// Lights a task's lamp red. An exec has none: whoever ran it has its
+    /// exit code, and it leaves the board.
+    fn light(&mut self, id: &str, at: f64, message: Option<String>, error: Option<ErrorHit>) {
+        let f = Failure { at, message, error };
+        if self.def(id).is_some_and(|d| d.origin == manifest::Origin::Exec) {
+            let r = self.rt(id);
+            r.set(Phase::Failed);
+            r.message = f.message;
+            r.error = f.error;
+            return;
+        }
+        self.history.task(id).failed = Some(f);
+        self.history_urgent = true;
+        self.rest(id);
+    }
+
+    /// Forgets a task's failure: it passed, or someone acknowledged it. True
+    /// when there was one.
+    fn settle(&mut self, id: &str) -> bool {
+        let was = self.history.tasks.get_mut(id).and_then(|h| h.failed.take()).is_some();
+        self.history_urgent |= was;
+        was
     }
 
     fn rt(&mut self, id: &str) -> &mut TaskRt {
@@ -1221,29 +1264,24 @@ impl Daemon {
         }
     }
 
+    /// Clears a task's failure, or every one.
     fn ack(&mut self, phase: AckPhase, id: Option<&str>) -> Reply {
+        if phase != AckPhase::All {
+            return Reply::ok();
+        }
+        let ids: Vec<String> = self.rt.keys().filter(|k| id.is_none_or(|i| i == *k)).cloned().collect();
         let mut changed = 0;
-        for (tid, r) in self.rt.iter_mut() {
-            if id.is_some_and(|i| i != tid) {
-                continue;
-            }
-            let next = match (phase, r.phase) {
-                (AckPhase::Open, Phase::Failed) => Some(Phase::Seen),
-                (AckPhase::Close, Phase::Seen) => Some(Phase::Idle),
-                (AckPhase::All, Phase::Failed | Phase::Seen) => Some(Phase::Idle),
-                _ => None,
-            };
-            if let Some(p) = next {
-                r.phase = p;
-                if p == Phase::Idle {
-                    r.message = None;
-                }
+        for id in ids {
+            let lit = self.rt(&id).phase == Phase::Failed;
+            if self.settle(&id) || lit {
                 changed += 1;
+                // One that runs again meanwhile goes on running.
+                if lit {
+                    self.rest(&id);
+                }
             }
         }
-        if changed > 0 {
-            self.dirty = true;
-        }
+        self.dirty |= changed > 0;
         Reply::msg(format!("{changed} acknowledged"))
     }
 
@@ -1713,10 +1751,9 @@ impl Daemon {
             Phase::Queued | Phase::Waiting => {
                 self.queue.retain(|q| q != id);
                 self.queue_dirty = true;
+                self.rest(id);
                 let r = self.rt(id);
-                r.set(Phase::Idle);
                 let run = r.pending.take().and_then(|p| p.run);
-                r.message = None;
                 // The next run was asked for when it is asked for.
                 r.requested = None;
                 if let Some(run) = run {
@@ -1884,12 +1921,8 @@ impl Daemon {
     }
 
     fn stopped(&mut self, def: &TaskDef, restart: Option<Pending>) {
-        {
-            let r = self.rt(&def.id);
-            r.clear_live();
-            r.set(Phase::Idle);
-            r.message = None;
-        }
+        self.rt(&def.id).clear_live();
+        self.rest(&def.id);
         self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Stopped, at: now(), duration: 0.0, message: None });
         self.history_dirty = true;
         self.write_record(&def.id, Outcome::Stopped, 0, None, None);
@@ -1909,6 +1942,7 @@ impl Daemon {
             r.message = None;
             r.error = None;
         }
+        self.settle(&def.id);
         self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Ok, at: now(), duration: secs, message: None });
         self.history_dirty = true;
         self.write_record(&def.id, Outcome::Ok, 0, None, None);
@@ -1932,13 +1966,8 @@ impl Daemon {
     fn fail_now(&mut self, id: &str, message: String) {
         let label = self.def(id).map(|d| d.label.clone()).unwrap_or_else(|| id.to_string());
         let notify = self.def(id).map(|d| d.notify != NotifyMode::Never).unwrap_or(true);
-        {
-            let r = self.rt(id);
-            r.clear_live();
-            r.set(Phase::Failed);
-            r.message = Some(message.clone());
-            r.error = None;
-        }
+        self.rt(id).clear_live();
+        self.light(id, now(), Some(message.clone()), None);
         let stats = self.stats_of(id);
         self.history.task(&stats).last =
             Some(LastRun { outcome: Outcome::Failed, at: now(), duration: 0.0, message: Some(message.clone()) });
@@ -1992,15 +2021,9 @@ impl Daemon {
                 .collect::<Vec<_>>()
                 .join("\n")
         });
-        let hit_for_record = hit.clone();
-        {
-            let r = self.rt(&def.id);
-            r.clear_live();
-            r.set(Phase::Failed);
-            r.message = Some(message.clone());
-            r.error = hit;
-        }
-        self.write_record(&def.id, Outcome::Failed, code, Some(message.clone()), hit_for_record);
+        self.rt(&def.id).clear_live();
+        self.light(&def.id, now(), Some(message.clone()), hit.clone());
+        self.write_record(&def.id, Outcome::Failed, code, Some(message.clone()), hit);
         self.history.task(def.stats_id()).last =
             Some(LastRun { outcome: Outcome::Failed, at: now(), duration: secs, message: Some(message.clone()) });
         self.history_dirty = true;
@@ -2422,7 +2445,7 @@ impl Daemon {
                 continue;
             }
             if r.phase == Phase::Running {
-                r.set(Phase::Idle);
+                self.rest(&id);
             }
             let Some((outcome, message)) = s.outcome() else { continue };
             let exited = s.exited.unwrap_or_else(now);
@@ -2490,17 +2513,16 @@ impl Daemon {
             Some(LastRun { outcome, at: exited, duration: (exited - started).max(0.0), message: message.clone() });
         self.history_dirty = true;
         self.dirty = true;
-        let r = self.rt(&id);
         match outcome {
             Outcome::Ok => {
+                self.settle(&id);
+                let r = self.rt(&id);
                 r.set(if t - exited < 60.0 { Phase::Ok } else { Phase::Idle });
                 r.message = None;
                 r.error = None;
             }
             _ => {
-                r.set(Phase::Failed);
-                r.message = message.clone();
-                r.error = error.clone();
+                self.light(&id, exited, message.clone(), error.clone());
                 // An old failure seen at start lights the tile; only a fresh one pops up.
                 if t - exited < 300.0 {
                     let body = [message.unwrap_or_default(), error.map(|e| e.text).unwrap_or_default()].join("\n");

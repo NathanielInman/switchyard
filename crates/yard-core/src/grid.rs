@@ -58,7 +58,7 @@ pub fn recent<'a>(s: &'a Snapshot, shown: &[String]) -> Vec<&'a TaskView> {
 
 /// How many of these tasks are red.
 pub fn failed<'a>(tasks: impl IntoIterator<Item = &'a TaskView>) -> usize {
-    tasks.into_iter().filter(|t| matches!(t.phase, Phase::Failed | Phase::Seen)).count()
+    tasks.into_iter().filter(|t| t.phase == Phase::Failed).count()
 }
 
 /// One tab as the tab row shows it.
@@ -197,7 +197,7 @@ mod tests {
     fn tabs_count_their_failures() {
         let s = snap(vec![
             TaskView { phase: Phase::Failed, ..task("a", None) },
-            TaskView { phase: Phase::Seen, ..task("b", None) },
+            TaskView { phase: Phase::Failed, ..task("b", None) },
             TaskView { phase: Phase::Failed, shelf: true, ..task("c", None) },
             task("d", None),
         ]);

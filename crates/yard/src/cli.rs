@@ -113,7 +113,7 @@ impl Paint {
     }
     fn phase(&self, p: Phase) -> String {
         let code = match p {
-            Phase::Failed | Phase::Seen => "31",
+            Phase::Failed => "31",
             Phase::Building | Phase::Queued | Phase::Waiting => "33",
             Phase::Running => "36",
             Phase::Ok => "32",
@@ -132,7 +132,7 @@ fn state_text(t: &TaskView, now: f64) -> String {
         Phase::Running => format!("running · {}", clock(now - t.since)),
         Phase::Queued => format!("queued #{}", t.queue_pos.map(|p| p + 1).unwrap_or(0)),
         Phase::Waiting => t.message.clone().unwrap_or_else(|| "waiting".into()),
-        Phase::Failed | Phase::Seen => format!("failed · {}", t.message.clone().unwrap_or_default()),
+        Phase::Failed => format!("failed · {}", t.message.clone().unwrap_or_default()),
         Phase::Ok => "ok".into(),
         Phase::Idle => match &t.last {
             Some(l) => format!("{} {}", format!("{:?}", l.outcome).to_lowercase(), ago(now - l.at)),

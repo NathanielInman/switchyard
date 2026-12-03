@@ -10,15 +10,18 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
-    #[default]
-    Idle,
     Queued,
     Waiting,
     Building,
     Running,
     Ok,
+    /// Failed, and nobody has acknowledged it. Older daemons also had "seen".
+    #[serde(alias = "seen")]
     Failed,
-    Seen,
+    /// Also what a phase from a newer daemon reads as.
+    #[default]
+    #[serde(other)]
+    Idle,
 }
 
 impl Phase {
@@ -31,7 +34,6 @@ impl Phase {
             Phase::Running => "running",
             Phase::Ok => "ok",
             Phase::Failed => "failed",
-            Phase::Seen => "seen",
         }
     }
 

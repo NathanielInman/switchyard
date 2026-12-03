@@ -11,7 +11,7 @@ use yard_core::manifest::Confirm;
 use yard_core::model::{duration, Phase, TaskView};
 use yard_core::status;
 
-pub const PHASE_CLASSES: &[&str] = &["idle", "queued", "waiting", "building", "running", "ok", "failed", "seen"];
+pub const PHASE_CLASSES: &[&str] = &["idle", "queued", "waiting", "building", "running", "ok", "failed"];
 
 pub struct Tile {
     pub id: String,

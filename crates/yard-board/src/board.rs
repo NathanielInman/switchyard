@@ -174,6 +174,8 @@ pub struct Board {
     /// The keycodes that are down.
     held: RefCell<Held<u32>>,
     log_guard: Cell<Guard>,
+    /// When the newest failure that opened by itself failed.
+    failure_shown: Cell<f64>,
     toast_until: Cell<Option<Instant>>,
     ticker: RefCell<Option<glib::SourceId>>,
     last_slow: Cell<Option<Instant>>,
@@ -373,6 +375,7 @@ impl Board {
             press: RefCell::new(None),
             held: RefCell::new(Held::default()),
             log_guard: Cell::new(Guard::default()),
+            failure_shown: Cell::new(0.0),
             toast_until: Cell::new(None),
             ticker: RefCell::new(None),
             last_slow: Cell::new(None),
@@ -417,7 +420,7 @@ impl Board {
         let w = Rc::downgrade(self);
         self.line.connect_open(move |id| {
             if let Some(b) = w.upgrade() {
-                b.open_log(&id);
+                b.read_log(&id);
             }
         });
 
@@ -741,14 +744,13 @@ impl Board {
         *self.selected.borrow_mut() = None;
         self.let_go();
         self.held.borrow_mut().clear();
-        // A fresh failure opens straight to its log.
-        let failed = self.snap.borrow().as_ref().and_then(|s| {
-            s.tasks.iter().filter(|t| t.phase == Phase::Failed).max_by(|a, b| a.since.partial_cmp(&b.since).unwrap()).map(|t| t.id.clone())
-        });
+        // A fresh failure opens straight to its log, once. That is not reading it.
+        let failed = self.snap.borrow().as_ref().and_then(|s| yard_core::status::fresh_failure(&s.tasks, self.failure_shown.get()));
         let was_visible = self.visible.get();
         self.visible.set(true);
         match failed {
-            Some(id) => {
+            Some((id, at)) => {
+                self.failure_shown.set(at);
                 self.open_log(&id);
                 self.guard_log();
             }
@@ -778,7 +780,6 @@ impl Board {
         if !was_visible {
             bar_anchor::drawers::opened("switchyard");
             self.send_quiet(Request::BoardVisible { visible: true });
-            self.send_quiet(Request::Ack { phase: AckPhase::Open, id: None });
         }
         self.start_ticker();
     }
@@ -801,7 +802,6 @@ impl Board {
             }
         });
         self.send_quiet(Request::BoardVisible { visible: false });
-        self.send_quiet(Request::Ack { phase: AckPhase::Close, id: None });
         if let Some(t) = self.ticker.borrow_mut().take() {
             t.remove();
         }
@@ -1456,11 +1456,14 @@ impl Board {
     /// is down, which a guarded task's hold waits on.
     fn activate(self: &Rc<Self>, id: &str, key: Option<u32>) {
         let Some(v) = self.task(id) else { return };
-        if matches!(v.phase, Phase::Failed | Phase::Seen) {
-            self.open_log(id);
-            // It failed as the finger came down: the next key is not for it.
+        if v.phase == Phase::Failed {
             if now_corrected() - v.since < keys::FRESH_FAILURE {
+                // It failed as the finger came down: the press was not for its
+                // log, and the next key is not either.
+                self.open_log(id);
                 self.guard_log();
+            } else {
+                self.read_log(id);
             }
             return;
         }
@@ -1547,6 +1550,18 @@ impl Board {
         self.log_guard.set(g);
     }
 
+    /// Opens a log because it was asked for, which acknowledges the failure.
+    fn read_log(self: &Rc<Self>, id: &str) {
+        self.open_log(id);
+        self.acknowledge(id);
+    }
+
+    fn acknowledge(&self, id: &str) {
+        if self.connected.get() && self.task(id).is_some_and(|v| v.phase == Phase::Failed) {
+            self.send_quiet(Request::Ack { phase: AckPhase::All, id: Some(id.to_string()) });
+        }
+    }
+
     fn open_log(self: &Rc<Self>, id: &str) {
         let Some(v) = self.task(id) else { return };
         self.close_menu();
@@ -1592,6 +1607,7 @@ impl Board {
             }
             't' => {
                 if self.send(Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None }) {
+                    self.acknowledge(&id);
                     self.hide();
                 }
             }
@@ -1982,7 +1998,7 @@ impl Board {
                 self.close_menu();
                 self.send(Request::Stop { id });
             }
-            Action::Log => self.open_log(&id),
+            Action::Log => self.read_log(&id),
             Action::Editor => {
                 self.close_menu();
                 if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file: None, line: None, tool: None, dir: None }) {
