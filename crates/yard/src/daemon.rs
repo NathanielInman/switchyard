@@ -1168,12 +1168,12 @@ impl Daemon {
             Request::Exec { dir, argv, env, mem, follow } => {
                 let r = self.exec(dir, argv, env, mem, repo.unwrap_or_default(), follow);
                 if let (true, Some(run)) = (follow && r.ok, r.run) {
-                    write_reply(&mut stream, r);
-                    self.follow(run, stream, conn);
                     // Once its caller knows the run, a daemon that dies knows it too.
                     if self.queue_dirty {
                         self.save_queue();
                     }
+                    write_reply(&mut stream, r);
+                    self.follow(run, stream, conn);
                     return;
                 }
                 r
@@ -1242,11 +1242,11 @@ impl Daemon {
         if write_line(&mut stream, &last) && !over {
             self.lost.remove(&run);
             self.followers.push(Follower { conn, run, stream, last });
-        }
-    }
         } else if !over {
             // Its caller went away before it was answered.
             self.lost_caller(run);
+        }
+    }
 
     /// A follower's connection closed. A run that still waits for the line
     /// gets a moment for its caller to come back.
@@ -1963,9 +1963,14 @@ impl Daemon {
                 self.queue_dirty = true;
                 self.rest(id);
                 let r = self.rt(id);
-                let run = r.pending.take().and_then(|p| p.run);
+                let pending = r.pending.take();
                 // The next run was asked for when it is asked for.
                 r.requested = None;
+                // A booking that got as far as the queue is not booked again.
+                if let Some(at) = pending.as_ref().and_then(|p| p.booked) {
+                    self.unbook(id, at);
+                }
+                let run = pending.and_then(|p| p.run);
                 if let Some(run) = run {
                     let end = RunEnd { outcome: Outcome::Stopped, code: 0, message: Some("removed from the queue".into()), log: None };
                     self.end_run(run, id, String::new(), end);
@@ -2092,6 +2097,9 @@ impl Daemon {
             if let Some(b) = self.rt(&def.id).meta.as_ref().and_then(|m| m.busiest) {
                 self.history.record_cpu(def.stats_id(), b);
             }
+            if let Some(p) = self.rt(&def.id).meta.as_ref().and_then(|m| m.peak) {
+                self.history.record_mem(def.stats_id(), p);
+            }
             if rec.run_cmd.is_some() {
                 if let Some(m) = self.rt(&def.id).meta.as_mut() {
                     m.launch_started = Some(now());
@@ -2107,9 +2115,6 @@ impl Daemon {
                     sys::notify(&def.label, &format!("Built in {}, launching", duration(secs)), "low");
                 }
                 self.rt(&def.id).clear_live();
-            if let Some(p) = self.rt(&def.id).meta.as_ref().and_then(|m| m.peak) {
-                self.history.record_mem(def.stats_id(), p);
-            }
                 self.launch_unit(&def, rec);
             } else {
                 self.cleanup_run(rec.id);
@@ -3929,6 +3934,17 @@ mod tests {
     }
 
     #[test]
+    fn a_light_build_does_not_hold_its_whole_cap() {
+        const G: u64 = 1 << 30;
+        assert_eq!(expected_mem(16 * G, G, None, false), 16 * G, "too new to say");
+        assert_eq!(expected_mem(16 * G, G, None, true), 2 * G);
+        assert_eq!(expected_mem(16 * G, 0, None, true), 16 * G, "never measured");
+        assert_eq!(expected_mem(16 * G, 0, Some(3 * G), false), 6 * G);
+        assert_eq!(expected_mem(16 * G, 5 * G, Some(3 * G), false), 10 * G);
+        assert_eq!(expected_mem(16 * G, 12 * G, Some(3 * G), true), 16 * G, "never past the cap");
+    }
+
+    #[test]
     fn run_ids_grow_past_2027_and_past_the_old_ones() {
         let ms = |secs: f64| first_run_id(secs);
         // 1800000000 is 2027-01-15, where the old ids wrapped.
@@ -3946,17 +3962,6 @@ mod tests {
         assert_eq!(env.get("MINE").map(String::as_str), Some("x"));
         assert!(!env.contains_key("SWITCHYARD_RUNTIME_DIR"), "{env:?}");
         let env = task_env(&cfg, |k| (k == "SWITCHYARD_RUNTIME_DIR").then(|| "/iso".into()));
-    #[test]
-    fn a_light_build_does_not_hold_its_whole_cap() {
-        const G: u64 = 1 << 30;
-        assert_eq!(expected_mem(16 * G, G, None, false), 16 * G, "too new to say");
-        assert_eq!(expected_mem(16 * G, G, None, true), 2 * G);
-        assert_eq!(expected_mem(16 * G, 0, None, true), 16 * G, "never measured");
-        assert_eq!(expected_mem(16 * G, 0, Some(3 * G), false), 6 * G);
-        assert_eq!(expected_mem(16 * G, 5 * G, Some(3 * G), false), 10 * G);
-        assert_eq!(expected_mem(16 * G, 12 * G, Some(3 * G), true), 16 * G, "never past the cap");
-    }
-
         assert_eq!(env.get("SWITCHYARD_RUNTIME_DIR").map(String::as_str), Some("/iso"));
     }
 
