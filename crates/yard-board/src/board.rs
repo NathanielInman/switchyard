@@ -628,7 +628,7 @@ impl Board {
     fn fetch_history(&self) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if let Ok(r) = yard_core::protocol::request(&Request::History { id: None, limit: Some(800) }) {
+            if let Ok(r) = yard_core::protocol::request(&Request::History { id: None, limit: None }) {
                 if let Some(h) = r.history {
                     let _ = tx.send_blocking(Msg::History(*h));
                 }

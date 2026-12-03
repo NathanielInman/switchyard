@@ -8,7 +8,12 @@ use std::time::{Duration, SystemTime};
 use yard_core::history::RunRecord;
 use yard_core::paths;
 
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// How long a record is kept, and the most the file may hold (tens of
+/// thousands of runs): past it the oldest go early.
+const KEEP_SECS: f64 = 400.0 * 86400.0;
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// How many records a feed gets unless it asks for more.
+pub const FEED: usize = 800;
 const LOGS_PER_TASK: usize = 20;
 const LOG_COPY_BYTES: u64 = 2 * 1024 * 1024;
 /// How long what execs wrote is kept, and how much of it at most: History's
@@ -34,30 +39,58 @@ pub fn append(rec: &RunRecord) {
             let _ = writeln!(f, "{line}");
         }
     }
-    // Keep the file bounded: past the limit, drop the older half.
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let lines: Vec<&str> = text.lines().collect();
-            let keep = &lines[lines.len() / 2..];
-            let tmp = path.with_extension("jsonl.tmp");
-            if std::fs::write(&tmp, keep.join("\n") + "\n").is_ok() {
-                let _ = std::fs::rename(tmp, &path);
-            }
-        }
+        trim(&path, 0.0, MAX_BYTES / 4 * 3);
     }
+}
+
+/// Drops records that ended before `since`, then the oldest until the rest
+/// fits in `bytes`.
+fn trim(path: &Path, since: f64, bytes: u64) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let lines: Vec<&str> = text.lines().collect();
+    // In the order they ended, so the first recent one decides.
+    let ended = |l: &str| serde_json::from_str::<RunRecord>(l).map(|r| r.ended).ok();
+    let mut from = if since > 0.0 { lines.iter().position(|l| ended(l).is_some_and(|e| e >= since)).unwrap_or(0) } else { 0 };
+    let mut size: u64 = lines[from..].iter().map(|l| l.len() as u64 + 1).sum();
+    while size > bytes && from < lines.len() {
+        size -= lines[from].len() as u64 + 1;
+        from += 1;
+    }
+    if from == 0 {
+        return;
+    }
+    let keep: String = lines[from..].iter().flat_map(|l| [l, "\n"]).collect();
+    let _ = crate::history::write_whole(path, &keep);
+}
+
+/// Drops records past their time.
+pub fn expire_records(now: f64) {
+    trim(&file(), now - KEEP_SECS, MAX_BYTES);
 }
 
 /// The newest `limit` records, oldest first, optionally for one task.
 pub fn read(task: Option<&str>, limit: usize) -> Vec<RunRecord> {
+    read_since(task, limit, f64::MAX)
+}
+
+/// The newest `limit` records and every one that ended at `since` or later,
+/// however many, oldest first, optionally for one task.
+pub fn read_since(task: Option<&str>, limit: usize, since: f64) -> Vec<RunRecord> {
     let Ok(text) = std::fs::read_to_string(file()) else { return vec![] };
-    let mut out: Vec<RunRecord> = text
-        .lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
-        .filter(|r| task.is_none_or(|t| r.task == t))
-        .take(limit)
-        .collect();
+    let mut out = newest(text.lines().rev(), task, limit, since);
     out.reverse();
+    out
+}
+
+fn newest<'a>(lines: impl Iterator<Item = &'a str>, task: Option<&str>, limit: usize, since: f64) -> Vec<RunRecord> {
+    let mut out: Vec<RunRecord> = vec![];
+    for r in lines.filter_map(|l| serde_json::from_str::<RunRecord>(l).ok()).filter(|r| task.is_none_or(|t| r.task == t)) {
+        if out.len() >= limit && r.ended < since {
+            break;
+        }
+        out.push(r);
+    }
     out
 }
 
@@ -154,6 +187,43 @@ fn expire_in(copies: &Path, log_dir: &Path, keep: &HashSet<PathBuf>, now: System
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(run: u64, ended: f64) -> String {
+        format!(
+            r#"{{"run":{run},"task":"t","label":"t","requested":{ended},"started":{ended},"ended":{ended},"outcome":"ok","build_secs":60}}"#
+        )
+    }
+
+    #[test]
+    fn a_week_is_as_long_as_it_is() {
+        let now = 1_800_000_000.0;
+        // 1,500 runs in six days, then older ones.
+        let mut all: Vec<String> = (0..1500).map(|i| line(i, now - i as f64 * 345.0)).collect();
+        all.extend((1500..1700).map(|i| line(i, now - 8.0 * 86400.0 - i as f64)));
+        let got = newest(all.iter().map(String::as_str), None, 800, now - 7.0 * 86400.0);
+        assert_eq!(got.len(), 1500);
+        assert_eq!(newest(all.iter().map(String::as_str), None, 1600, now - 7.0 * 86400.0).len(), 1600);
+        assert_eq!(newest(all.iter().map(String::as_str), None, 5, f64::MAX).len(), 5);
+        let w = yard_core::history::week_stats(&got, now);
+        assert_eq!((w.runs, w.building_secs), (1500, 90_000.0));
+    }
+
+    #[test]
+    fn records_go_by_age_and_then_by_size() {
+        let f = std::env::temp_dir().join(format!("yard-trim-{}.jsonl", std::process::id()));
+        let text: String = (0..100).map(|i| line(1000 + i, 1000.0 + i as f64) + "\n").collect();
+        std::fs::write(&f, &text).unwrap();
+        trim(&f, 0.0, u64::MAX);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+        trim(&f, 1090.0, u64::MAX);
+        let left = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(left.lines().count(), 10);
+        trim(&f, 0.0, left.len() as u64 / 2);
+        let left = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(left.lines().count(), 5);
+        assert!(left.lines().last().unwrap().contains("\"run\":1099,"), "{left}");
+        let _ = std::fs::remove_file(&f);
+    }
 
     #[test]
     fn exec_logs_expire_by_age_and_count() {

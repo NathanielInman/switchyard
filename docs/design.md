@@ -448,8 +448,8 @@ its `trigger`: `manual`, `schedule`, `timer` or `mark`) and
 keeps a copy of the end of its log under `history/logs/<task>/<run>.log`, the
 20 written last per task. A run id is the milliseconds since 1970 its daemon
 started at, times a million, plus a counter, so ids grow across restarts; ids
-from before that scheme are smaller, and stay valid. The file is trimmed by
-half past 8 MB.
+from before that scheme are smaller, and stay valid. Records are kept for 400
+days, and the newest 24 MB of them once the file passes 32.
 
 The daemon answers `{"cmd":"history"}` with the records, the episode feed and
 the week's numbers, computed in its local timezone:
@@ -462,7 +462,8 @@ the week's numbers, computed in its local timezone:
   slower or more names the step that grew ("+23% next build"); retries and
   queue waits over a minute get a chip.
 - **The week.** Time building, time waiting on the main line, the flakiest
-  step (most retries) and the task that slowed down the most.
+  step (most retries) and the task that slowed down the most. It covers the
+  last seven days whatever their number of runs; the feed shows the newest 800.
 
 Both boards show the feed as a History tab and a task's runs as a strip: one
 bar per run, height for time, color for outcome, the middle half of passing

@@ -502,9 +502,12 @@ fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord]) -> Episode {
     }
 }
 
-/// The week in four numbers.
+/// How far back "this week" goes.
+pub const WEEK_SECS: f64 = 7.0 * 86400.0;
+
+/// The week in four numbers. `records` has to hold all of it.
 pub fn week_stats(records: &[RunRecord], now: f64) -> WeekStats {
-    let week: Vec<&RunRecord> = records.iter().filter(|r| now - r.ended < 7.0 * 86400.0).collect();
+    let week: Vec<&RunRecord> = records.iter().filter(|r| now - r.ended < WEEK_SECS).collect();
     let mut s = WeekStats { runs: week.len(), ..Default::default() };
     let mut retries: BTreeMap<String, u32> = BTreeMap::new();
     for r in &week {

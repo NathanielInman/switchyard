@@ -591,6 +591,19 @@ fn task_env(cfg: &Config, var: impl Fn(&str) -> Option<String>) -> BTreeMap<Stri
     env
 }
 
+/// The feed's records, and the week's figures: those go by time, whatever the
+/// number of records asked for.
+fn history_data(id: Option<&str>, limit: usize) -> HistoryData {
+    use chrono::Offset;
+    let offset = chrono::Local::now().offset().fix().local_minus_utc() as i64;
+    yard_core::history::set_local_offset(offset);
+    let t = now();
+    let all = crate::runlog::read_since(id, limit, t - yard_core::history::WEEK_SECS);
+    let week = yard_core::history::week_stats(&all, t);
+    let records = all[all.len().saturating_sub(limit)..].to_vec();
+    HistoryData { offset, days: yard_core::history::episodes(&records, t), week, records }
+}
+
 /// Where a watched timer's last run's journal is written.
 fn timer_log(id: &str) -> PathBuf {
     paths::state_dir().join("timers").join(format!("{}.log", manifest::unit_safe(id)))
@@ -866,7 +879,13 @@ impl Daemon {
                 Reply::ok()
             }
             Request::History { id, limit } => {
-                Reply { ok: true, history: Some(Box::new(self.history_data(id.as_deref(), limit.unwrap_or(600)))), ..Default::default() }
+                // Weeks of runs to read: off the event loop.
+                std::thread::spawn(move || {
+                    let h = history_data(id.as_deref(), limit.unwrap_or(crate::runlog::FEED));
+                    let r = Reply { ok: true, history: Some(Box::new(h)), ..Default::default() };
+                    write_line(&mut stream, &serde_json::to_string(&r).unwrap_or_default());
+                });
+                return;
             }
             Request::Shelf => {
                 self.shelf_data(stream);
@@ -2194,20 +2213,6 @@ impl Daemon {
         });
     }
 
-    fn history_data(&self, id: Option<&str>, limit: usize) -> yard_core::protocol::HistoryData {
-        use chrono::Offset;
-        let offset = chrono::Local::now().offset().fix().local_minus_utc() as i64;
-        yard_core::history::set_local_offset(offset);
-        let records = crate::runlog::read(id, limit);
-        let t = now();
-        yard_core::protocol::HistoryData {
-            offset,
-            days: yard_core::history::episodes(&records, t),
-            week: yard_core::history::week_stats(&records, t),
-            records,
-        }
-    }
-
     // ----------------------------------------------------------- the clock
 
     fn tick(&mut self) {
@@ -2277,7 +2282,10 @@ impl Daemon {
         }
         let keep: std::collections::HashSet<PathBuf> = self.tasks.iter().map(|t| t.log.clone()).collect();
         let logs = self.cfg.log_dir();
-        std::thread::spawn(move || crate::runlog::expire(&logs, &keep, std::time::SystemTime::now()));
+        std::thread::spawn(move || {
+            crate::runlog::expire(&logs, &keep, std::time::SystemTime::now());
+        });
+        crate::runlog::expire_records(now());
     }
 
     /// Works out each scheduled task's next run, again only when its schedule

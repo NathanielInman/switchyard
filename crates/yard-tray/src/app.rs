@@ -518,7 +518,7 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            if let Ok(r) = yard_core::protocol::request(&Request::History { id: None, limit: Some(800) }) {
+            if let Ok(r) = yard_core::protocol::request(&Request::History { id: None, limit: None }) {
                 if let Some(h) = r.history {
                     let _ = tx.send(Msg::History(*h));
                     ctx.request_repaint();
