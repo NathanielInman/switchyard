@@ -75,6 +75,11 @@ impl Approvals {
         Approvals { problem: Some(problem), ..new }
     }
 
+    /// Still the first start after an older version.
+    pub fn upgrading(&self) -> bool {
+        self.upgrading
+    }
+
     fn started(&self) {
         let _ = std::fs::create_dir_all(&self.dir);
         let _ = std::fs::write(marker(&self.dir), "Schedules from repo manifests need approving since this file was written.\n");

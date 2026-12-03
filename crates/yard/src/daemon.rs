@@ -893,7 +893,9 @@ impl Daemon {
         self.rt.retain(|k, _| ids.contains(k));
         self.queue.retain(|k| ids.contains(k));
         self.queue_dirty = true;
-        if known {
+        // No config file says nothing about which repos there are (one is being
+        // put back, say), so it does not end the first start.
+        if known && (!self.approvals.upgrading() || paths::config_file().exists()) {
             self.approvals.take_over(&self.tasks, &found.broken, &self.cfg.shell, now());
         }
         self.review();
