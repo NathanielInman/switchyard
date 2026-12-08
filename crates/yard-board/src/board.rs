@@ -3,7 +3,9 @@
 use crate::logview::LogView;
 use crate::tile::Tile;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
+use bar_anchor::keys::Press as KeyPress;
 use bar_anchor::motion::{self, animations_enabled, Motion};
+use bar_anchor::widgets::{self, Footer, Notice, Tabs, Tone, TOAST};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -11,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use yard_core::grid;
-use yard_core::keys::{self, Act, Ctx, Focus, Guard, Held, Key, MenuKind, Mods, Page};
+use yard_core::keys::{self, Act, Ctx, Focus, Guard, Key, MenuKind, Mods, Page};
 use yard_core::manifest::Confirm;
 use yard_core::model::*;
 use yard_core::press::{needs_hold, Hold, Press, RunArgs};
@@ -54,7 +56,7 @@ enum Mode {
 }
 
 /// What each position in the tab row opens.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabKind {
     Grid(usize),
     History,
@@ -131,11 +133,10 @@ pub struct Board {
     /// watch, wired the way every drawer is.
     drawer: Rc<Drawer>,
     window: gtk::ApplicationWindow,
-    tabs_box: gtk::Box,
-    tabs_scroller: gtk::ScrolledWindow,
-    /// What the tab row shows, so it is rebuilt only when that changes.
-    tabs_shown: RefCell<(Vec<grid::TabLabel>, usize)>,
-    offline: gtk::Label,
+    tabs: Tabs<TabKind>,
+    /// The offline banner, and what stands until it is fixed (a version
+    /// mismatch, a message the board cannot read).
+    notice: Notice,
     panel: gtk::Box,
     search: gtk::Entry,
     problems: gtk::Label,
@@ -153,7 +154,7 @@ pub struct Board {
     inspect_rev: Cell<u64>,
     recent: gtk::Box,
     recent_shown: RefCell<Vec<(String, String)>>,
-    footer: gtk::Label,
+    footer: Footer,
     menu_holder: gtk::Box,
     tx: async_channel::Sender<Msg>,
 
@@ -170,43 +171,18 @@ pub struct Board {
     shelf_rows: RefCell<Vec<ShelfRow>>,
     hold: RefCell<Option<Hold<u32>>>,
     press: RefCell<Option<Press>>,
-    /// The keycodes that are down.
-    held: RefCell<Held<u32>>,
     log_guard: Cell<Guard>,
     /// When the newest failure that opened by itself failed.
     failure_shown: Cell<f64>,
-    toast_until: Cell<Option<Instant>>,
     last_slow: Cell<Option<Instant>>,
     connected: Cell<bool>,
-}
-
-fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    if !class.is_empty() {
-        l.add_css_class(class);
-    }
-    l.set_xalign(0.0);
-    l
 }
 
 impl Board {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Board> {
         // ---- header
-        let tabs_box =
-            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(2).accessible_role(gtk::AccessibleRole::TabList).build();
-        tabs_box.add_css_class("tabs");
         // More tabs than fit scroll, by wheel and to the active one.
-        let tabs_scroller = gtk::ScrolledWindow::new();
-        tabs_scroller.set_child(Some(&tabs_box));
-        tabs_scroller.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-        tabs_scroller.set_hexpand(true);
-        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        let adj = tabs_scroller.hadjustment();
-        wheel.connect_scroll(move |_, _, dy| {
-            adj.set_value(adj.value() + dy * 40.0);
-            glib::Propagation::Stop
-        });
-        tabs_scroller.add_controller(wheel);
+        let tabs = Tabs::new(&[], true);
         let search = gtk::Entry::new();
         search.add_css_class("search");
         search.set_placeholder_text(Some("/  to filter"));
@@ -214,13 +190,12 @@ impl Board {
         search.set_focusable(true);
         search.update_property(&[gtk::accessible::Property::Label("Filter")]);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        header.append(&tabs_scroller);
+        header.append(tabs.widget());
         header.append(&search);
 
-        let offline = gtk::Label::builder().xalign(0.0).wrap(true).visible(false).accessible_role(gtk::AccessibleRole::Alert).build();
-        offline.add_css_class("strip");
-        offline.add_css_class("offline");
-        let problems = label("", "strip");
+        let notice = Notice::new();
+        notice.widget().set_accessible_role(gtk::AccessibleRole::Alert);
+        let problems = widgets::label("", &["strip"]);
         problems.add_css_class("caution");
         problems.set_visible(false);
         problems.set_wrap(true);
@@ -238,7 +213,7 @@ impl Board {
         flow.set_row_spacing(8);
         flow.set_valign(gtk::Align::Start);
         flow.set_focusable(false);
-        let empty = label("", "dim");
+        let empty = widgets::label("", &["dim"]);
         empty.set_xalign(0.5);
         empty.set_margin_top(30);
         empty.set_margin_bottom(30);
@@ -282,17 +257,16 @@ impl Board {
         let recent = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         recent.add_css_class("recent");
 
-        let footer = label("", "footer");
-        footer.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let footer = Footer::new();
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.append(&header);
-        body.append(&offline);
+        body.append(notice.widget());
         body.append(&problems);
         body.append(&line.root);
         body.append(&stack);
         body.append(&recent);
-        body.append(&footer);
+        body.append(footer.widget());
 
         let menu_holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu_holder.set_halign(gtk::Align::Center);
@@ -325,10 +299,8 @@ impl Board {
         let b = Rc::new(Board {
             drawer,
             window,
-            tabs_box,
-            tabs_scroller,
-            tabs_shown: RefCell::new((vec![], usize::MAX)),
-            offline,
+            tabs,
+            notice,
             panel,
             search,
             problems,
@@ -361,10 +333,8 @@ impl Board {
             shelf_rows: RefCell::new(vec![]),
             hold: RefCell::new(None),
             press: RefCell::new(None),
-            held: RefCell::new(Held::default()),
             log_guard: Cell::new(Guard::default()),
             failure_shown: Cell::new(0.0),
-            toast_until: Cell::new(None),
             last_slow: Cell::new(None),
             connected: Cell::new(false),
         });
@@ -391,7 +361,6 @@ impl Board {
         self.drawer.on_close(move |_| {
             if let Some(b) = w.upgrade() {
                 b.let_go();
-                b.held.borrow_mut().clear();
                 b.close_menu();
             }
         });
@@ -413,29 +382,35 @@ impl Board {
             }
         });
 
-        // Keyboard.
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // Keyboard: the drawers' convention (chords pass to GTK, a letter
+        // acts once per press), then the board's own map.
         let w = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, code, state| match w.upgrade() {
-            Some(b) => b.key_pressed(key, code, state),
+        let keyboard = bar_anchor::keys::attach(&self.window, move |p| match w.upgrade() {
+            Some(b) => b.key_pressed(p),
             None => glib::Propagation::Proceed,
         });
         let w = Rc::downgrade(self);
-        keys.connect_key_released(move |_, _, code, _| {
+        keyboard.connect_chords(move |p| match w.upgrade() {
+            Some(b) => b.chord_pressed(p),
+            None => glib::Propagation::Proceed,
+        });
+        let w = Rc::downgrade(self);
+        keyboard.connect_released(move |code| {
             if let Some(b) = w.upgrade() {
                 b.key_released(code);
             }
         });
-        self.window.add_controller(keys);
         // Without the keyboard a release is never heard of.
         let w = Rc::downgrade(self);
-        self.window.connect_is_active_notify(move |win| {
+        keyboard.connect_inactive(move || {
             if let Some(b) = w.upgrade() {
-                if !win.is_active() {
-                    b.let_go();
-                    b.held.borrow_mut().clear();
-                }
+                b.let_go();
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.tabs.connect_selected(move |kind| {
+            if let Some(b) = w.upgrade() {
+                b.select_tab(kind);
             }
         });
 
@@ -534,7 +509,7 @@ impl Board {
                 },
                 Event::Bar(_) | Event::Undecoded { state: false } => {}
                 Event::Undecoded { state: true } => {
-                    self.set_notice(Some("The daemon sent something this board cannot read: restart the board."))
+                    self.notice.set_standing(Some(("The daemon sent something this board cannot read: restart the board.", Tone::Error)))
                 }
             },
         }
@@ -543,19 +518,13 @@ impl Board {
     fn set_connected(&self, on: bool) {
         self.connected.set(on);
         if on {
-            self.set_notice(None);
+            self.notice.set_offline(None);
             self.panel.remove_css_class("stale-data");
         } else {
-            self.set_notice(Some("Not connected to the Switchyard daemon. This is the last it said; reconnecting."));
+            self.notice.set_offline(Some("Not connected to the Switchyard daemon. This is the last it said; reconnecting."));
             self.panel.add_css_class("stale-data");
             self.let_go();
         }
-    }
-
-    /// The banner over everything: why what is shown can't be taken at its word.
-    fn set_notice(&self, text: Option<&str>) {
-        self.offline.set_text(text.unwrap_or_default());
-        self.offline.set_visible(text.is_some());
     }
 
     /// Whether a request can be made now. Says so when it can't: what the
@@ -593,7 +562,7 @@ impl Board {
     fn apply_snapshot(self: &Rc<Self>, s: Snapshot) {
         CLOCK_SKEW.with(|c| c.set(s.now - now()));
         let notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| capitalize(&m) + ".");
-        self.set_notice(notice.as_deref());
+        self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
         let geometry_changed = self.snap.borrow().as_ref().is_none_or(|o| o.board != s.board);
         if geometry_changed {
             self.drawer.set_geometry(s.board.width as f64, s.board.max_height, s.board.gap as f64);
@@ -737,7 +706,6 @@ impl Board {
             self.search.set_text("");
             *self.selected.borrow_mut() = None;
             self.let_go();
-            self.held.borrow_mut().clear();
             // A fresh failure opens straight to its log, once. That is not reading it.
             let failed = self.snap.borrow().as_ref().and_then(|s| yard_core::status::fresh_failure(&s.tasks, self.failure_shown.get()));
             match failed {
@@ -815,7 +783,7 @@ impl Board {
         }
     }
 
-    /// Twice a second: clocks, log follow, toast expiry.
+    /// Twice a second: clocks and the log's follow.
     fn slow_tick(self: &Rc<Self>) {
         let now = now_corrected();
         let snap = self.snap.borrow().clone();
@@ -834,10 +802,6 @@ impl Board {
             if let Some(v) = self.task(&id) {
                 self.log.update_head(&v);
             }
-        }
-        if self.toast_until.get().is_some_and(|t| Instant::now() >= t) {
-            self.toast_until.set(None);
-            self.render_footer();
         }
     }
 
@@ -868,77 +832,15 @@ impl Board {
             let Some(s) = snap.as_ref() else { return };
             grid::tab_labels(s, self.shelf.borrow().as_ref().map(|d| d.tools.len()).unwrap_or(0))
         };
-        let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-        // Rebuilding on every snapshot would take the button from under a click.
-        let (rebuild, moved) = {
-            let shown = self.tabs_shown.borrow();
-            (shown.0 != labels, shown.1 != active)
-        };
-        if rebuild {
-            self.build_tabs(&labels);
+        let kinds = self.tab_kinds();
+        let items: Vec<(TabKind, &str)> = kinds.iter().copied().zip(labels.iter().map(|t| t.name.as_str())).collect();
+        self.tabs.set_items(&items);
+        for (kind, t) in kinds.iter().zip(&labels) {
+            self.tabs.set_badge(*kind, (t.count > 0).then_some(t.count as u32), t.failed > 0);
         }
-        if rebuild || moved {
-            let mut i = 0;
-            let mut c = self.tabs_box.first_child();
-            while let Some(b) = c {
-                if i == active {
-                    b.add_css_class("active");
-                } else {
-                    b.remove_css_class("active");
-                }
-                b.update_state(&[gtk::accessible::State::Selected(Some(i == active))]);
-                c = b.next_sibling();
-                i += 1;
-            }
-            // Once the new widths are laid out.
-            let w = Rc::downgrade(self);
-            glib::timeout_add_local_once(Duration::from_millis(60), move || {
-                if let Some(b) = w.upgrade() {
-                    b.reveal_tab();
-                }
-            });
-        }
-        *self.tabs_shown.borrow_mut() = (labels, active);
-    }
-
-    fn build_tabs(self: &Rc<Self>, labels: &[grid::TabLabel]) {
-        while let Some(c) = self.tabs_box.first_child() {
-            self.tabs_box.remove(&c);
-        }
-        for (i, t) in labels.iter().enumerate() {
-            let b = gtk::Button::builder().accessible_role(gtk::AccessibleRole::Tab).focusable(false).build();
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            row.append(&gtk::Label::new(Some(&t.name)));
-            if t.count > 0 {
-                row.append(&label(&t.count.to_string(), "count"));
-            }
-            if t.failed > 0 {
-                row.append(&label(&format!("✕{}", t.failed), "alert"));
-            }
-            b.set_child(Some(&row));
-            b.update_property(&[gtk::accessible::Property::Label(&t.spoken())]);
-            let w = Rc::downgrade(self);
-            b.connect_clicked(move |_| {
-                if let Some(b) = w.upgrade() {
-                    b.select_tab(i);
-                }
-            });
-            self.tabs_box.append(&b);
-        }
-    }
-
-    /// Scrolls the tab row to the active tab.
-    fn reveal_tab(&self) {
-        let mut c = self.tabs_box.first_child();
-        while let Some(b) = c {
-            c = b.next_sibling();
-            if b.has_css_class("active") {
-                if let Some(r) = b.compute_bounds(&self.tabs_box) {
-                    let adj = self.tabs_scroller.hadjustment();
-                    let (left, right) = (r.x() as f64, (r.x() + r.width()) as f64);
-                    adj.set_value(grid::reveal(adj.value(), adj.page_size(), left, right));
-                }
-            }
+        let current = self.current_tab();
+        if self.tabs.current() != Some(current) {
+            self.tabs.select(current);
         }
     }
 
@@ -965,10 +867,9 @@ impl Board {
         }
     }
 
-    fn select_tab(self: &Rc<Self>, i: usize) {
+    fn select_tab(self: &Rc<Self>, kind: TabKind) {
         self.close_menu();
         self.let_go();
-        let Some(kind) = self.tab_kinds().get(i).copied() else { return };
         if kind == TabKind::History {
             self.open_history();
         } else if kind == TabKind::Inspection {
@@ -1177,10 +1078,8 @@ impl Board {
             return;
         }
         *self.recent_shown.borrow_mut() = shown;
-        while let Some(c) = self.recent.first_child() {
-            self.recent.remove(&c);
-        }
-        let l = label("Recent", "dim");
+        widgets::clear(&self.recent);
+        let l = widgets::label("Recent", &["dim"]);
         self.recent.append(&l);
         for t in recent {
             let l = gtk::Label::new(Some(&t.label));
@@ -1203,33 +1102,23 @@ impl Board {
     }
 
     fn render_footer(&self) {
-        if self.toast_until.get().is_some() {
+        let menu = self.menu.borrow().as_ref().map(|m| keys::menu_hints(m.kind()));
+        if let Some(hints) = menu {
+            self.footer.set_hints(&hints);
             return;
         }
-        self.footer.remove_css_class("error");
-        self.footer.remove_css_class("toast");
-        let menu = self.menu.borrow().as_ref().map(|m| keys::menu_footer(m.kind()));
-        let text = menu.unwrap_or_else(|| keys::footer(self.page(), self.line.root.is_visible()).to_string());
-        if text.is_empty() {
-            if let Mode::Log(id) = &*self.mode.borrow() {
-                if let Some(v) = self.task(id) {
-                    self.footer.set_text(&format!("{}   t tail in a terminal", v.log));
-                    return;
-                }
+        // The log's footer is its file.
+        if let Mode::Log(id) = &*self.mode.borrow() {
+            if let Some(v) = self.task(id) {
+                self.footer.set_hints(&[("", &v.log), ("t", "tail in a terminal")]);
+                return;
             }
         }
-        self.footer.set_text(&text);
+        self.footer.set_hints(keys::footer_hints(self.page(), self.line.root.is_visible()));
     }
 
     fn toast(&self, text: &str, error: bool) {
-        self.footer.set_text(text);
-        self.footer.add_css_class("toast");
-        if error {
-            self.footer.add_css_class("error");
-        } else {
-            self.footer.remove_css_class("error");
-        }
-        self.toast_until.set(Some(Instant::now() + Duration::from_millis(3200)));
+        self.footer.toast(text, if error { Tone::Error } else { Tone::Info }, TOAST);
     }
 
     fn set_mode(&self, m: Mode) {
@@ -1282,7 +1171,7 @@ impl Board {
         let snap = self.snap.borrow().clone();
         let now = now_corrected();
         let section = |list: &gtk::ListBox, text: &str| {
-            let l = label(text, "section");
+            let l = widgets::label(text, &["section"]);
             let row = gtk::ListBoxRow::new();
             row.set_child(Some(&l));
             row.set_selectable(false);
@@ -1294,16 +1183,16 @@ impl Board {
         // fainter than what the bind does.
         let item = |list: &gtk::ListBox, name: &str, desc: &str, tags: &str| {
             let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            let n = label(name, "name");
+            let n = widgets::label(name, &["name"]);
             n.set_width_chars(22);
             n.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            let d = label(desc, "dim");
+            let d = widgets::label(desc, &["dim"]);
             d.set_ellipsize(gtk::pango::EllipsizeMode::End);
             d.set_hexpand(true);
             b.append(&n);
             b.append(&d);
             if !tags.is_empty() {
-                let t = label(tags, "tags");
+                let t = widgets::label(tags, &["tags"]);
                 t.set_xalign(1.0);
                 t.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 t.set_max_width_chars(26);
@@ -1585,9 +1474,7 @@ impl Board {
             self.let_go();
         }
         *self.menu.borrow_mut() = None;
-        while let Some(c) = self.menu_holder.first_child() {
-            self.menu_holder.remove(&c);
-        }
+        widgets::clear(&self.menu_holder);
         self.menu_holder.set_visible(false);
         self.render_footer();
     }
@@ -1598,18 +1485,18 @@ impl Board {
         let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
         box_.add_css_class("menu");
         box_.set_size_request(340, -1);
-        let t = label(title, "title");
+        let t = widgets::label(title, &["title"]);
         box_.append(&t);
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);
         let mut bars = vec![];
         for (i, it) in items.iter().enumerate() {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            let l = label(&it.label, it.class.unwrap_or(""));
+            let l = widgets::label(&it.label, it.class.as_slice());
             l.set_hexpand(true);
             row.append(&l);
             if !it.detail.is_empty() {
-                row.append(&label(&it.detail, "dim"));
+                row.append(&widgets::label(&it.detail, &["dim"]));
             }
             if let Some(k) = it.key {
                 let key = match k {
@@ -2006,41 +1893,59 @@ impl Board {
 
     // ------------------------------------------------------------- keyboard
 
-    fn key_pressed(self: &Rc<Self>, key: gdk::Key, code: u32, state: gdk::ModifierType) -> glib::Propagation {
-        use glib::Propagation::{Proceed, Stop};
-        if !self.drawer.is_open() {
-            return Proceed;
-        }
-        let fresh = self.held.borrow_mut().down(code);
+    /// What a key means here, from the board's key map.
+    fn act_for(&self, p: &KeyPress) -> Act {
+        let state = p.mods;
         let mods = Mods {
-            shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+            shift: state.contains(gdk::ModifierType::SHIFT_MASK) || p.key == gdk::Key::ISO_Left_Tab,
             ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
             alt: state.contains(gdk::ModifierType::ALT_MASK),
             logo: state.intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK | gdk::ModifierType::HYPER_MASK),
         };
-        let mods = Mods { shift: mods.shift || key == gdk::Key::ISO_Left_Tab, ..mods };
         let ctx = Ctx {
             page: self.page(),
             focus: self.focus(),
             line: self.line.root.is_visible(),
             log_ready: self.log_guard.get().ready(Instant::now()),
         };
-        let act = keys::act(ctx, translate(key), mods, fresh);
+        let act = keys::act(ctx, translate(p.key), mods, p.fresh);
         if std::env::var_os("SWITCHYARD_DEBUG").is_some() {
-            eprintln!("key {:?} state {state:?} fresh {fresh} {:?} {:?} -> {act:?}", key.name(), ctx.page, ctx.focus);
+            eprintln!("key {:?} state {state:?} fresh {} {:?} {:?} -> {act:?}", p.key.name(), p.fresh, ctx.page, ctx.focus);
         }
-        match act {
+        act
+    }
+
+    fn key_pressed(self: &Rc<Self>, p: KeyPress) -> glib::Propagation {
+        use glib::Propagation::{Proceed, Stop};
+        if !self.drawer.is_open() {
+            return Proceed;
+        }
+        match self.act_for(&p) {
             // The entries' own "activate" follows, after any input method.
             Act::Text | Act::Submit => Proceed,
             a => {
-                self.perform(a, Some(code));
+                self.perform(a, Some(p.code));
                 Stop
             }
         }
     }
 
+    /// Ctrl+L and Ctrl+C are the board's; every other chord is GTK's.
+    fn chord_pressed(self: &Rc<Self>, p: KeyPress) -> glib::Propagation {
+        use glib::Propagation::{Proceed, Stop};
+        if !self.drawer.is_open() {
+            return Proceed;
+        }
+        match self.act_for(&p) {
+            a @ (Act::ToggleLine | Act::CopySelection) => {
+                self.perform(a, Some(p.code));
+                Stop
+            }
+            _ => Proceed,
+        }
+    }
+
     fn key_released(self: &Rc<Self>, code: u32) {
-        self.held.borrow_mut().up(&code);
         if self.inspect.key_up(code) {
             self.toast("Released early. Nothing changed.", false);
         }
@@ -2109,12 +2014,16 @@ impl Board {
             }
             Act::Back => self.back(),
             Act::NextTab | Act::PrevTab => {
-                let kinds = self.tab_kinds();
-                let n = kinds.len().max(1);
-                let cur = kinds.iter().position(|k| *k == self.current_tab()).unwrap_or(0);
-                self.select_tab(if act == Act::PrevTab { (cur + n - 1) % n } else { (cur + 1) % n });
+                let by = if act == Act::PrevTab { -1 } else { 1 };
+                if let Some(kind) = widgets::step(&self.tab_kinds(), Some(self.current_tab()), by) {
+                    self.select_tab(kind);
+                }
             }
-            Act::Tab(i) => self.select_tab(i),
+            Act::Tab(i) => {
+                if let Some(kind) = self.tab_kinds().get(i).copied() {
+                    self.select_tab(kind);
+                }
+            }
             Act::Move(m) => {
                 let next = grid::step(self.selected_pos(), self.order.borrow().len(), self.columns(), m);
                 if let Some(i) = next {

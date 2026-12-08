@@ -339,7 +339,7 @@ Switchyard tasks to a repo.
 | <kbd>Shift</kbd> + letter | its variants | |
 | <kbd>/</kbd> | filter | |
 | arrows, <kbd>Enter</kbd> | move, run the selected tile | scroll |
-| <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>9</kbd> | switch tabs | |
+| <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>9</kbd> | switch tabs | switch tabs |
 | <kbd>ctrl</kbd>+<kbd>l</kbd> | main line: train or timeline | |
 | <kbd>y</kbd> | | copy the error with context |
 | <kbd>ctrl</kbd>+<kbd>c</kbd> | | copy the selected text |
@@ -351,7 +351,7 @@ Switchyard tasks to a repo.
 | letters, <kbd>Shift</kbd>+<kbd>Enter</kbd> (Shelf) | filter it; the selected tool's man page | |
 | <kbd>w</kbd> <kbd>b</kbd> (Inspection) | hold to clear an open repo's merged worktrees or branches | |
 | <kbd>t</kbd> <kbd>e</kbd> (Inspection) | a terminal or your editor in the selected repo | |
-| <kbd>Esc</kbd> | close | back |
+| <kbd>Esc</kbd> | back (clear the filter), then close | back |
 
 ## Theming
 

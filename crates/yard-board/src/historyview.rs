@@ -2,6 +2,7 @@
 //! per run) with a card for the selected run.
 
 use bar_anchor::palette::{self, unit};
+use bar_anchor::widgets;
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -49,15 +50,6 @@ fn mark_color(m: &str) -> (f64, f64, f64) {
         "retry" => CAUTION,
         _ => GO,
     }
-}
-
-fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    if !class.is_empty() {
-        l.add_css_class(class);
-    }
-    l.set_xalign(0.0);
-    l
 }
 
 /// The shape a state has besides its color.
@@ -217,10 +209,10 @@ impl HistoryView {
         let strip_root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let strip_lamp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let strip_title = label("", "hist-name");
+        let strip_title = widgets::label("", &["hist-name"]);
         strip_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let strip_sub = label("", "dim");
-        let strip_callout = label("", "hist-callout");
+        let strip_sub = widgets::label("", &["dim"]);
+        let strip_callout = widgets::label("", &["hist-callout"]);
         strip_callout.set_hexpand(true);
         strip_callout.set_xalign(1.0);
         strip_callout.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -314,27 +306,23 @@ impl HistoryView {
     }
 
     pub fn render_feed(self: &Rc<Self>) {
-        while let Some(c) = self.stats.first_child() {
-            self.stats.remove(&c);
-        }
-        while let Some(c) = self.feed.first_child() {
-            self.feed.remove(&c);
-        }
+        widgets::clear(&self.stats);
+        widgets::clear(&self.feed);
         let data = self.data.borrow().clone();
         let Some(d) = data else {
-            self.feed.append(&label("Loading history…", "dim"));
+            self.feed.append(&widgets::label("Loading history…", &["dim"]));
             return;
         };
         let w = &d.week;
         let stat = |v: &str, k: &str, warn: bool| {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
             b.add_css_class("hist-stat");
-            let l = label(v, "v");
+            let l = widgets::label(v, &["v"]);
             if warn {
                 l.add_css_class("caution");
             }
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            let k = label(k, "k");
+            let k = widgets::label(k, &["k"]);
             k.set_ellipsize(gtk::pango::EllipsizeMode::End);
             b.append(&l);
             b.append(&k);
@@ -351,7 +339,7 @@ impl HistoryView {
             None => self.stats.append(&stat("steady", "no task got slower", false)),
         }
         if d.records.is_empty() {
-            let l = label("Nothing has run yet. Finished runs show up here, folded into episodes by day.", "dim");
+            let l = widgets::label("Nothing has run yet. Finished runs show up here, folded into episodes by day.", &["dim"]);
             l.set_wrap(true);
             l.set_margin_top(20);
             self.feed.append(&l);
@@ -360,7 +348,7 @@ impl HistoryView {
         }
         let mut rows = vec![];
         for (day, eps) in self.episodes() {
-            let l = label(&day, "hist-day");
+            let l = widgets::label(&day, &["hist-day"]);
             self.feed.append(&l);
             for e in eps {
                 let row = self.episode_row(&e);
@@ -377,7 +365,7 @@ impl HistoryView {
         outer.add_css_class("row");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         line.append(&lamp_widget(e.lamp.clone()));
-        let who = label(&e.who, "who");
+        let who = widgets::label(&e.who, &["who"]);
         who.set_width_chars(13);
         who.set_max_width_chars(13);
         who.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -385,20 +373,20 @@ impl HistoryView {
         let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
         text.set_hexpand(true);
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let what = label(&e.what, "what");
+        let what = widgets::label(&e.what, &["what"]);
         what.set_ellipsize(gtk::pango::EllipsizeMode::End);
         top.append(&what);
         if let Some((t, k)) = &e.chip {
-            let c = label(t, "badge");
+            let c = widgets::label(t, &["badge"]);
             c.add_css_class(tone(k));
             top.append(&c);
         }
         text.append(&top);
-        let sub = label(&e.sub, "dim");
+        let sub = widgets::label(&e.sub, &["dim"]);
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         text.append(&sub);
         line.append(&text);
-        let when = label(&e.when, "dim");
+        let when = widgets::label(&e.when, &["dim"]);
         when.set_valign(gtk::Align::Start);
         line.append(&when);
         outer.append(&line);
@@ -406,7 +394,7 @@ impl HistoryView {
             let more = gtk::Box::new(gtk::Orientation::Vertical, 4);
             more.set_margin_start(24);
             more.append(&marks_widget(&e.marks));
-            let det = label(&e.detail, "dim");
+            let det = widgets::label(&e.detail, &["dim"]);
             det.set_wrap(true);
             more.append(&det);
             let btn = gtk::Button::with_label(&format!("o  open {}'s runs", e.who));
@@ -517,9 +505,7 @@ impl HistoryView {
         self.strip_title.set_text(&label_text);
         let days = runs.first().map(|r| ((runs.last().unwrap().ended - r.started) / 86400.0).ceil().max(1.0) as u32).unwrap_or(0);
         self.strip_sub.set_text(&format!("{} runs over {} day{}", runs.len(), days, if days == 1 { "" } else { "s" }));
-        while let Some(c) = self.strip_lamp.first_child() {
-            self.strip_lamp.remove(&c);
-        }
+        widgets::clear(&self.strip_lamp);
         let lamp = match runs.last().map(|r| r.outcome) {
             Some(Outcome::Failed) => Lamp::Stop,
             Some(_) => Lamp::Go,
@@ -642,11 +628,9 @@ impl HistoryView {
     }
 
     fn render_card(self: &Rc<Self>) {
-        while let Some(c) = self.card.first_child() {
-            self.card.remove(&c);
-        }
+        widgets::clear(&self.card);
         let Some(r) = self.selected_run() else {
-            self.card.append(&label("No runs yet.", "dim"));
+            self.card.append(&widgets::label("No runs yet.", &["dim"]));
             return;
         };
         let runs = self.strip_runs();
@@ -658,8 +642,8 @@ impl HistoryView {
             _ => Lamp::Go,
         };
         top.append(&lamp_widget(lamp));
-        top.append(&label(&format!("{} · run {}", r.label, r.run % 100_000), "who"));
-        let when = label(&format!("{} {}", day_name(r.ended), yard_core::history::clock_time(r.started)), "dim");
+        top.append(&widgets::label(&format!("{} · run {}", r.label, r.run % 100_000), &["who"]));
+        let when = widgets::label(&format!("{} {}", day_name(r.ended), yard_core::history::clock_time(r.started)), &["dim"]);
         when.set_hexpand(true);
         top.append(&when);
         let (txt, kind) = match r.outcome {
@@ -667,7 +651,7 @@ impl HistoryView {
             Outcome::Failed => (format!("failed after {}", duration(r.work_secs())), "stop"),
             Outcome::Stopped | Outcome::Missed => (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), "caution"),
         };
-        let chip = label(&txt, "badge");
+        let chip = widgets::label(&txt, &["badge"]);
         chip.add_css_class(kind);
         top.append(&chip);
         self.card.append(&top);
@@ -715,7 +699,7 @@ impl HistoryView {
             self.card.append(&bar);
         }
         if let Some(e) = &r.error {
-            let l = label(&e.text, "hist-err");
+            let l = widgets::label(&e.text, &["hist-err"]);
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
             self.card.append(&l);
         }
@@ -776,9 +760,9 @@ impl HistoryView {
             }
             let f = gtk::Box::new(gtk::Orientation::Vertical, 0);
             f.add_css_class("hist-fact");
-            let l = label(&b, "b");
+            let l = widgets::label(&b, &["b"]);
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            let s = label(&k, "dim");
+            let s = widgets::label(&k, &["dim"]);
             s.set_ellipsize(gtk::pango::EllipsizeMode::End);
             f.append(&l);
             f.append(&s);

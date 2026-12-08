@@ -171,6 +171,11 @@ fn resolve(ctx: Ctx, key: Key, mods: Mods) -> Act {
             _ => Act::Nothing,
         };
     }
+    // Tab goes from tab to tab whatever has the keyboard, the filter and a
+    // menu too: the drawers' shared convention.
+    if key == Key::Tab {
+        return if mods.shift { Act::PrevTab } else { Act::NextTab };
+    }
     match ctx.focus {
         Focus::Entry => match key {
             Key::Escape => Act::MenuClose,
@@ -192,7 +197,7 @@ fn resolve(ctx: Ctx, key: Key, mods: Mods) -> Act {
             Key::Enter => Act::Submit,
             Key::Down if ctx.page == Page::Shelf => Act::ListMove(1),
             Key::Up if ctx.page == Page::Shelf => Act::ListMove(-1),
-            Key::Down | Key::Tab => Act::FilterDown,
+            Key::Down => Act::FilterDown,
             _ => Act::Text,
         },
         Focus::Page => page(ctx, key, mods),
@@ -201,8 +206,6 @@ fn resolve(ctx: Ctx, key: Key, mods: Mods) -> Act {
 
 fn page(ctx: Ctx, key: Key, mods: Mods) -> Act {
     let tab_key = match key {
-        Key::Tab if mods.shift => Some(Act::PrevTab),
-        Key::Tab => Some(Act::NextTab),
         Key::Char(c @ '1'..='9') => Some(Act::Tab(c as usize - '1' as usize)),
         _ => None,
     };
@@ -214,7 +217,7 @@ fn page(ctx: Ctx, key: Key, mods: Mods) -> Act {
             Key::Down | Key::Char('j') => Act::LogScroll(0.15),
             Key::Up | Key::Char('k') => Act::LogScroll(-0.15),
             Key::Char(c) if ctx.log_ready && !mods.shift && "yerfat".contains(c) => Act::LogKey(c),
-            _ => Act::Nothing,
+            _ => tab_key.unwrap_or(Act::Nothing),
         },
         Page::Strip => match key {
             Key::Escape | Key::Backspace => Act::Back,
@@ -316,17 +319,39 @@ impl Guard {
     }
 }
 
-/// The footer's key list for a page. The log's is its file, so it has none.
-pub fn footer(page: Page, line: bool) -> &'static str {
+/// The footer's keys for a page, each a key and what it does. The log's
+/// footer is its file, so it has none.
+pub fn footer_hints(page: Page, line: bool) -> &'static [(&'static str, &'static str)] {
     match page {
-        Page::Grid if line => "a-z run   shift variants   / filter   ^l line view   tab next   esc close",
-        Page::Grid => "a-z run   shift variants   / filter   tab next   esc close",
-        Page::Log => "",
-        Page::Shelf => "↑↓ move   ↵ run   shift ↵ man page   type to filter   tab next   esc close",
-        Page::History => "↑↓ move   ↵ expand   o open runs   / filter   tab next   esc close",
-        Page::Inspection => "↑↓ move   ↵ open   w b hold to clear   t terminal   e editor   / filter   # tag   esc close",
-        Page::Strip => "←→ runs   r replay   l log   y copy error   esc back",
+        Page::Grid if line => {
+            &[("a-z", "run"), ("shift", "variants"), ("/", "filter"), ("^l", "line view"), ("tab", "next"), ("esc", "close")]
+        }
+        Page::Grid => &[("a-z", "run"), ("shift", "variants"), ("/", "filter"), ("tab", "next"), ("esc", "close")],
+        Page::Log => &[],
+        Page::Shelf => &[("↑↓", "move"), ("↵", "run"), ("shift ↵", "man page"), ("", "type to filter"), ("tab", "next"), ("esc", "close")],
+        Page::History => &[("↑↓", "move"), ("↵", "expand"), ("o", "open runs"), ("/", "filter"), ("tab", "next"), ("esc", "close")],
+        Page::Inspection => &[
+            ("↑↓", "move"),
+            ("↵", "open"),
+            ("w b", "hold to clear"),
+            ("t", "terminal"),
+            ("e", "editor"),
+            ("/", "filter"),
+            ("#", "tag"),
+            ("esc", "close"),
+        ],
+        Page::Strip => &[("←→", "runs"), ("r", "replay"), ("l", "log"), ("y", "copy error"), ("esc", "back")],
     }
+}
+
+/// The footer's key list for a page, as one line.
+pub fn footer(page: Page, line: bool) -> String {
+    hint_line(footer_hints(page, line))
+}
+
+/// Keys and what they do as one line: `key what   key what`.
+pub fn hint_line(hints: &[(&str, &str)]) -> String {
+    hints.iter().map(|(k, what)| if k.is_empty() { what.to_string() } else { format!("{k} {what}") }).collect::<Vec<_>>().join("   ")
 }
 
 /// What a menu offers, for its footer.
@@ -343,22 +368,27 @@ pub enum MenuKind {
     Value,
 }
 
-pub fn menu_footer(m: MenuKind) -> String {
+/// A menu's footer keys, each a key and what it does.
+pub fn menu_hints(m: MenuKind) -> Vec<(&'static str, &'static str)> {
     match m {
-        MenuKind::TypeName => "type the name   ↵ run   esc back".into(),
-        MenuKind::Value => "type a value   ↵ run   esc back".into(),
+        MenuKind::TypeName => vec![("", "type the name"), ("↵", "run"), ("esc", "back")],
+        MenuKind::Value => vec![("", "type a value"), ("↵", "run"), ("esc", "back")],
         MenuKind::Choices { digits, stars, hold } => {
-            let mut s = String::from(if hold { "hold ↵ to run" } else { "↵ choose" });
+            let mut v = vec![if hold { ("hold ↵", "to run") } else { ("↵", "choose") }];
             if digits {
-                s.push_str("   1-9 pick");
+                v.push(("1-9", "pick"));
             }
             if stars {
-                s.push_str("   s star");
+                v.push(("s", "star"));
             }
-            s.push_str("   esc back");
-            s
+            v.push(("esc", "back"));
+            v
         }
     }
+}
+
+pub fn menu_footer(m: MenuKind) -> String {
+    hint_line(&menu_hints(m))
 }
 
 #[cfg(test)]
@@ -466,8 +496,16 @@ mod tests {
             assert_eq!(press(p, Key::Tab, PLAIN), Act::NextTab);
             assert_eq!(press(p, Key::Tab, SHIFT), Act::PrevTab);
         }
-        assert_eq!(press(Page::Log, Key::Char('3'), PLAIN), Act::Nothing);
+        assert_eq!(press(Page::Log, Key::Char('3'), PLAIN), Act::Tab(2));
         assert_eq!(act(on(Page::Grid, Focus::Filter), Key::Char('3'), PLAIN, true), Act::Text);
+        // Tab moves between tabs from the filter and a menu too.
+        for f in [Focus::Page, Focus::Filter, Focus::Menu, Focus::Entry] {
+            for p in PAGES {
+                assert_eq!(act(on(p, f), Key::Tab, PLAIN, true), Act::NextTab);
+                assert_eq!(act(on(p, f), Key::Tab, SHIFT, true), Act::PrevTab);
+            }
+        }
+        assert_eq!(act(on(Page::Grid, Focus::Filter), Key::Down, PLAIN, true), Act::FilterDown);
     }
 
     #[test]
@@ -488,5 +526,7 @@ mod tests {
             "hold ↵ to run   1-9 pick   s star   esc back"
         );
         assert!(!footer(Page::Shelf, true).contains("m man"));
+        assert_eq!(footer(Page::Grid, false), "a-z run   shift variants   / filter   tab next   esc close");
+        assert_eq!(footer(Page::Shelf, false), "↑↓ move   ↵ run   shift ↵ man page   type to filter   tab next   esc close");
     }
 }

@@ -486,8 +486,9 @@ words (`status`) and log reading (`logtail`). Their colors are bar-anchor's
 
 - **Disconnected.** When the daemon's socket closes the board stays up with a
   banner, dims what it last heard and refuses to run anything until it is
-  connected again. A hold in progress ends. The banner also says when the
-  daemon speaks another version (see Protocol) and which to restart.
+  connected again. A hold in progress ends. A line under the tabs (on the
+  Linux board, bar-anchor's notice line, in red) says when the daemon speaks
+  another version (see Protocol) and which to restart.
 - **Narrow panels.** Tabs that don't fit scroll (by wheel, and to the active
   one), the filter keeps its width, and the main line's stats give way before
   its title does.
@@ -1074,7 +1075,8 @@ resolve against the task directory.
   because of use.
 - A `yard exec` run's tile comes after every configured task's, so it takes no
   other tile's letter while it is there.
-- A tab counts its tasks and, in red, the failed ones ("5 ✕1").
+- A tab counts its tasks and marks one holding a failure with a red "!"
+  ("5 !"; the tray board still counts them, "5 ✕1").
 - The recent strip shows the five most recently run tasks that are not pinned
   on the current tab.
 - Search ranks by frecency: each run adds weight that halves every 7 days.
@@ -1158,7 +1160,7 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 | Grid | arrows, Enter | move, run the selected tile (hold Enter for guarded tasks) |
 | Grid | Space | variants for the selected tile |
 | Every tab | `/` | filter (not in a task's strip) |
-| Every tab | Tab, Shift+Tab, 1-9 | switch tabs |
+| Every tab | Tab, Shift+Tab, 1-9 | switch tabs (Tab from the filter and a menu too; 1-9 in a log too) |
 | Filter | Enter | what Enter does on the tab: run the outlined tile or Shelf row, open the selected episode or repo |
 | Filter | Down | leave the filter for the tab (in the Shelf: move) |
 | Menu | arrows or `j` `k`, Enter | move, choose; hold Enter (or the row's own key, or the mouse on it) for a guarded row |
@@ -1188,9 +1190,12 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 
 Both boards take the table from `yard_core::keys`, which also says:
 
-- A key acts once per press. Only moving, scrolling and typing repeat.
+- A key acts once per press. Only moving, scrolling and typing repeat. The
+  Linux board follows bar-anchor's convention, where a held letter or Space
+  never repeats, so there `j`, `k` and Space move or scroll once per press.
 - With Ctrl, Alt or Super down a letter does nothing but ctrl+l and, in a log,
-  ctrl+c. Shift, not the letter's case, opens variants, so Caps Lock changes
+  ctrl+c; on the Linux board every other chord goes to GTK, and while the
+  filter has the keyboard ctrl+l is the filter's too. Shift, not the letter's case, opens variants, so Caps Lock changes
   nothing.
 - Enter with nothing selected runs nothing. The selection is a task's, stays
   with it when the grid changes, and is scrolled into view.

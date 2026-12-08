@@ -3,7 +3,7 @@
 
 use crate::historyview::BRIGHT;
 use bar_anchor::motion::{Motion, Spring};
-use bar_anchor::widgets::{set_status, Status};
+use bar_anchor::widgets::{self, set_status, Status};
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -48,7 +48,7 @@ pub struct Tile {
     sub: gtk::Label,
     status: gtk::Label,
     progress: gtk::DrawingArea,
-    spark: gtk::DrawingArea,
+    spark: widgets::Spark,
     badges: gtk::Box,
     /// The task's own target as a chip ("web ●", "deck 23▼").
     places: gtk::Box,
@@ -105,11 +105,11 @@ impl Tile {
         progress.set_margin_top(4);
         progress.set_visible(false);
 
-        let spark = gtk::DrawingArea::new();
-        spark.set_content_height(22);
-        spark.add_css_class("spark");
-        spark.set_margin_top(3);
-        spark.set_visible(false);
+        // Memory over the run: the last 30 samples, new ones at the right.
+        let spark = widgets::Spark::new(22);
+        spark.set_slots(30);
+        spark.widget().set_margin_top(3);
+        spark.widget().set_visible(false);
 
         let badges = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         badges.set_margin_top(3);
@@ -123,7 +123,7 @@ impl Tile {
         root.append(&sub);
         root.append(&status);
         root.append(&progress);
-        root.append(&spark);
+        root.append(spark.widget());
         root.append(&badges);
         root.append(&places);
 
@@ -221,51 +221,6 @@ impl Tile {
                 }
             }
         });
-
-        let weak = Rc::downgrade(self);
-        self.spark.set_draw_func(move |area, cr, w, h| {
-            let Some(t) = weak.upgrade() else { return };
-            let v = t.view.borrow();
-            let data = &v.mem_history;
-            if data.len() < 2 {
-                return;
-            }
-            let (r, g, b, _) = rgba(area);
-            let (w, h) = (w as f64, h as f64);
-            let max = data.iter().copied().max().unwrap_or(1).max(1) as f64 * 1.15;
-            let n = data.len().max(30);
-            let step = w / (n - 1) as f64;
-            let x0 = w - step * (data.len() - 1) as f64;
-            let pt = |i: usize, val: u64| (x0 + step * i as f64, h - 1.0 - (val as f64 / max) * (h - 3.0));
-            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.05);
-            cr.set_line_width(1.0);
-            cr.move_to(0.0, h - 0.5);
-            cr.line_to(w, h - 0.5);
-            let _ = cr.stroke();
-            let (fx, fy) = pt(0, data[0]);
-            cr.move_to(fx, h);
-            cr.line_to(fx, fy);
-            for (i, val) in data.iter().enumerate().skip(1) {
-                let (x, y) = pt(i, *val);
-                cr.line_to(x, y);
-            }
-            let (lx, ly) = pt(data.len() - 1, data[data.len() - 1]);
-            cr.line_to(lx, h);
-            cr.close_path();
-            cr.set_source_rgba(r, g, b, 0.16);
-            let _ = cr.fill();
-            let (fx, fy) = pt(0, data[0]);
-            cr.move_to(fx, fy);
-            for (i, val) in data.iter().enumerate().skip(1) {
-                let (x, y) = pt(i, *val);
-                cr.line_to(x, y);
-            }
-            cr.set_source_rgba(r, g, b, 0.95);
-            cr.set_line_width(1.5);
-            let _ = cr.stroke();
-            cr.arc(lx, ly, 2.4, 0.0, 2.0 * PI);
-            let _ = cr.fill();
-        });
     }
 
     fn pulse_phase(&self) -> f64 {
@@ -332,7 +287,7 @@ impl Tile {
         let tone = status_of(v);
         set_status(&self.root, tone);
         set_status(&self.lamp, tone);
-        set_status(&self.spark, tone);
+        self.spark.set_status(tone);
         if matches!(v.phase, Phase::Queued | Phase::Waiting) {
             self.root.add_css_class("waiting");
         } else {
@@ -354,8 +309,9 @@ impl Tile {
         let building = v.phase == Phase::Building;
         self.progress.set_visible(building);
         let show_spark = matches!(v.phase, Phase::Building | Phase::Running) && v.mem_history.len() >= 2;
-        self.spark.set_visible(show_spark);
-        self.spark.queue_draw();
+        self.spark.widget().set_visible(show_spark);
+        let mem: Vec<f64> = v.mem_history.iter().map(|m| *m as f64).collect();
+        self.spark.set(&mem, None);
         self.progress.queue_draw();
         self.lamp.queue_draw();
         self.update_badges(v);
@@ -365,9 +321,7 @@ impl Tile {
     /// The place this task fills, as a chip; the tile's edge takes its state
     /// while the task itself has nothing louder to say.
     fn update_places(&self, v: &TaskView, now: f64) {
-        while let Some(c) = self.places.first_child() {
-            self.places.remove(&c);
-        }
+        widgets::clear(&self.places);
         let target = status::tile_target(v);
         if let Some(t) = target {
             let l = gtk::Label::new(Some(&t.chip()));
@@ -388,9 +342,7 @@ impl Tile {
     }
 
     fn update_badges(&self, v: &TaskView) {
-        while let Some(c) = self.badges.first_child() {
-            self.badges.remove(&c);
-        }
+        widgets::clear(&self.badges);
         let mut any = false;
         let add = |text: String, class: Option<&str>| {
             let l = gtk::Label::new(Some(&text));

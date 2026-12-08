@@ -3,6 +3,7 @@
 //! its details and the clean-up actions.
 
 use crate::historyview::{state_lamp, Shape, BRIGHT, CAUTION, DIM, FROST, GO, IDLE, STOP};
+use bar_anchor::widgets;
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -13,31 +14,19 @@ use yard_core::inspect::{span, ActionKind, InspectionData, Lamp, Repo, Severity}
 use yard_core::model::ago;
 use yard_core::size::human;
 
-/// How long an action key or button has to be held.
-const HOLD_MS: f64 = 1200.0;
-
 pub enum Action {
     Act(String, ActionKind),
     Terminal(String),
     Editor(String),
 }
 
-struct Hold {
+/// An action being held: its timing (by keycode, none for the mouse) is
+/// bar-anchor's, for as long as every drawer's.
+struct Held {
     dir: String,
     kind: ActionKind,
-    started: Instant,
-    /// The keycode being held; none for the mouse.
-    key: Option<u32>,
+    hold: widgets::Hold<u32>,
     bar: gtk::ProgressBar,
-}
-
-fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    if !class.is_empty() {
-        l.add_css_class(class);
-    }
-    l.set_xalign(0.0);
-    l
 }
 
 fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
@@ -117,7 +106,7 @@ pub struct InspectView {
     pub selected: Cell<usize>,
     expanded: RefCell<Option<String>>,
     rows: RefCell<Vec<(gtk::Box, Repo)>>,
-    hold: RefCell<Option<Hold>>,
+    hold: RefCell<Option<Held>>,
     on_action: RefCell<Option<Rc<dyn Fn(Action)>>>,
 }
 
@@ -213,16 +202,14 @@ impl InspectView {
 
     pub fn render(self: &Rc<Self>) {
         for b in [&self.stats, &self.list] {
-            while let Some(c) = b.first_child() {
-                b.remove(&c);
-            }
+            widgets::clear(b);
         }
         while let Some(c) = self.chips.first_child() {
             self.chips.remove(&c);
         }
         let data = self.data.borrow().clone();
         let Some(d) = data else {
-            self.list.append(&label("Reading your repos…", "dim"));
+            self.list.append(&widgets::label("Reading your repos…", &["dim"]));
             self.rows.borrow_mut().clear();
             return;
         };
@@ -230,12 +217,12 @@ impl InspectView {
         let stat = |v: &str, k: &str, class: &str| {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
             b.add_css_class("hist-stat");
-            let l = label(v, "v");
+            let l = widgets::label(v, &["v"]);
             if !class.is_empty() {
                 l.add_css_class(class);
             }
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            let k = label(k, "k");
+            let k = widgets::label(k, &["k"]);
             k.set_ellipsize(gtk::pango::EllipsizeMode::End);
             b.append(&l);
             b.append(&k);
@@ -283,7 +270,7 @@ impl InspectView {
             } else {
                 "No repo matches the filter."
             };
-            let l = label(text, "dim");
+            let l = widgets::label(text, &["dim"]);
             l.set_wrap(true);
             l.set_margin_top(14);
             self.list.append(&l);
@@ -297,7 +284,7 @@ impl InspectView {
             if group.as_ref() != Some(&r.group) {
                 group = Some(r.group.clone());
                 if !r.group.is_empty() {
-                    self.list.append(&label(&r.group.to_uppercase(), "hist-day"));
+                    self.list.append(&widgets::label(&r.group.to_uppercase(), &["hist-day"]));
                 }
             }
             let row = self.repo_row(&r, i, now);
@@ -316,24 +303,24 @@ impl InspectView {
         outer.add_css_class("row");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         line.append(&lamp_widget(r.lamp));
-        let name = label(&r.name, "who");
+        let name = widgets::label(&r.name, &["who"]);
         name.set_width_chars(18);
         name.set_max_width_chars(18);
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         line.append(&name);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
         text.set_hexpand(true);
-        let head = label(&r.headline, "what");
+        let head = widgets::label(&r.headline, &["what"]);
         head.set_ellipsize(gtk::pango::EllipsizeMode::End);
         if r.lamp == Lamp::Quiet {
             head.add_css_class("dim");
         }
         text.append(&head);
-        let sub = label(&r.sub, "dim");
+        let sub = widgets::label(&r.sub, &["dim"]);
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         text.append(&sub);
         line.append(&text);
-        let when = label(&r.status.last_commit.map(|t| span(now - t)).unwrap_or_default(), "dim");
+        let when = widgets::label(&r.status.last_commit.map(|t| span(now - t)).unwrap_or_default(), &["dim"]);
         when.set_valign(gtk::Align::Start);
         line.append(&when);
         outer.append(&line);
@@ -354,7 +341,7 @@ impl InspectView {
 
     fn section(title: &str) -> gtk::Box {
         let b = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        b.append(&label(title, "section"));
+        b.append(&widgets::label(title, &["section"]));
         b
     }
 
@@ -373,7 +360,7 @@ impl InspectView {
         facts.set_row_spacing(4);
         facts.set_halign(gtk::Align::Start);
         let chip = |text: &str, class: &str| {
-            let c = label(text, "badge");
+            let c = widgets::label(text, &["badge"]);
             if !class.is_empty() {
                 c.add_css_class(class);
             }
@@ -408,7 +395,7 @@ impl InspectView {
             if let Some(lc) = w.last_commit {
                 t.push_str(&format!(" · last commit {}", ago(now - lc)));
             }
-            let l = label(&t, "dim");
+            let l = widgets::label(&t, &["dim"]);
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
             sec.append(&l);
         }
@@ -421,12 +408,12 @@ impl InspectView {
                 grid.set_column_spacing(14);
                 grid.set_row_spacing(1);
                 for (i, h) in sig.hotspots.iter().take(6).enumerate() {
-                    let f = label(&h.file, "");
+                    let f = widgets::label(&h.file, &[]);
                     f.set_hexpand(true);
                     f.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-                    let c = label(&h.changes.to_string(), "dim");
+                    let c = widgets::label(&h.changes.to_string(), &["dim"]);
                     c.set_xalign(1.0);
-                    let x = label(&h.fixes.to_string(), "caution");
+                    let x = widgets::label(&h.fixes.to_string(), &["caution"]);
                     x.set_xalign(1.0);
                     grid.attach(&f, 0, i as i32, 1, 1);
                     grid.attach(&c, 1, i as i32, 1, 1);
@@ -442,7 +429,7 @@ impl InspectView {
                     sig.months.iter().map(|m| m.commits).collect(),
                     sig.months.iter().map(|m| m.label.clone()).collect(),
                 ));
-                let note = label(&format!("{} commits in the window", sig.commits), "dim");
+                let note = widgets::label(&format!("{} commits in the window", sig.commits), &["dim"]);
                 note.set_valign(gtk::Align::Center);
                 row.append(&note);
                 sec.append(&row);
@@ -470,19 +457,19 @@ impl InspectView {
                         a.recent,
                         ago(now - a.last)
                     );
-                    let l = label(&t, if !a.me && r.mine && a.month > 0 { "caution" } else { "" });
+                    let l = widgets::label(&t, if !a.me && r.mine && a.month > 0 { &["caution"] } else { &[] });
                     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
                     sec.append(&l);
                 }
                 if let Some(top) = sig.authors.first().filter(|a| humans > 1 && a.recent == 0 && !a.bot) {
-                    sec.append(&label(&format!("{} wrote the most and has no commits in six months.", top.name), "caution"));
+                    sec.append(&widgets::label(&format!("{} wrote the most and has no commits in six months.", top.name), &["caution"]));
                 }
                 card.append(&sec);
             }
             if !sig.firefights.is_empty() {
                 let sec = Self::section(&format!("FIREFIGHTING · {} THIS YEAR", sig.firefights.len()));
                 for f in sig.firefights.iter().take(3) {
-                    let l = label(f, "dim");
+                    let l = widgets::label(f, &["dim"]);
                     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
                     sec.append(&l);
                 }
@@ -491,7 +478,7 @@ impl InspectView {
             if !sig.output.is_empty() {
                 let parts: Vec<String> = sig.output.iter().map(|o| format!("{} {}", o.dir, human(o.bytes))).collect();
                 let sec = Self::section("BUILD OUTPUT");
-                let l = label(&parts.join(" · "), "dim");
+                let l = widgets::label(&parts.join(" · "), &["dim"]);
                 l.set_wrap(true);
                 sec.append(&l);
                 card.append(&sec);
@@ -531,12 +518,11 @@ impl InspectView {
     fn action_button(self: &Rc<Self>, r: &Repo, kind: ActionKind, key: char, text: &str) -> gtk::Box {
         let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).accessible_role(gtk::AccessibleRole::Button).build();
         b.add_css_class("insp-act");
-        let l = label(&format!("{key}  {text} · hold"), "");
+        let l = widgets::label(&format!("{key}  {text} · hold"), &[]);
         b.append(&l);
         b.update_property(&[gtk::accessible::Property::Label(&format!("{text}, hold"))]);
-        let bar = gtk::ProgressBar::new();
-        bar.add_css_class("hold");
-        bar.set_fraction(0.0);
+        let bar = widgets::hold_bar();
+        bar.set_visible(true);
         b.append(&bar);
         let press = gtk::GestureClick::new();
         let w = Rc::downgrade(self);
@@ -571,7 +557,8 @@ impl InspectView {
     }
 
     fn start_hold(&self, dir: &str, kind: ActionKind, key: Option<u32>, bar: gtk::ProgressBar) {
-        *self.hold.borrow_mut() = Some(Hold { dir: dir.to_string(), kind, started: Instant::now(), key, bar });
+        *self.hold.borrow_mut() =
+            Some(Held { dir: dir.to_string(), kind, hold: widgets::Hold::new(key, Instant::now(), widgets::HOLD), bar });
     }
 
     pub fn cancel_hold(&self) -> bool {
@@ -595,9 +582,9 @@ impl InspectView {
                 self.cancel_hold();
                 return;
             }
-            let p = (h.started.elapsed().as_secs_f64() * 1000.0 / HOLD_MS).min(1.0);
-            h.bar.set_fraction(p);
-            p >= 1.0
+            let now = Instant::now();
+            h.bar.set_fraction(h.hold.progress(now));
+            h.hold.done(now)
         };
         if fired {
             if let Some(h) = self.hold.borrow_mut().take() {
@@ -625,7 +612,7 @@ impl InspectView {
 
     /// A key came up. Returns true when that ended a hold early.
     pub fn key_up(&self, code: u32) -> bool {
-        let mine = self.hold.borrow().as_ref().is_some_and(|h| h.key == Some(code));
+        let mine = self.hold.borrow().as_ref().is_some_and(|h| h.hold.held_by(&code));
         mine && self.cancel_hold()
     }
 

@@ -1755,7 +1755,7 @@ impl App {
         let text = match (&self.menu, &self.log, self.page()) {
             (Some(m), ..) => keys::menu_footer(m.kind()),
             (None, Some(l), Page::Log) => format!("{}   t tail in a terminal", l.tail.path().display()),
-            (None, _, page) => keys::footer(page, self.line_visible()).to_string(),
+            (None, _, page) => keys::footer(page, self.line_visible()),
         };
         p.text(pos2(rect.left() + 4.0, rect.center().y + 2.0), Align2::LEFT_CENTER, text, mono(11.0), DIM);
     }

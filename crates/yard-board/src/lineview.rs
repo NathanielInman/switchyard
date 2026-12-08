@@ -5,7 +5,7 @@
 //! two-way switch in the header (or ctrl+l) flips between them.
 
 use crate::historyview::{BRIGHT, CAUTION, DIM, FG, FROST, GO, STOP};
-use bar_anchor::widgets::{set_status, Status};
+use bar_anchor::widgets::{self, set_status, Status};
 use gtk::cairo;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -30,16 +30,14 @@ struct CarW {
     sub: gtk::Label,
     left: gtk::Label,
     right: gtk::Label,
-    bar: gtk::DrawingArea,
-    frac: Rc<Cell<Option<f64>>>,
+    bar: gtk::LevelBar,
 }
 
 pub struct LineView {
     pub root: gtk::Box,
     lamp: gtk::Label,
     label: gtk::Label,
-    gauge: gtk::DrawingArea,
-    gauge_frac: Rc<Cell<f64>>,
+    gauge: gtk::LevelBar,
     text: gtk::Label,
     train_btn: gtk::Button,
     tl_btn: gtk::Button,
@@ -57,15 +55,6 @@ pub struct LineView {
     on_open: OpenFn,
 }
 
-fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    if !class.is_empty() {
-        l.add_css_class(class);
-    }
-    l.set_xalign(0.0);
-    l
-}
-
 impl LineView {
     pub fn new() -> Rc<LineView> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -78,17 +67,14 @@ impl LineView {
         lamp.add_css_class("lamp");
         lamp.add_css_class("caution");
         // The stats give way first: the title keeps "Main line idle".
-        let title = label("", "");
+        let title = widgets::label("", &[]);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title.set_width_chars(MAIN_LINE.len() as i32);
         title.set_hexpand(true);
-        let gauge = gtk::DrawingArea::new();
-        gauge.add_css_class("gauge");
+        let gauge = widgets::meter(0.0, false);
         gauge.add_css_class("caution");
-        gauge.set_content_height(6);
-        gauge.set_content_width(90);
-        gauge.set_valign(gtk::Align::Center);
-        let text = label("", "dim");
+        gauge.set_size_request(90, -1);
+        let text = widgets::label("", &["dim"]);
         text.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let seg = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         seg.add_css_class("seg");
@@ -115,17 +101,16 @@ impl LineView {
         cars_scroll.set_propagate_natural_height(true);
 
         let timeline = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let stats = label("", "dim");
+        let stats = widgets::label("", &["dim"]);
         stats.add_css_class("line-stats");
         let chart = gtk::DrawingArea::new();
         chart.set_hexpand(true);
         chart.set_has_tooltip(true);
         chart.set_cursor_from_name(Some("pointer"));
-        let legend = label(
+        let legend = widgets::label(
             &format!("hatched: waiting   solid: ran   dashed: projected   ?: no clean run yet, {} guessed", line::approx(line::GUESS_SECS)),
-            "dim",
+            &["dim", "line-legend"],
         );
-        legend.add_css_class("line-legend");
         timeline.append(&stats);
         timeline.append(&chart);
         timeline.append(&legend);
@@ -140,7 +125,6 @@ impl LineView {
             lamp,
             label: title,
             gauge,
-            gauge_frac: Rc::new(Cell::new(0.0)),
             text,
             train_btn,
             tl_btn,
@@ -162,17 +146,6 @@ impl LineView {
     }
 
     fn wire(self: &Rc<Self>) {
-        let frac = self.gauge_frac.clone();
-        self.gauge.set_draw_func(move |area, cr, wd, ht| {
-            let c = area.color();
-            let (wd, ht) = (wd as f64, ht as f64);
-            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.1);
-            crate::tile::rounded(cr, 0.0, 0.0, wd, ht, ht / 2.0);
-            let _ = cr.fill();
-            cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 1.0);
-            crate::tile::rounded(cr, 0.0, 0.0, (wd * frac.get()).max(ht), ht, ht / 2.0);
-            let _ = cr.fill();
-        });
         let w = Rc::downgrade(self);
         self.train_btn.connect_clicked(move |_| {
             if let Some(v) = w.upgrade() {
@@ -270,12 +243,12 @@ impl LineView {
         } else if m.current.is_some() {
             let used = m.current_mem.unwrap_or(0);
             self.label.set_text("Main line");
-            self.gauge_frac.set((used as f64 / m.cap.max(1) as f64).clamp(0.0, 1.0));
+            widgets::set_meter(&self.gauge, used as f64 / m.cap.max(1) as f64, false);
             self.gauge.set_visible(true);
             self.set_stats(&join(format!("{} of {}", human(used), human(m.cap))));
         } else if m.waiting_memory {
             self.label.set_text(&format!("Main line: {} waiting for memory", head()));
-            self.gauge_frac.set(1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64));
+            widgets::set_meter(&self.gauge, 1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64), false);
             self.gauge.set_visible(true);
             self.set_stats(&join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))));
         } else {
@@ -283,7 +256,6 @@ impl LineView {
             self.gauge.set_visible(false);
             self.set_stats(&summary);
         }
-        self.gauge.queue_draw();
         self.render_cars(&plan.cars);
         self.stats.set_text(&plan.stats());
         self.chart.set_content_height((AXIS_H + plan.rows.len() as f64 * ROW_H + 4.0) as i32);
@@ -299,9 +271,7 @@ impl LineView {
     fn render_cars(&self, cars: &[Car]) {
         let key: Vec<(String, Option<usize>)> = cars.iter().map(|c| (c.id.clone(), c.place)).collect();
         if *self.car_key.borrow() != key {
-            while let Some(c) = self.cars.first_child() {
-                self.cars.remove(&c);
-            }
+            widgets::clear(&self.cars);
             let mut ws = vec![];
             for (i, c) in cars.iter().enumerate() {
                 if i > 0 {
@@ -330,9 +300,8 @@ impl LineView {
             }
             w.root.set_tooltip_text(Some(&format!("{}\nclick for its log", c.detail())));
             w.root.update_property(&[gtk::accessible::Property::Label(&c.detail())]);
-            w.frac.set(c.progress());
             w.bar.set_visible(c.progress().is_some());
-            w.bar.queue_draw();
+            widgets::set_meter(&w.bar, c.progress().unwrap_or(0.0), false);
         }
     }
 
@@ -344,36 +313,23 @@ impl LineView {
             root.add_css_class("engine");
         }
         root.set_cursor_from_name(Some("pointer"));
-        let what = label("", "car-what");
+        let what = widgets::label("", &["car-what"]);
         what.set_ellipsize(gtk::pango::EllipsizeMode::End);
         what.set_max_width_chars(20);
-        let sub = label("", "dim");
+        let sub = widgets::label("", &["dim"]);
         sub.add_css_class("car-sub");
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         sub.set_max_width_chars(22);
         let meta = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         meta.add_css_class("car-meta");
-        let left = label("", "waited");
+        let left = widgets::label("", &["waited"]);
         left.set_hexpand(true);
-        let right = label("", "dim");
+        let right = widgets::label("", &["dim"]);
         meta.append(&left);
         meta.append(&right);
-        let bar = gtk::DrawingArea::new();
-        bar.add_css_class("gauge");
+        let bar = widgets::meter(0.0, false);
         bar.add_css_class("caution");
-        bar.set_content_height(3);
-        let frac: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(None));
-        let f = frac.clone();
-        bar.set_draw_func(move |area, cr, wd, ht| {
-            let c = area.color();
-            let (wd, ht) = (wd as f64, ht as f64);
-            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.1);
-            crate::tile::rounded(cr, 0.0, 0.0, wd, ht, ht / 2.0);
-            let _ = cr.fill();
-            cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 1.0);
-            crate::tile::rounded(cr, 0.0, 0.0, (wd * f.get().unwrap_or(0.0)).max(ht), ht, ht / 2.0);
-            let _ = cr.fill();
-        });
+        bar.add_css_class("car-bar");
         bar.set_visible(false);
         root.append(&what);
         root.append(&sub);
@@ -391,7 +347,7 @@ impl LineView {
             }
         });
         root.add_controller(click);
-        CarW { root, what, sub, left, right, bar, frac }
+        CarW { root, what, sub, left, right, bar }
     }
 }
 
