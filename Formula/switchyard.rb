@@ -2,26 +2,26 @@
 class Switchyard < Formula
   desc "A dispatch board for the scripts you keep writing"
   homepage "https://github.com/NathanielInman/switchyard"
-  version "0.3.0"
+  version "0.4.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/NathanielInman/switchyard/releases/download/v0.3.0/switchyard-aarch64-apple-darwin.tar.gz"
-      sha256 "6c37912d0d2c368087c8e10e17eb87d761e8e471ceeaf55ebc5769f72556c955"
+      url "https://github.com/NathanielInman/switchyard/releases/download/v0.4.0/switchyard-aarch64-apple-darwin.tar.gz"
+      sha256 "39fa92d3510d69dccf8c3ce7f68eb02d1959f0bfe48ce8e8b9490b8d86611a5d"
     else
-      url "https://github.com/NathanielInman/switchyard/releases/download/v0.3.0/switchyard-x86_64-apple-darwin.tar.gz"
-      sha256 "e2ccf65101dd120c88bcc241357a81118854e5242f31245599c3ffac2e977db2"
+      url "https://github.com/NathanielInman/switchyard/releases/download/v0.4.0/switchyard-x86_64-apple-darwin.tar.gz"
+      sha256 "5508c79c0b338c9142a1c6ef7ee059fdba2e4b7a565e02db3d03468bf2ec9a59"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/NathanielInman/switchyard/releases/download/v0.3.0/switchyard-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "60904301bd48b333d69b0d9127bff31a11a7ccfb412384751fb3bd49af46861c"
+      url "https://github.com/NathanielInman/switchyard/releases/download/v0.4.0/switchyard-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "c0d0cfd517df10b921e6f82a966cb22b5fd8baaf76a6affed853a9f76e3df126"
     else
-      url "https://github.com/NathanielInman/switchyard/releases/download/v0.3.0/switchyard-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "410d7ea54f7934f994652441977cc39b388193d3f9ff5013f624c2f4f0cadefd"
+      url "https://github.com/NathanielInman/switchyard/releases/download/v0.4.0/switchyard-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "a23c4f4bf00a3d56d19c689fa27a59585f516527a2562867073d4cd3126a0fc1"
     end
   end
 
