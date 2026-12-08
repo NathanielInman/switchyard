@@ -80,55 +80,58 @@ pub fn run(args: &[String]) -> Result<i32> {
 // ------------------------------------------------------------------ Linux
 
 #[cfg(target_os = "linux")]
-fn unit_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| paths::home().join(".config")).join("systemd/user")
+use bar_anchor::setup::{self as units, KillMode, Start, Unit, SESSION};
+
+#[cfg(target_os = "linux")]
+const DOCS: &str = "https://github.com/NathanielInman/switchyard";
+#[cfg(target_os = "linux")]
+const DAEMON_UNIT: &str = "switchyard.service";
+#[cfg(target_os = "linux")]
+const BOARD_UNIT: &str = "switchyard-board.service";
+
+/// The daemon's unit. Tasks run in units of their own, so stopping the
+/// daemon stops only the daemon.
+#[cfg(target_os = "linux")]
+fn daemon_unit(yard: &Path) -> Unit {
+    Unit {
+        documentation: Some(DOCS.into()),
+        kill_note: Some("Tasks run in their own units; only the daemon stops here.".into()),
+        kill_mode: Some(KillMode::Process),
+        ..Unit::new(DAEMON_UNIT, "Switchyard daemon: runs and watches your tasks", units::command(yard, &["daemon"]))
+    }
+}
+
+/// The board's unit: after the daemon, and only inside a graphical session.
+#[cfg(target_os = "linux")]
+fn board_unit(board: &Path) -> Unit {
+    Unit {
+        documentation: Some(DOCS.into()),
+        after: vec![SESSION.into(), DAEMON_UNIT.into()],
+        wants: vec![DAEMON_UNIT.into()],
+        requisite_session: true,
+        ..Unit::new(BOARD_UNIT, "Switchyard board: the panel your bar opens", units::command(board, &[]))
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn install(no_start: bool) -> Result<()> {
-    if !crate::supervise::which("systemctl")
-        .is_some_and(|_| crate::sys::systemctl_user(&["show-environment"]).is_some_and(|t| !t.is_empty()))
-    {
+    if !units::user_manager() {
         println!("no systemd user manager: start `{} daemon` from your session's autostart", bin("yard").display());
         return Ok(());
     }
-    let dir = unit_dir();
-    std::fs::create_dir_all(&dir)?;
-    let daemon = format!(
-        "[Unit]\nDescription=Switchyard daemon: runs and watches your tasks\nDocumentation=https://github.com/NathanielInman/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nExecStart={} daemon\nRestart=on-failure\nRestartSec=2\n# Tasks run in their own units; only the daemon stops here.\nKillMode=process\n\n[Install]\nWantedBy=graphical-session.target\n",
-        bin("yard").display()
-    );
-    std::fs::write(dir.join("switchyard.service"), daemon)?;
-    let mut units = vec!["switchyard.service"];
+    let mut list = vec![daemon_unit(&bin("yard"))];
     if bin("yard-board").exists() {
-        let board = format!(
-            "[Unit]\nDescription=Switchyard board: the panel your bar opens\nDocumentation=https://github.com/NathanielInman/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target switchyard.service\nWants=switchyard.service\nRequisite=graphical-session.target\n\n[Service]\nExecStart={}\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n",
-            bin("yard-board").display()
-        );
-        std::fs::write(dir.join("switchyard-board.service"), board)?;
-        units.push("switchyard-board.service");
+        list.push(board_unit(&bin("yard-board")));
     }
-    let sc = |a: &[&str]| Command::new("systemctl").arg("--user").args(a).status();
-    sc(&["daemon-reload"])?;
-    let mut en = vec!["enable"];
-    en.extend(&units);
-    sc(&en)?;
-    if !no_start {
-        for u in &units {
-            let _ = sc(&["restart", u]);
-        }
-    }
-    println!("enabled {} (systemd user units in {})", units.join(" and "), paths::tilde(&dir));
+    units::install(&list, if no_start { Start::Enable } else { Start::Restart })?;
+    let names: Vec<&str> = list.iter().map(|u| u.name.as_str()).collect();
+    println!("enabled {} (systemd user units in {})", names.join(" and "), paths::tilde(&units::unit_dir()));
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn remove() -> Result<()> {
-    let _ = Command::new("systemctl").args(["--user", "disable", "--now", "switchyard.service", "switchyard-board.service"]).status();
-    for u in ["switchyard.service", "switchyard-board.service"] {
-        let _ = std::fs::remove_file(unit_dir().join(u));
-    }
-    let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status();
+    units::remove(&[DAEMON_UNIT, BOARD_UNIT])?;
     Ok(())
 }
 
@@ -136,10 +139,7 @@ fn remove() -> Result<()> {
 /// should start the daemon itself.
 #[cfg(target_os = "linux")]
 pub fn start_service() -> bool {
-    if !unit_dir().join("switchyard.service").exists() {
-        return false;
-    }
-    Command::new("systemctl").args(["--user", "start", "switchyard.service"]).status().is_ok_and(|s| s.success())
+    units::installed(DAEMON_UNIT).is_some() && units::systemctl(&["start", DAEMON_UNIT]).unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -346,5 +346,16 @@ mod tests {
             PathBuf::from(r"C:\Users\n\scoop\apps\switchyard\current")
         );
         assert_eq!(stable_dir(Path::new("/home/n/.local/bin")), PathBuf::from("/home/n/.local/bin"));
+    }
+
+    /// The units as setup wrote them by hand before bar-anchor wrote them,
+    /// but for KillMode and its comment, which now come before Restart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writes_the_same_units() {
+        let daemon = "[Unit]\nDescription=Switchyard daemon: runs and watches your tasks\nDocumentation=https://github.com/NathanielInman/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nExecStart=/home/u/.local/bin/yard daemon\n# Tasks run in their own units; only the daemon stops here.\nKillMode=process\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n";
+        assert_eq!(units::render(&daemon_unit(Path::new("/home/u/.local/bin/yard"))), daemon);
+        let board = "[Unit]\nDescription=Switchyard board: the panel your bar opens\nDocumentation=https://github.com/NathanielInman/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target switchyard.service\nWants=switchyard.service\nRequisite=graphical-session.target\n\n[Service]\nExecStart=/home/u/.local/bin/yard-board\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n";
+        assert_eq!(units::render(&board_unit(Path::new("/home/u/.local/bin/yard-board"))), board);
     }
 }

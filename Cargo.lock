@@ -5124,6 +5124,7 @@ name = "yard"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "bar-anchor",
  "chrono",
  "libc",
  "notify-rust",

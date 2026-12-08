@@ -75,7 +75,9 @@ There are three binaries:
 
 - **`yard`**: the daemon (`yard daemon`), the CLI, the bar module (`yard bar`),
   `yard setup` and the in-unit runner (`yard __build`, `yard __launch`). No
-  GUI dependencies. Runs on Linux, macOS and Windows.
+  GUI dependencies. Runs on Linux, macOS and Windows. On Linux `yard setup`
+  writes and enables its systemd user units through bar-anchor's `setup`, as
+  every app in the suite does.
 - **`yard-board`** (Linux): the GTK4 layer-shell panel. It connects to the
   daemon and stays resident while hidden, so opening it is only an animation.
 - **`yard-tray`** (macOS, Windows): one resident process with a tray or menu
