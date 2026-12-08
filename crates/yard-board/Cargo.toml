@@ -10,16 +10,13 @@ authors.workspace = true
 # The layer-shell board is Linux only; macOS and Windows use yard-tray.
 [target.'cfg(target_os = "linux")'.dependencies]
 yard-core = { path = "../yard-core" }
-# One drawer open at a time with the other waybar apps (its drawers module).
+# The drawer every waybar app shares: window, motion, look, keys, startup.
 bar-anchor = { workspace = true, features = ["gtk"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
-gtk4-layer-shell = "0.8"
 async-channel = "2"
-glib-unix = "0.22"
-libc.workspace = true
 
 [lints]
 workspace = true

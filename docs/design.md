@@ -449,9 +449,13 @@ wherever the compositor puts it.
 ### Board
 
 **Linux.** GTK4 with `gtk4-layer-shell` on the overlay layer, keyboard exclusive while
-open. The panel's motion and placement are bar-anchor's (`motion`, `stage`),
-shared with the other drawers: a spring-driven offset, opacity and clip that
-opens out of the click origin. Tiles run the same spring
+open. The board is bar-anchor's drawer (`drawer`, with its `motion` and
+`stage`), as every app's drawer is: it starts the same way (`boot`), follows
+the daemon with a subscription that reconnects (`link`), tells the daemon
+whether it is open again after a reconnect, runs its clocks only while open,
+and gives the mouse binds back on every way out. The panel opens with a
+spring-driven offset, opacity and clip out of the click origin, arriving from
+the bar's side; opening it again while it is open only re-renders. Tiles run the same spring
 with a stagger (`motion::stagger`), offset and fading only. Nothing is scaled: GTK
 lays out and rasterizes text afresh at every scale it is drawn at, and Pango
 keeps each scaled font for the life of the process, so a scaled open got

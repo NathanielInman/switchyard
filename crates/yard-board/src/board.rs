@@ -2,12 +2,10 @@
 
 use crate::logview::LogView;
 use crate::tile::Tile;
-use bar_anchor::motion::{self, animations_enabled, Motion, Spring};
-use bar_anchor::outside::Outside;
-use bar_anchor::stage::Stage;
+use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
+use bar_anchor::motion::{self, animations_enabled, Motion};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -129,11 +127,10 @@ enum ShelfRow {
 }
 
 pub struct Board {
+    /// The layer-shell window, its stage and spring, and the click-outside
+    /// watch, wired the way every drawer is.
+    drawer: Rc<Drawer>,
     window: gtk::ApplicationWindow,
-    /// Closes the board on an outside press, which still lands.
-    outside: Rc<Outside>,
-    stage: Stage,
-    spring: Spring,
     tabs_box: gtk::Box,
     tabs_scroller: gtk::ScrolledWindow,
     /// What the tab row shows, so it is rebuilt only when that changes.
@@ -165,7 +162,6 @@ pub struct Board {
     order: RefCell<Vec<String>>,
     tab: Cell<usize>,
     mode: RefCell<Mode>,
-    visible: Cell<bool>,
     /// The selected tile's task.
     selected: RefCell<Option<String>>,
     hints: RefCell<Vec<(char, String)>>,
@@ -180,7 +176,6 @@ pub struct Board {
     /// When the newest failure that opened by itself failed.
     failure_shown: Cell<f64>,
     toast_until: Cell<Option<Instant>>,
-    ticker: RefCell<Option<glib::SourceId>>,
     last_slow: Cell<Option<Instant>>,
     connected: Cell<bool>,
 }
@@ -196,18 +191,6 @@ fn label(text: &str, class: &str) -> gtk::Label {
 
 impl Board {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Board> {
-        let window = gtk::ApplicationWindow::new(app);
-        bar_anchor::look::install(&window, "switchyard", APP_CSS, Some(yard_core::paths::style_file()));
-        window.set_decorated(false);
-        window.set_title(Some("Switchyard"));
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        window.set_namespace(Some("switchyard"));
-        for e in [LsEdge::Top, LsEdge::Bottom, LsEdge::Left, LsEdge::Right] {
-            window.set_anchor(e, true);
-        }
-        window.set_exclusive_zone(0);
-
         // ---- header
         let tabs_box =
             gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(2).accessible_role(gtk::AccessibleRole::TabList).build();
@@ -325,16 +308,23 @@ impl Board {
         panel.append(&overlay);
         panel.set_overflow(gtk::Overflow::Hidden);
 
-        let spring = Spring::new(&panel, Motion::PANEL);
-        let stage = Stage::new(&spring, 640.0, 0.8, 8.0);
-        window.set_child(Some(&stage));
-
-        let outside = Outside::new(&window, "switchyard");
+        let options = Options {
+            // Off layer-shell (a development run), room for the whole panel.
+            plain_size: (680, 820),
+            width: 640.0,
+            max_height: 0.8,
+            gap: 8.0,
+            ..Options::new("switchyard", "Switchyard")
+        };
+        if !options.layer {
+            eprintln!("yard-board: this compositor does not support wlr-layer-shell; the board opens as a plain window");
+        }
+        let drawer = Drawer::new(app, &panel, options);
+        let window = drawer.window().clone();
+        bar_anchor::look::install(&window, "switchyard", APP_CSS, Some(yard_core::paths::style_file()));
         let b = Rc::new(Board {
+            drawer,
             window,
-            outside,
-            stage,
-            spring,
             tabs_box,
             tabs_scroller,
             tabs_shown: RefCell::new((vec![], usize::MAX)),
@@ -364,7 +354,6 @@ impl Board {
             order: RefCell::new(vec![]),
             tab: Cell::new(0),
             mode: RefCell::new(Mode::Grid),
-            visible: Cell::new(false),
             selected: RefCell::new(None),
             hints: RefCell::new(vec![]),
             menu: RefCell::new(None),
@@ -376,7 +365,6 @@ impl Board {
             log_guard: Cell::new(Guard::default()),
             failure_shown: Cell::new(0.0),
             toast_until: Cell::new(None),
-            ticker: RefCell::new(None),
             last_slow: Cell::new(None),
             connected: Cell::new(false),
         });
@@ -397,25 +385,27 @@ impl Board {
     }
 
     fn wire(self: &Rc<Self>) {
+        // Whatever closed it (a click outside, Esc, another drawer, a
+        // toggle), nothing pressed or held survives the close.
         let w = Rc::downgrade(self);
-        self.stage.connect_outside(move || {
+        self.drawer.on_close(move |_| {
             if let Some(b) = w.upgrade() {
-                b.hide();
+                b.let_go();
+                b.held.borrow_mut().clear();
+                b.close_menu();
             }
         });
+        // Clocks, pulses, holds and the log's follow, only while open.
         let w = Rc::downgrade(self);
-        self.outside.connect(move || {
+        self.drawer.every(Duration::from_millis(16), move || {
             if let Some(b) = w.upgrade() {
-                b.hide();
+                b.frame();
             }
         });
-        let w = Rc::downgrade(self);
-        self.stage.connect_placed(move |(ox, oy)| {
-            if let Some(b) = w.upgrade() {
-                b.spring.set_origin(ox, oy);
-                b.outside.placed(b.stage.rect());
-            }
-        });
+        // The daemon hears whether the board is open, again after it restarts.
+        self.drawer.set_presence(Presence::new(|visible| {
+            let _ = yard_core::protocol::request(&Request::BoardVisible { visible });
+        }));
         let w = Rc::downgrade(self);
         self.line.connect_open(move |id| {
             if let Some(b) = w.upgrade() {
@@ -510,8 +500,11 @@ impl Board {
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
-            Msg::OtherDrawerOpened => self.hide(),
-            Msg::Connected => self.set_connected(true),
+            Msg::OtherDrawerOpened => self.hide(Close::OtherDrawer),
+            Msg::Connected => {
+                self.set_connected(true);
+                self.drawer.reconnected();
+            }
             Msg::Disconnected => self.set_connected(false),
             Msg::Reply(r) => {
                 if let Some(e) = r.error {
@@ -533,14 +526,12 @@ impl Board {
             Msg::Event(ev) => match ev {
                 Event::Snapshot(s) => self.apply_snapshot(*s),
                 Event::Show { anchor } => self.show(anchor),
-                Event::Hide => self.hide(),
-                Event::Toggle { anchor } => {
-                    if self.visible.get() {
-                        self.hide();
-                    } else if !self.outside.swallow_toggle() {
-                        self.show(anchor);
-                    }
-                }
+                Event::Hide => self.hide(Close::Asked),
+                Event::Toggle { anchor } => match self.drawer.toggle(true) {
+                    ToggleAction::Hide => self.hide(Close::Asked),
+                    ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
+                    ToggleAction::Ignore => {}
+                },
                 Event::Bar(_) | Event::Undecoded { state: false } => {}
                 Event::Undecoded { state: true } => {
                     self.set_notice(Some("The daemon sent something this board cannot read: restart the board."))
@@ -605,7 +596,7 @@ impl Board {
         self.set_notice(notice.as_deref());
         let geometry_changed = self.snap.borrow().as_ref().is_none_or(|o| o.board != s.board);
         if geometry_changed {
-            self.stage.set_geometry(s.board.width as f64, s.board.max_height, s.board.gap as f64);
+            self.drawer.set_geometry(s.board.width as f64, s.board.max_height, s.board.gap as f64);
             bar_anchor::look::set_font(s.board.font.as_deref());
         }
         // Drop tiles for tasks that no longer exist.
@@ -688,12 +679,12 @@ impl Board {
             }
             Action::Terminal(dir) => {
                 if self.send(Request::Open { what: OpenWhat::Terminal, id: None, file: None, line: None, tool: None, dir: Some(dir) }) {
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
             Action::Editor(dir) => {
                 if self.send(Request::Open { what: OpenWhat::Editor, id: None, file: None, line: None, tool: None, dir: Some(dir) }) {
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
         }
@@ -722,7 +713,7 @@ impl Board {
                     tool: None,
                     dir: None,
                 }) {
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
             Action::CopyError(r) => {
@@ -741,101 +732,51 @@ impl Board {
     // ------------------------------------------------------------- show/hide
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
-        self.outside.opened();
-        if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone()) {
-            if let Some(m) = find_monitor(&name) {
-                self.window.set_monitor(Some(&m));
-            }
-        }
-        self.stage.set_anchor(anchor.map(bar_anchor_of));
-        self.close_menu();
-        self.search.set_text("");
-        *self.selected.borrow_mut() = None;
-        self.let_go();
-        self.held.borrow_mut().clear();
-        // A fresh failure opens straight to its log, once. That is not reading it.
-        let failed = self.snap.borrow().as_ref().and_then(|s| yard_core::status::fresh_failure(&s.tasks, self.failure_shown.get()));
-        let was_visible = self.visible.get();
-        self.visible.set(true);
-        match failed {
-            Some((id, at)) => {
-                self.failure_shown.set(at);
-                self.open_log(&id);
-                self.guard_log();
-            }
-            None => {
-                let m = self.mode.borrow().clone();
-                if let Mode::Log(_) = m {
-                    self.set_mode(Mode::Grid);
+        let opening = self.drawer.open(anchor.map(bar_anchor_of), |opening| {
+            self.close_menu();
+            self.search.set_text("");
+            *self.selected.borrow_mut() = None;
+            self.let_go();
+            self.held.borrow_mut().clear();
+            // A fresh failure opens straight to its log, once. That is not reading it.
+            let failed = self.snap.borrow().as_ref().and_then(|s| yard_core::status::fresh_failure(&s.tasks, self.failure_shown.get()));
+            match failed {
+                Some((id, at)) => {
+                    self.failure_shown.set(at);
+                    self.open_log(&id);
+                    self.guard_log();
+                }
+                None => {
+                    let m = self.mode.borrow().clone();
+                    if let Mode::Log(_) = m {
+                        self.set_mode(Mode::Grid);
+                    }
                 }
             }
-        }
-        self.render(true);
-        self.window.set_visible(true);
-        self.window.present();
-        // GTK focuses the first focusable widget (the filter box) on map;
-        // keys belong to the hints until "/" is pressed.
-        GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
-        let w = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
-            if let Some(b) = w.upgrade() {
-                if b.search.text().is_empty() {
-                    GtkWindowExt::set_focus(&b.window, None::<&gtk::Widget>);
-                }
-            }
+            self.render(opening == Opening::Fresh);
         });
-        self.spring.play_in(0);
+        if opening == Opening::Fresh {
+            // GTK may focus the filter box when the window maps; keys belong
+            // to the hints until "/" is pressed.
+            let w = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                if let Some(b) = w.upgrade() {
+                    if b.search.text().is_empty() && b.search_focused() {
+                        GtkWindowExt::set_focus(&b.window, None::<&gtk::Widget>);
+                    }
+                }
+            });
+        }
         self.grid_scroller.vadjustment().set_value(0.0);
-        if !was_visible {
-            bar_anchor::drawers::opened("switchyard");
-            self.send_quiet(Request::BoardVisible { visible: true });
-        }
-        self.start_ticker();
     }
 
-    /// Before the process exits.
-    pub fn shutdown(&self) {
-        self.outside.shutdown();
+    /// Gives the mouse binds back to the compositor and quits.
+    pub fn quit(&self, app: &gtk::Application) {
+        self.drawer.quit(app);
     }
 
-    fn hide(self: &Rc<Self>) {
-        if !self.visible.get() {
-            return;
-        }
-        self.outside.closing();
-        self.visible.set(false);
-        self.let_go();
-        self.held.borrow_mut().clear();
-        self.close_menu();
-        let w = Rc::downgrade(self);
-        self.spring.play_out(move || {
-            if let Some(b) = w.upgrade() {
-                if !b.visible.get() {
-                    b.window.set_visible(false);
-                }
-            }
-        });
-        self.send_quiet(Request::BoardVisible { visible: false });
-        if let Some(t) = self.ticker.borrow_mut().take() {
-            t.remove();
-        }
-    }
-
-    fn start_ticker(self: &Rc<Self>) {
-        if self.ticker.borrow().is_some() {
-            return;
-        }
-        let w = Rc::downgrade(self);
-        let id = glib::timeout_add_local(Duration::from_millis(16), move || {
-            let Some(b) = w.upgrade() else { return glib::ControlFlow::Break };
-            if !b.visible.get() {
-                *b.ticker.borrow_mut() = None;
-                return glib::ControlFlow::Break;
-            }
-            b.frame();
-            glib::ControlFlow::Continue
-        });
-        *self.ticker.borrow_mut() = Some(id);
+    fn hide(self: &Rc<Self>, why: Close) {
+        self.drawer.close(why);
     }
 
     /// Runs every frame while the board is open.
@@ -1195,7 +1136,7 @@ impl Board {
                 hints.push((c, v.id.clone()));
             }
             t.set_selected(selected.as_ref() == Some(&v.id));
-            if (changed || animate) && self.visible.get() {
+            if (changed || animate) && self.drawer.is_open() {
                 t.spring.play_in(if animate { motion::stagger(i) } else { i as u32 * 18 });
             }
         }
@@ -1310,7 +1251,7 @@ impl Board {
         }
         *self.mode.borrow_mut() = m;
         self.stack.set_visible_child_name(page);
-        self.stage.queue_allocate();
+        self.drawer.stage().queue_allocate();
         self.render_footer();
     }
 
@@ -1457,7 +1398,7 @@ impl Board {
             Some(ShelfRow::Tool(name)) => {
                 let what = if man { OpenWhat::Man } else { OpenWhat::Tool };
                 if self.send(Request::Open { what, id: None, file: None, line: None, tool: Some(name), dir: None }) {
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
             _ => {}
@@ -1600,7 +1541,7 @@ impl Board {
             'e' => {
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
                 if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id.clone()), file, line, tool: None, dir: None }) {
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
             'r' => {
@@ -1623,7 +1564,7 @@ impl Board {
             't' => {
                 if self.send(Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None }) {
                     self.acknowledge(&id);
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
             '\u{1b}' => {
@@ -2023,13 +1964,13 @@ impl Board {
             Action::Editor => {
                 self.close_menu();
                 if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file: None, line: None, tool: None, dir: None }) {
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
             Action::Terminal => {
                 self.close_menu();
                 if self.send(Request::Open { what: OpenWhat::Terminal, id: Some(id), file: None, line: None, tool: None, dir: None }) {
-                    self.hide();
+                    self.hide(Close::Asked);
                 }
             }
             Action::CopyCommand => {
@@ -2067,7 +2008,7 @@ impl Board {
 
     fn key_pressed(self: &Rc<Self>, key: gdk::Key, code: u32, state: gdk::ModifierType) -> glib::Propagation {
         use glib::Propagation::{Proceed, Stop};
-        if !self.visible.get() {
+        if !self.drawer.is_open() {
             return Proceed;
         }
         let fresh = self.held.borrow_mut().down(code);
@@ -2266,7 +2207,7 @@ impl Board {
             Page::Strip => self.set_mode(Mode::History),
             _ if !self.search.text().is_empty() => self.search.set_text(""),
             Page::Inspection if self.inspect.cancel_hold() || self.inspect.clear_tag() => {}
-            _ => self.hide(),
+            _ => self.hide(Close::Escape),
         }
     }
 
@@ -2401,19 +2342,6 @@ fn bar_anchor_of(a: Anchor) -> bar_anchor::Anchor {
         physical: a.physical,
         inset: 0.0,
     }
-}
-
-fn find_monitor(name: &str) -> Option<gdk::Monitor> {
-    let display = gdk::Display::default()?;
-    let list = display.monitors();
-    for i in 0..list.n_items() {
-        if let Some(m) = list.item(i).and_downcast::<gdk::Monitor>() {
-            if m.connector().is_some_and(|c| c == name) {
-                return Some(m);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
