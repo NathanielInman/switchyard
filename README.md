@@ -355,15 +355,20 @@ Switchyard tasks to a repo.
 
 ## Theming
 
-The board is plain GTK CSS. Drop overrides in
-`~/.config/switchyard/style.css`; the defaults define every color as an
-`@define-color` you can replace, for example:
+The board wears the look every drawer in the suite shares (bar-anchor's
+`look`): the same palette, panel, tabs, tiles and footer as the other apps'
+drawers, whatever your bar's colors. It is plain GTK CSS, with every color an
+`@ba_` token. Overrides for every drawer go in
+`~/.config/bar-anchor/style.css`, and for the board alone in
+`~/.config/switchyard/style.css`, for example:
 
 ```css
-@define-color yard_accent #88c0d0;
-@define-color yard_panel  rgba(30, 32, 36, 0.94);
-window.switchyard { font-family: "Iosevka", monospace; }
+@define-color ba_accent #88c0d0;
+@define-color ba_panel  rgba(30, 32, 36, 0.94);
+window.switchyard .tile { border-radius: 6px; }
 ```
+
+The font is `[board] font` in `config.toml`.
 
 ## How it works
 

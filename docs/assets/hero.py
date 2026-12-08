@@ -33,7 +33,7 @@ BAR_FG, BRIGHT, BAR_DIM = "#c5c8c6", "#d8dee9", "#616e88"
 FROST, GO, CAUTION, STOP, PURPLE, DARK = "#88c0d0", "#a3be8c", "#ebcb8b", "#bf616a", "#b48ead", "#1b1d20"
 FONT = "JetBrains Mono, DejaVu Sans Mono, Menlo, Consolas, monospace"
 
-# The board's own theme (crates/yard-board/src/style.css).
+# The board's theme (bar-anchor's palette, as of this drawing).
 PANEL, PANEL_LINE = "#1e2024", "#41464e"
 TILE, TILE_HOVER, TILE_FAILED = "#2a2d32", "#33373d", "#393238"  # failed: tile mixed 10% with stop
 WELL, WELL_LINE = "#0f1012", "#262a2f"

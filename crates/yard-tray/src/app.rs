@@ -1555,19 +1555,19 @@ impl App {
                 for (i, line) in l.tail.lines().iter().enumerate() {
                     let err = block.contains(&i);
                     let color = if err {
-                        Color32::from_rgb(0xff, 0xd5, 0xd9)
+                        err_text()
                     } else if line.starts_with("===== build ok") || line.starts_with("===== run ended · exit 0") {
                         GO
                     } else if line.starts_with("===== exit") || line.starts_with("===== run ended") {
-                        Color32::from_rgb(0xe0, 0x84, 0x8c)
+                        STOP
                     } else if line.starts_with("=====") {
                         FROST
                     } else {
-                        Color32::from_rgb(0x9a, 0xa1, 0xaa)
+                        DIM
                     };
                     let text = egui::RichText::new(line).font(mono(11.5)).color(color);
                     let resp = if err {
-                        egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x2a, 0x2f)).show(ui, |ui| ui.add(line_label(text))).response
+                        egui::Frame::new().fill(err_well()).show(ui, |ui| ui.add(line_label(text))).response
                     } else {
                         ui.add(line_label(text))
                     };

@@ -1,6 +1,7 @@
 //! The History tab (a day-by-day feed of episodes) and a task's strip (one bar
 //! per run) with a card for the selected run.
 
+use bar_anchor::palette::{self, unit};
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -9,30 +10,37 @@ use std::f64::consts::PI;
 use std::rc::Rc;
 use yard_core::history::{Episode, Lamp, RunRecord, Trigger};
 use yard_core::model::{duration, Outcome};
-use yard_core::palette;
 use yard_core::protocol::HistoryData;
 use yard_core::size::human;
 
-/// A palette color as cairo takes it.
-pub(crate) const fn color(c: palette::Rgb) -> (f64, f64, f64) {
-    (c.0 as f64 / 255.0, c.1 as f64 / 255.0, c.2 as f64 / 255.0)
-}
-
-pub(crate) const GO: (f64, f64, f64) = color(palette::GO);
-pub(crate) const STOP: (f64, f64, f64) = color(palette::STOP);
-pub(crate) const CAUTION: (f64, f64, f64) = color(palette::CAUTION);
-pub(crate) const FROST: (f64, f64, f64) = color(palette::FROST);
-pub(crate) const IDLE: (f64, f64, f64) = color(palette::IDLE);
-pub(crate) const DIM: (f64, f64, f64) = color(palette::DIM);
-pub(crate) const FG: (f64, f64, f64) = color(palette::FG);
-const VIOLET: (f64, f64, f64) = color(palette::VIOLET);
-const INK: (f64, f64, f64) = color(palette::INK);
+// The drawers' palette, as cairo takes it.
+pub(crate) const GO: (f64, f64, f64) = unit(palette::GO);
+pub(crate) const STOP: (f64, f64, f64) = unit(palette::STOP);
+pub(crate) const CAUTION: (f64, f64, f64) = unit(palette::CAUTION);
+pub(crate) const FROST: (f64, f64, f64) = unit(palette::FROST);
+pub(crate) const IDLE: (f64, f64, f64) = unit(palette::IDLE);
+pub(crate) const DIM: (f64, f64, f64) = unit(palette::DIM);
+pub(crate) const FG: (f64, f64, f64) = unit(palette::FG);
+/// Grid lines and tracks, drawn faint.
+pub(crate) const BRIGHT: (f64, f64, f64) = unit(palette::BRIGHT);
+const VIOLET: (f64, f64, f64) = unit(palette::VIOLET);
+const INK: (f64, f64, f64) = unit(palette::INK);
 
 pub enum Action {
     OpenStrip(String),
     Replay(RunRecord),
     OpenLog(RunRecord),
     CopyError(RunRecord),
+}
+
+/// A chip kind from yard-core ("ok", "warn", "bad") as a status class.
+fn tone(kind: &str) -> &'static str {
+    match kind {
+        "ok" => "go",
+        "warn" => "caution",
+        "bad" => "stop",
+        _ => "idle",
+    }
 }
 
 fn mark_color(m: &str) -> (f64, f64, f64) {
@@ -323,7 +331,7 @@ impl HistoryView {
             b.add_css_class("hist-stat");
             let l = label(v, "v");
             if warn {
-                l.add_css_class("warn");
+                l.add_css_class("caution");
             }
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
             let k = label(k, "k");
@@ -366,7 +374,7 @@ impl HistoryView {
 
     fn episode_row(self: &Rc<Self>, e: &Episode) -> gtk::Box {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        outer.add_css_class("hist-row");
+        outer.add_css_class("row");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         line.append(&lamp_widget(e.lamp.clone()));
         let who = label(&e.who, "who");
@@ -381,8 +389,8 @@ impl HistoryView {
         what.set_ellipsize(gtk::pango::EllipsizeMode::End);
         top.append(&what);
         if let Some((t, k)) = &e.chip {
-            let c = label(t, "hist-chip");
-            c.add_css_class(k);
+            let c = label(t, "badge");
+            c.add_css_class(tone(k));
             top.append(&c);
         }
         text.append(&top);
@@ -405,7 +413,7 @@ impl HistoryView {
             btn.set_focusable(false);
             crate::board::name_key_button(&btn, &format!("o  open {}'s runs", e.who));
             btn.set_halign(gtk::Align::Start);
-            btn.add_css_class("hist-btn");
+            btn.add_css_class("flat-chip");
             let w = Rc::downgrade(self);
             let task = e.task.clone();
             btn.connect_clicked(move |_| {
@@ -571,7 +579,7 @@ impl HistoryView {
         cr.set_line_width(1.0);
         let mut m = step_min;
         while m * 60.0 < max {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
+            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.06);
             cr.move_to(left, y(m * 60.0).round() + 0.5);
             cr.line_to(w - right, y(m * 60.0).round() + 0.5);
             let _ = cr.stroke();
@@ -596,7 +604,7 @@ impl HistoryView {
             let x = left + i as f64 * step;
             let day = day_name(r.ended);
             if day != last_day {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.07);
+                cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.07);
                 cr.move_to(x.round() - 0.5, top);
                 cr.line_to(x.round() - 0.5, base + 4.0);
                 let _ = cr.stroke();
@@ -621,7 +629,7 @@ impl HistoryView {
                 _ => {}
             }
         }
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+        cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.18);
         cr.move_to(left, base + 0.5);
         cr.line_to(w - right, base + 0.5);
         let _ = cr.stroke();
@@ -655,11 +663,11 @@ impl HistoryView {
         when.set_hexpand(true);
         top.append(&when);
         let (txt, kind) = match r.outcome {
-            Outcome::Ok => (format!("ok in {}", duration(r.work_secs())), "ok"),
-            Outcome::Failed => (format!("failed after {}", duration(r.work_secs())), "bad"),
-            Outcome::Stopped | Outcome::Missed => (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), "warn"),
+            Outcome::Ok => (format!("ok in {}", duration(r.work_secs())), "go"),
+            Outcome::Failed => (format!("failed after {}", duration(r.work_secs())), "stop"),
+            Outcome::Stopped | Outcome::Missed => (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), "caution"),
         };
-        let chip = label(&txt, "hist-chip");
+        let chip = label(&txt, "badge");
         chip.add_css_class(kind);
         top.append(&chip);
         self.card.append(&top);
@@ -674,7 +682,7 @@ impl HistoryView {
             bar.set_draw_func(move |_, cr, w, h| {
                 let total: f64 = steps.iter().map(|s| s.secs.max(0.5)).sum();
                 let mut x = 0.0;
-                let palette = [FROST, GO, VIOLET, (0.5, 0.63, 0.76)];
+                let palette = [FROST, GO, VIOLET, unit(palette::mix(palette::FROST, palette::VIOLET, 0.5))];
                 let n = steps.len();
                 for (i, s) in steps.iter().enumerate() {
                     let sw = (s.secs.max(0.5) / total) * (w as f64 - 2.0 * (n as f64 - 1.0));
@@ -785,7 +793,7 @@ impl HistoryView {
             b.set_focusable(false);
             crate::board::name_key_button(&b, text);
             if primary {
-                b.add_css_class("frost");
+                b.add_css_class("primary");
             }
             let w = Rc::downgrade(self);
             let r = r.clone();

@@ -5171,6 +5171,7 @@ name = "yard-tray"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "bar-anchor",
  "eframe",
  "embed-resource",
  "serde",

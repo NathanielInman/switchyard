@@ -1,6 +1,8 @@
 //! The log page: a task's log, opened on its first real error.
 
 use crate::board::name_key_button;
+use bar_anchor::palette::{hex, mix, BRIGHT, FROST, GO, STOP, WELL};
+use bar_anchor::widgets::set_status;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -49,7 +51,6 @@ impl LogView {
         let name = gtk::Label::new(None);
         name.add_css_class("name");
         let message = gtk::Label::new(None);
-        message.add_css_class("message");
         message.set_ellipsize(gtk::pango::EllipsizeMode::End);
         message.set_hexpand(true);
         message.set_xalign(0.0);
@@ -70,17 +71,20 @@ impl LogView {
         text.set_focusable(false);
         let buf = text.buffer();
         let table = buf.tag_table();
-        table.add(&gtk::TextTag::builder().name("err").paragraph_background("#4a2a2f").foreground("#ffd5d9").build());
-        table.add(&gtk::TextTag::builder().name("mark").foreground("#88c0d0").build());
-        table.add(&gtk::TextTag::builder().name("good").foreground("#a3be8c").build());
-        table.add(&gtk::TextTag::builder().name("bad").foreground("#e0848c").build());
+        // The error block is a red well with light red text, readable at 4.5:1.
+        let err_bg = hex(mix(WELL, STOP, 0.25));
+        let err_fg = hex(mix(STOP, BRIGHT, 0.7));
+        table.add(&gtk::TextTag::builder().name("err").paragraph_background(err_bg.as_str()).foreground(err_fg.as_str()).build());
+        table.add(&gtk::TextTag::builder().name("mark").foreground(hex(FROST).as_str()).build());
+        table.add(&gtk::TextTag::builder().name("good").foreground(hex(GO).as_str()).build());
+        table.add(&gtk::TextTag::builder().name("bad").foreground(hex(STOP).as_str()).build());
 
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_child(Some(&text));
         scroller.set_min_content_height(300);
         scroller.set_propagate_natural_height(false);
         scroller.set_vexpand(true);
-        scroller.add_css_class("logwell");
+        scroller.add_css_class("well");
 
         let path = gtk::Label::new(None);
         path.add_css_class("dim");
@@ -132,18 +136,15 @@ impl LogView {
     }
 
     pub fn update_head(&self, v: &TaskView) {
-        for c in crate::tile::PHASE_CLASSES {
-            self.lamp.remove_css_class(c);
-        }
-        self.lamp.add_css_class(v.phase.as_str());
+        set_status(&self.lamp, crate::tile::status_of(v));
         self.name.set_text(&v.label);
         let now = crate::board::now_corrected();
         let failure = yard_core::status::failure(v);
         self.message.set_text(&failure.clone().unwrap_or_else(|| yard_core::status::status_line(v, now)));
         if failure.is_some() {
-            self.message.add_css_class("message");
+            self.message.add_css_class("stop");
         } else {
-            self.message.remove_css_class("message");
+            self.message.remove_css_class("stop");
         }
         self.path.set_text(&v.log);
         // A run can fail while its log is open.
@@ -155,9 +156,9 @@ impl LogView {
         let has_err = v.error.is_some();
         relabel(&self.copy_btn, if has_err { "y  copy error" } else { "y  copy tail" });
         if has_err {
-            self.copy_btn.add_css_class("primary");
+            self.copy_btn.add_css_class("danger");
         } else {
-            self.copy_btn.remove_css_class("primary");
+            self.copy_btn.remove_css_class("danger");
         }
         let loc = v.error.as_ref().and_then(|e| e.line.map(|l| (e.file.clone(), l)));
         match loc {

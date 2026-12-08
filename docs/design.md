@@ -459,8 +459,7 @@ slower and bigger with every use. Lamps pulse while building. State colors chang
 transitions. All motion follows the GTK `gtk-enable-animations` setting.
 
 Why GTK4 rather than iced: `gtk4-layer-shell` is the reference layer-shell
-implementation, the whole look is CSS that users can override (and share
-colors with their bar's stylesheet), and the frame clock gives smooth
+implementation, the whole look is CSS that users can override, and the frame clock gives smooth
 springs. The board is a client of the daemon socket, so it can be replaced
 without touching the rest.
 
@@ -478,7 +477,8 @@ carries the signal icon and a version resource whose description is
 
 Both boards share, from `yard-core`, what is not drawing: the tile order and
 selection (`grid`), the keymap (`keys`), presses and holds (`press`), status
-words (`status`), log reading (`logtail`) and colors (`palette`).
+words (`status`) and log reading (`logtail`). Their colors are bar-anchor's
+`palette`, which every drawer in the suite shares.
 
 - **Disconnected.** When the daemon's socket closes the board stays up with a
   banner, dims what it last heard and refuses to run anything until it is
@@ -488,8 +488,8 @@ words (`status`), log reading (`logtail`) and colors (`palette`).
   one), the filter keeps its width, and the main line's stats give way before
   its title does.
 - **Color.** Text keeps a contrast of 4.5:1 and lamps and marks 3:1 against
-  every background they sit on; tests in `palette` and the GTK stylesheet hold
-  them to it. Amber means building, so letter hints are neutral. History and
+  every background they sit on; tests in bar-anchor's `palette` hold them to
+  it, and one in the board holds its stylesheet to the palette's tokens. Amber means building, so letter hints are neutral. History and
   Inspection say a state by shape as well: a cross for failed, a triangle for
   worth a look (a violet one for a missed run, also on its tile), a ring for
   stopped or quiet, taller bars for worse runs.
@@ -794,7 +794,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 |---|---|
 | `~/.config/switchyard/config.toml` | Global config. |
 | `~/.config/switchyard/tasks.d/*.toml` | Manifests that live outside any repo. |
-| `~/.config/switchyard/style.css` | Board style overrides. |
+| `~/.config/switchyard/style.css` | Board style overrides, after `~/.config/bar-anchor/style.css` (every drawer's). |
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
 | `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged, each schedule's next run and what it missed, bookings. Written whole, at once for results and choices and within seconds for the rest. |
 | `~/.local/state/switchyard/state.json.bad` | One that could not be read, kept when the daemon started empty instead (then `.bad.2` and so on). A problem on the board until it is gone. |

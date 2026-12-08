@@ -1,7 +1,9 @@
 //! A task tile: lamp, name, subtitle, status line, progress, sparkline and
 //! repo badges. Built once per task and updated in place from snapshots.
 
+use crate::historyview::BRIGHT;
 use bar_anchor::motion::{Motion, Spring};
+use bar_anchor::widgets::{set_status, Status};
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -11,7 +13,30 @@ use yard_core::manifest::Confirm;
 use yard_core::model::{duration, Phase, TaskView};
 use yard_core::status;
 
-pub const PHASE_CLASSES: &[&str] = &["idle", "queued", "waiting", "building", "running", "ok", "failed"];
+/// The state a task's lamp, tile and sparkline show, as a bar-anchor status
+/// class: a missed run outranks its phase.
+pub fn status_of(v: &TaskView) -> Status {
+    if status::overdue(v).is_some() {
+        return Status::Violet;
+    }
+    match v.phase {
+        Phase::Failed => Status::Stop,
+        Phase::Building | Phase::Queued | Phase::Waiting => Status::Caution,
+        Phase::Running => Status::Frost,
+        Phase::Ok => Status::Go,
+        Phase::Idle => Status::Idle,
+    }
+}
+
+/// A target's state ("head", "behind") as a status class.
+fn place_status(state: &str) -> Status {
+    match state {
+        "head" => Status::Go,
+        "behind" | "head+dirty" => Status::Caution,
+        "failed" => Status::Stop,
+        _ => Status::Idle,
+    }
+}
 
 pub struct Tile {
     pub id: String,
@@ -36,15 +61,6 @@ pub struct Tile {
 fn rgba(w: &impl IsA<gtk::Widget>) -> (f64, f64, f64, f64) {
     let c = w.color();
     (c.red() as f64, c.green() as f64, c.blue() as f64, c.alpha() as f64)
-}
-
-fn set_phase_class(w: &impl IsA<gtk::Widget>, phase: &str) {
-    for c in PHASE_CLASSES {
-        if *c != phase {
-            w.remove_css_class(c);
-        }
-    }
-    w.add_css_class(phase);
 }
 
 impl Tile {
@@ -85,6 +101,7 @@ impl Tile {
         let progress = gtk::DrawingArea::new();
         progress.set_content_height(3);
         progress.add_css_class("progress");
+        progress.add_css_class("caution");
         progress.set_margin_top(4);
         progress.set_visible(false);
 
@@ -184,7 +201,7 @@ impl Tile {
             let Some(t) = weak.upgrade() else { return };
             let (r, g, b, _) = rgba(area);
             let (w, h) = (w as f64, h as f64);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.08);
             rounded(cr, 0.0, 0.0, w, h, h / 2.0);
             let _ = cr.fill();
             let frac = t.progress_fraction();
@@ -220,7 +237,7 @@ impl Tile {
             let step = w / (n - 1) as f64;
             let x0 = w - step * (data.len() - 1) as f64;
             let pt = |i: usize, val: u64| (x0 + step * i as f64, h - 1.0 - (val as f64 / max) * (h - 3.0));
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.05);
+            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.05);
             cr.set_line_width(1.0);
             cr.move_to(0.0, h - 0.5);
             cr.line_to(w, h - 0.5);
@@ -312,17 +329,14 @@ impl Tile {
 
     pub fn update(&self, v: &TaskView, now: f64) {
         *self.view.borrow_mut() = v.clone();
-        let phase = v.phase.as_str();
-        set_phase_class(&self.root, phase);
-        set_phase_class(&self.lamp, phase);
-        set_phase_class(&self.spark, phase);
-        let overdue = status::overdue(v).is_some();
-        for w in [self.root.upcast_ref::<gtk::Widget>(), self.lamp.upcast_ref()] {
-            if overdue {
-                w.add_css_class("overdue");
-            } else {
-                w.remove_css_class("overdue");
-            }
+        let tone = status_of(v);
+        set_status(&self.root, tone);
+        set_status(&self.lamp, tone);
+        set_status(&self.spark, tone);
+        if matches!(v.phase, Phase::Queued | Phase::Waiting) {
+            self.root.add_css_class("waiting");
+        } else {
+            self.root.remove_css_class("waiting");
         }
         if v.stale && v.phase == Phase::Idle {
             self.root.add_css_class("stale");
@@ -359,7 +373,7 @@ impl Tile {
             let l = gtk::Label::new(Some(&t.chip()));
             l.add_css_class("badge");
             l.add_css_class("place");
-            l.add_css_class(&t.state().replace('+', "-"));
+            set_status(&l, place_status(t.state()));
             l.set_tooltip_text(Some(&t.detail(now)));
             self.places.append(&l);
         }
@@ -388,15 +402,15 @@ impl Tile {
         };
         if let Some(g) = &v.git {
             if g.dirty > 0 {
-                add(format!("● {}", g.dirty), Some("warn"));
+                add(format!("● {}", g.dirty), Some("caution"));
                 any = true;
             }
             if g.ahead > 0 {
-                add(format!("↑{}", g.ahead), Some("ok"));
+                add(format!("↑{}", g.ahead), Some("go"));
                 any = true;
             }
             if g.behind > 0 {
-                add(format!("↓{}", g.behind), Some("warn"));
+                add(format!("↓{}", g.behind), Some("caution"));
                 any = true;
             }
             if any && !g.branch.is_empty() && g.branch != "main" && g.branch != "master" {
@@ -409,10 +423,10 @@ impl Tile {
             any = true;
         }
         if v.confirm == Confirm::Hold {
-            add("hold".into(), Some("warn"));
+            add("hold".into(), Some("caution"));
             any = true;
         } else if v.confirm == Confirm::Type {
-            add("type to confirm".into(), Some("warn"));
+            add("type to confirm".into(), Some("caution"));
             any = true;
         }
         self.badges.set_visible(any);

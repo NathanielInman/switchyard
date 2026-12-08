@@ -1,12 +1,12 @@
 //! Painting: palette, lamps, tiles, sparklines and gauges.
 
+use bar_anchor::palette;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};
 use yard_core::manifest::Confirm;
 use yard_core::model::{Phase, TaskView};
-use yard_core::palette;
 use yard_core::status;
 
-pub const PANEL: Color32 = Color32::from_rgba_premultiplied(30, 32, 36, 245);
+pub const PANEL: Color32 = Color32::from_rgba_premultiplied(palette::PANEL.0, palette::PANEL.1, palette::PANEL.2, 245);
 const fn color(c: palette::Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }
@@ -28,6 +28,21 @@ pub const FROST: Color32 = color(palette::FROST);
 pub const VIOLET: Color32 = color(palette::VIOLET);
 pub const IDLE: Color32 = color(palette::IDLE);
 pub const HINT: Color32 = color(palette::HINT);
+
+/// Light red text on an error, as on the GTK board.
+pub fn err_text() -> Color32 {
+    color(palette::mix(palette::STOP, palette::BRIGHT, 0.7))
+}
+
+/// The red well behind an error block in a log.
+pub fn err_well() -> Color32 {
+    color(palette::mix(palette::WELL, palette::STOP, 0.25))
+}
+
+/// The fourth color a run's steps take, between frost and violet.
+pub fn step_blue() -> Color32 {
+    color(palette::mix(palette::FROST, palette::VIOLET, 0.5))
+}
 
 /// The shape a state has besides its color.
 #[derive(Clone, Copy, PartialEq)]

@@ -386,7 +386,7 @@ impl HistState {
                 let total: f64 = r.steps.iter().map(|s| s.secs.max(0.5)).sum();
                 let n = r.steps.len();
                 let mut x = br.left();
-                let palette = [FROST, GO, VIOLET, Color32::from_rgb(0x81, 0xa1, 0xc1)];
+                let palette = [FROST, GO, VIOLET, step_blue()];
                 for (i, s) in r.steps.iter().enumerate() {
                     let w = ((s.secs.max(0.5) / total) as f32) * (br.width() - 2.0 * (n as f32 - 1.0));
                     let c = if r.outcome == Outcome::Failed && i == n - 1 {
@@ -416,7 +416,7 @@ impl HistState {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(&e.text).font(mono(11.5)).color(Color32::from_rgb(0xff, 0xd5, 0xd9)));
+                        ui.label(egui::RichText::new(&e.text).font(mono(11.5)).color(err_text()));
                     });
             }
             let usual = {

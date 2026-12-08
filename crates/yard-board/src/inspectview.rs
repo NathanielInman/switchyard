@@ -2,7 +2,7 @@
 //! most needs you, tag chips to narrow the list, and a card per repo with
 //! its details and the clean-up actions.
 
-use crate::historyview::{state_lamp, Shape, CAUTION, DIM, FROST, GO, IDLE, STOP};
+use crate::historyview::{state_lamp, Shape, BRIGHT, CAUTION, DIM, FROST, GO, IDLE, STOP};
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -64,7 +64,7 @@ fn sparkline(values: Vec<u32>, labels: Vec<String>) -> gtk::DrawingArea {
         let step = (w - pad * 2.0) / (n - 1) as f64;
         let pts: Vec<(f64, f64)> =
             values.iter().enumerate().map(|(i, v)| (pad + i as f64 * step, base - (*v as f64 / max) * (base - 4.0))).collect();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.1);
+        cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.1);
         cr.set_line_width(1.0);
         cr.move_to(pad, base + 0.5);
         cr.line_to(w - pad, base + 0.5);
@@ -245,8 +245,8 @@ impl InspectView {
         let tidy = d.repos.iter().filter(|r| r.lamp == Lamp::Tidy).count();
         let worktrees: usize = d.repos.iter().map(|r| r.status.worktrees.iter().filter(|w| w.merged && w.dirty == 0).count()).sum();
         let output: u64 = d.repos.iter().filter_map(|r| r.signals.as_ref()).flat_map(|s| s.output.iter().map(|o| o.bytes)).sum();
-        self.stats.append(&stat(&act.to_string(), "to act on", if act > 0 { "bad" } else { "" }));
-        self.stats.append(&stat(&tidy.to_string(), "to tidy", if tidy > 0 { "warn" } else { "" }));
+        self.stats.append(&stat(&act.to_string(), "to act on", if act > 0 { "stop" } else { "" }));
+        self.stats.append(&stat(&tidy.to_string(), "to tidy", if tidy > 0 { "caution" } else { "" }));
         self.stats.append(&stat(&worktrees.to_string(), "merged worktrees", ""));
         self.stats.append(&stat(&human(output), "build output", ""));
 
@@ -313,7 +313,7 @@ impl InspectView {
 
     fn repo_row(self: &Rc<Self>, r: &Repo, idx: usize, now: f64) -> gtk::Box {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        outer.add_css_class("hist-row");
+        outer.add_css_class("row");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         line.append(&lamp_widget(r.lamp));
         let name = label(&r.name, "who");
@@ -354,7 +354,7 @@ impl InspectView {
 
     fn section(title: &str) -> gtk::Box {
         let b = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        b.append(&label(title, "insp-sec"));
+        b.append(&label(title, "section"));
         b
     }
 
@@ -373,7 +373,7 @@ impl InspectView {
         facts.set_row_spacing(4);
         facts.set_halign(gtk::Align::Start);
         let chip = |text: &str, class: &str| {
-            let c = label(text, "hist-chip");
+            let c = label(text, "badge");
             if !class.is_empty() {
                 c.add_css_class(class);
             }
@@ -382,17 +382,17 @@ impl InspectView {
         facts.insert(&chip(&s.branch, ""), -1);
         for f in &r.findings {
             let class = match f.severity {
-                Severity::Act => "bad",
-                Severity::Tidy => "warn",
+                Severity::Act => "stop",
+                Severity::Tidy => "caution",
                 _ => "",
             };
             facts.insert(&chip(&f.text, class), -1);
         }
         if s.dirty == 0 {
-            facts.insert(&chip("clean", "ok"), -1);
+            facts.insert(&chip("clean", "go"), -1);
         }
         if s.has_remotes && s.unpushed == 0 && s.ahead == 0 {
-            facts.insert(&chip("pushed", "ok"), -1);
+            facts.insert(&chip("pushed", "go"), -1);
         }
         sec.append(&facts);
         for w in &s.worktrees {
@@ -426,7 +426,7 @@ impl InspectView {
                     f.set_ellipsize(gtk::pango::EllipsizeMode::Start);
                     let c = label(&h.changes.to_string(), "dim");
                     c.set_xalign(1.0);
-                    let x = label(&h.fixes.to_string(), "insp-fix");
+                    let x = label(&h.fixes.to_string(), "caution");
                     x.set_xalign(1.0);
                     grid.attach(&f, 0, i as i32, 1, 1);
                     grid.attach(&c, 1, i as i32, 1, 1);
@@ -470,12 +470,12 @@ impl InspectView {
                         a.recent,
                         ago(now - a.last)
                     );
-                    let l = label(&t, if !a.me && r.mine && a.month > 0 { "insp-warn" } else { "" });
+                    let l = label(&t, if !a.me && r.mine && a.month > 0 { "caution" } else { "" });
                     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
                     sec.append(&l);
                 }
                 if let Some(top) = sig.authors.first().filter(|a| humans > 1 && a.recent == 0 && !a.bot) {
-                    sec.append(&label(&format!("{} wrote the most and has no commits in six months.", top.name), "insp-warn"));
+                    sec.append(&label(&format!("{} wrote the most and has no commits in six months.", top.name), "caution"));
                 }
                 card.append(&sec);
             }
@@ -510,7 +510,7 @@ impl InspectView {
             let b = gtk::Button::with_label(text);
             b.set_focusable(false);
             crate::board::name_key_button(&b, text);
-            b.add_css_class("hist-btn");
+            b.add_css_class("flat-chip");
             let w = Rc::downgrade(self);
             let dir = r.dir.clone();
             b.connect_clicked(move |_| {
@@ -535,7 +535,7 @@ impl InspectView {
         b.append(&l);
         b.update_property(&[gtk::accessible::Property::Label(&format!("{text}, hold"))]);
         let bar = gtk::ProgressBar::new();
-        bar.add_css_class("insp-hold");
+        bar.add_css_class("hold");
         bar.set_fraction(0.0);
         b.append(&bar);
         let press = gtk::GestureClick::new();

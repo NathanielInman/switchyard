@@ -4,7 +4,8 @@
 //! timeline draws the last hour of heavy runs and the projected queue. A
 //! two-way switch in the header (or ctrl+l) flips between them.
 
-use crate::historyview::{CAUTION, DIM, FG, FROST, GO, STOP};
+use crate::historyview::{BRIGHT, CAUTION, DIM, FG, FROST, GO, STOP};
+use bar_anchor::widgets::{set_status, Status};
 use gtk::cairo;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -68,13 +69,14 @@ fn label(text: &str, class: &str) -> gtk::Label {
 impl LineView {
     pub fn new() -> Rc<LineView> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        root.add_css_class("strip");
         root.add_css_class("mainline");
         root.set_visible(false);
 
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 9);
         let lamp = gtk::Label::new(Some("●"));
         lamp.add_css_class("lamp");
-        lamp.add_css_class("building");
+        lamp.add_css_class("caution");
         // The stats give way first: the title keeps "Main line idle".
         let title = label("", "");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -82,6 +84,7 @@ impl LineView {
         title.set_hexpand(true);
         let gauge = gtk::DrawingArea::new();
         gauge.add_css_class("gauge");
+        gauge.add_css_class("caution");
         gauge.set_content_height(6);
         gauge.set_content_width(90);
         gauge.set_valign(gtk::Align::Center);
@@ -163,7 +166,7 @@ impl LineView {
         self.gauge.set_draw_func(move |area, cr, wd, ht| {
             let c = area.color();
             let (wd, ht) = (wd as f64, ht as f64);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.1);
+            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.1);
             crate::tile::rounded(cr, 0.0, 0.0, wd, ht, ht / 2.0);
             let _ = cr.fill();
             cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 1.0);
@@ -225,9 +228,9 @@ impl LineView {
             let pressed = if active { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
             b.update_state(&[gtk::accessible::State::Pressed(pressed)]);
             if active {
-                b.add_css_class("on");
+                b.add_css_class("active");
             } else {
-                b.remove_css_class("on");
+                b.remove_css_class("active");
             }
         }
     }
@@ -239,27 +242,23 @@ impl LineView {
             return;
         }
         self.root.set_visible(true);
-        if m.waiting_memory {
-            self.root.add_css_class("memory");
-        } else {
-            self.root.remove_css_class("memory");
-        }
+
         let plan = line::plan(m, &s.tasks, now);
         if plan.idle() != self.idle.get() {
             self.idle.set(plan.idle());
             self.show_view();
         }
-        for (class, on) in [("idle", plan.idle()), ("building", !plan.idle())] {
+        set_status(&self.lamp, if plan.idle() { Status::Idle } else { Status::Caution });
+        // A strip in caution while the line works, in stop while it waits for
+        // memory, and plain while it is idle.
+        for (class, on) in
+            [("idle", plan.idle()), ("caution", !plan.idle() && !m.waiting_memory), ("stop", !plan.idle() && m.waiting_memory)]
+        {
             if on {
-                self.lamp.add_css_class(class);
+                self.root.add_css_class(class);
             } else {
-                self.lamp.remove_css_class(class);
+                self.root.remove_css_class(class);
             }
-        }
-        if plan.idle() {
-            self.root.add_css_class("idle");
-        } else {
-            self.root.remove_css_class("idle");
         }
         let summary = plan.summary();
         let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
@@ -361,13 +360,14 @@ impl LineView {
         meta.append(&right);
         let bar = gtk::DrawingArea::new();
         bar.add_css_class("gauge");
+        bar.add_css_class("caution");
         bar.set_content_height(3);
         let frac: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(None));
         let f = frac.clone();
         bar.set_draw_func(move |area, cr, wd, ht| {
             let c = area.color();
             let (wd, ht) = (wd as f64, ht as f64);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.1);
+            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.1);
             crate::tile::rounded(cr, 0.0, 0.0, wd, ht, ht / 2.0);
             let _ = cr.fill();
             cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 1.0);
@@ -432,7 +432,7 @@ fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
     cr.set_line_width(1.0);
     for (t, l) in p.ticks() {
         let tx = x(t).round() + 0.5;
-        cr.set_source_rgba(1.0, 1.0, 1.0, if t == 0.0 { 0.0 } else { 0.06 });
+        cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, if t == 0.0 { 0.0 } else { 0.06 });
         cr.move_to(tx, AXIS_H - 2.0);
         cr.line_to(tx, bottom);
         let _ = cr.stroke();

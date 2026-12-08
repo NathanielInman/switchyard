@@ -21,6 +21,9 @@ use yard_core::protocol::{AckPhase, Event, OpenWhat, Reply, Request};
 use yard_core::search::{floor, rank, ranked, shelf_hay, split_tags};
 use yard_core::status::confirm_for;
 
+/// The board's own widgets; the rest is bar-anchor's shared look.
+const APP_CSS: &str = include_str!("style.css");
+
 pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
@@ -194,7 +197,7 @@ fn label(text: &str, class: &str) -> gtk::Label {
 impl Board {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Board> {
         let window = gtk::ApplicationWindow::new(app);
-        window.add_css_class("switchyard");
+        bar_anchor::look::install(&window, "switchyard", APP_CSS, Some(yard_core::paths::style_file()));
         window.set_decorated(false);
         window.set_title(Some("Switchyard"));
         window.init_layer_shell();
@@ -232,8 +235,10 @@ impl Board {
         header.append(&search);
 
         let offline = gtk::Label::builder().xalign(0.0).wrap(true).visible(false).accessible_role(gtk::AccessibleRole::Alert).build();
+        offline.add_css_class("strip");
         offline.add_css_class("offline");
-        let problems = label("", "problems");
+        let problems = label("", "strip");
+        problems.add_css_class("caution");
         problems.set_visible(false);
         problems.set_wrap(true);
 
@@ -601,9 +606,7 @@ impl Board {
         let geometry_changed = self.snap.borrow().as_ref().is_none_or(|o| o.board != s.board);
         if geometry_changed {
             self.stage.set_geometry(s.board.width as f64, s.board.max_height, s.board.gap as f64);
-            if let Some(font) = &s.board.font {
-                crate::linux::apply_font(font);
-            }
+            bar_anchor::look::set_font(s.board.font.as_deref());
         }
         // Drop tiles for tasks that no longer exist.
         {
@@ -969,7 +972,7 @@ impl Board {
                 row.append(&label(&t.count.to_string(), "count"));
             }
             if t.failed > 0 {
-                row.append(&label(&format!("✕{}", t.failed), "failed"));
+                row.append(&label(&format!("✕{}", t.failed), "alert"));
             }
             b.set_child(Some(&row));
             b.update_property(&[gtk::accessible::Property::Label(&t.spoken())]);
@@ -1800,7 +1803,7 @@ impl Board {
             key: Some('\n'),
             action: Action::Run { run: RunArgs::default(), confirm: v.confirm },
             star: None,
-            class: if v.confirm != Confirm::None { Some("danger") } else { None },
+            class: if v.confirm != Confirm::None { Some("stop") } else { None },
         });
         let mut digit = 1u32;
         let mut next_digit = || {
@@ -1815,7 +1818,7 @@ impl Board {
                 key: next_digit(),
                 action: Action::Run { run: RunArgs { variant: Some(var.name.clone()), ..Default::default() }, confirm: var.confirm },
                 star: None,
-                class: if var.confirm != Confirm::None { Some("danger") } else { None },
+                class: if var.confirm != Confirm::None { Some("stop") } else { None },
             });
         }
         for p in &v.params {
@@ -1829,7 +1832,7 @@ impl Board {
                         confirm: v.confirm,
                     },
                     star: Some((p.name.clone(), h.value.clone(), h.starred)),
-                    class: Some("seed"),
+                    class: Some("caution"),
                 });
             }
             items.push(MenuItem {
@@ -1848,7 +1851,7 @@ impl Board {
                 key: Some('c'),
                 action: Action::Run { run: RunArgs { clean: true, ..Default::default() }, confirm: v.confirm },
                 star: None,
-                class: if v.confirm != Confirm::None { Some("danger") } else { None },
+                class: if v.confirm != Confirm::None { Some("stop") } else { None },
             });
         }
         if v.phase.active() {
@@ -1858,7 +1861,7 @@ impl Board {
                 key: Some('x'),
                 action: Action::Run { run: RunArgs { stop: true, ..Default::default() }, confirm: v.stop_confirm },
                 star: None,
-                class: Some("danger"),
+                class: Some("stop"),
             });
         }
         items.push(MenuItem {
@@ -1913,7 +1916,7 @@ impl Board {
             key: None,
             action: Action::Run { run, confirm: Confirm::Type },
             star: None,
-            class: Some("danger"),
+            class: Some("stop"),
         }];
         self.show_menu(id, &title, items, Some((v.id.clone(), None)));
     }
@@ -1941,7 +1944,7 @@ impl Board {
             key: Some('\n'),
             action: Action::Run { run, confirm: Confirm::Hold },
             star: None,
-            class: Some("danger"),
+            class: Some("stop"),
         }];
         self.show_menu(id, &v.label, items, None);
     }
@@ -2415,38 +2418,26 @@ fn find_monitor(name: &str) -> Option<gdk::Monitor> {
 
 #[cfg(test)]
 mod tests {
-    use yard_core::palette::{self, Rgb};
-
-    /// The stylesheet's token, as the palette has it.
-    fn token(name: &str) -> Rgb {
-        let css = include_str!("style.css");
-        let line = css.lines().find(|l| l.starts_with(&format!("@define-color {name} "))).unwrap_or_else(|| panic!("no {name}"));
-        let hex = line.split_once('#').unwrap().1.trim_end_matches(';');
-        let v = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
-        (v(0), v(2), v(4))
-    }
-
+    /// The board's stylesheet colors only with bar-anchor's tokens, so the
+    /// drawers stay one family and a user's override reaches the board too.
     #[test]
-    fn the_stylesheet_uses_the_palette() {
-        for (name, want) in [
-            ("yard_border", palette::BORDER),
-            ("yard_fg", palette::FG),
-            ("yard_bright", palette::BRIGHT),
-            ("yard_dim", palette::DIM),
-            ("yard_tile", palette::TILE),
-            ("yard_tile_hover", palette::TILE_HOVER),
-            ("yard_accent", palette::ACCENT),
-            ("yard_go", palette::GO),
-            ("yard_caution", palette::CAUTION),
-            ("yard_stop", palette::STOP),
-            ("yard_frost", palette::FROST),
-            ("yard_violet", palette::VIOLET),
-            ("yard_idle", palette::IDLE),
-            ("yard_hint", palette::HINT),
-            ("yard_menu", palette::MENU),
-            ("yard_ink", palette::INK),
-        ] {
-            assert_eq!(token(name), want, "{name}");
+    fn the_stylesheet_uses_only_the_shared_tokens() {
+        // Without its comments.
+        let css: String = super::APP_CSS
+            .split("/*")
+            .enumerate()
+            .map(|(i, p)| if i == 0 { p } else { p.split_once("*/").map_or("", |(_, r)| r) })
+            .collect();
+        assert!(!css.contains("@define-color"), "the board defines no colors of its own");
+        let tokens: Vec<&str> = bar_anchor::palette::TOKENS.iter().map(|(n, _)| *n).collect();
+        for word in css.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@')) {
+            if let Some(name) = word.strip_prefix('@') {
+                let name = name.strip_prefix("ba_").unwrap_or_else(|| panic!("@{name} is not a bar-anchor token"));
+                assert!(tokens.contains(&name), "@ba_{name} is not a palette token");
+            }
+        }
+        for line in css.lines() {
+            assert!(!line.contains('#') && !line.contains("rgb"), "a color of its own: {line}");
         }
     }
 }

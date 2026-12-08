@@ -1,45 +1,10 @@
 //! Startup for the GTK4 board.
 
 use crate::board::{Board, Msg};
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gdk, glib};
-use std::cell::RefCell;
 use std::time::Duration;
 use yard_core::protocol::SubKind;
-
-const DEFAULT_CSS: &str = include_str!("style.css");
-
-thread_local! {
-    static FONT_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
-}
-
-fn load_css() {
-    let Some(display) = gdk::Display::default() else { return };
-    let base = gtk::CssProvider::new();
-    base.load_from_string(DEFAULT_CSS);
-    gtk::style_context_add_provider_for_display(&display, &base, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    let user_file = yard_core::paths::style_file();
-    if user_file.exists() {
-        let user = gtk::CssProvider::new();
-        user.load_from_path(&user_file);
-        gtk::style_context_add_provider_for_display(&display, &user, gtk::STYLE_PROVIDER_PRIORITY_USER);
-    }
-}
-
-/// Applies `board.font` from the config.
-pub fn apply_font(font: &str) {
-    let Some(display) = gdk::Display::default() else { return };
-    FONT_PROVIDER.with(|slot| {
-        let p = slot.borrow_mut().take().unwrap_or_else(|| {
-            let p = gtk::CssProvider::new();
-            gtk::style_context_add_provider_for_display(&display, &p, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
-            p
-        });
-        let family = font.replace('"', "");
-        p.load_from_string(&format!("window.switchyard {{ font-family: \"{family}\", monospace; }}"));
-        *slot.borrow_mut() = Some(p);
-    });
-}
 
 /// Keeps a subscription to the daemon open, reconnecting forever.
 fn connection(tx: async_channel::Sender<Msg>) {
@@ -81,7 +46,6 @@ pub fn main() -> glib::ExitCode {
         if !gtk4_layer_shell::is_supported() {
             eprintln!("yard-board: this compositor does not support wlr-layer-shell");
         }
-        load_css();
         let (tx, rx) = async_channel::unbounded::<Msg>();
         // One drawer open at a time across the apps: another app's drawer
         // opening closes this one.
