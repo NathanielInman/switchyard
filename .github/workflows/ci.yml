@@ -45,25 +45,21 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # Builds gtk4-layer-shell into /usr/local and points pkg-config and
+      # the loader at it for the rest of the job.
       - name: Linux libraries
         if: runner.os == 'Linux'
         timeout-minutes: 10
-        run: .github/scripts/gtk4-layer-shell.sh
+        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.0
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Build
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
         run: cargo build --workspace --locked
       - name: Test (unit and end to end)
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
         run: cargo test --workspace --locked
       # On every OS: the tray's macOS and Windows code only compiles there.
       - name: Clippy
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Doctor
         run: cargo run -q -p yard -- doctor

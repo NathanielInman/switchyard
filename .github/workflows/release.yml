@@ -4,93 +4,55 @@ on:
   push:
     tags: ["v*"]
 
+# Only the jobs that publish may write.
 permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
+  contents: read
 
 jobs:
-  build:
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, pkgs: "-p yard -p yard-board", bins: "yard yard-board" }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, pkgs: "-p yard -p yard-board", bins: "yard yard-board" }
-          - { os: macos-latest, target: aarch64-apple-darwin, pkgs: "-p yard -p yard-tray", bins: "yard yard-tray" }
-          - { os: macos-latest, target: x86_64-apple-darwin, pkgs: "-p yard -p yard-tray", bins: "yard yard-tray" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, pkgs: "-p yard -p yard-tray", bins: "yard.exe yard-tray.exe" }
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Linux libraries
-        if: runner.os == 'Linux'
-        timeout-minutes: 10
-        run: .github/scripts/gtk4-layer-shell.sh
-      - name: Build
-        shell: bash
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
-        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.pkgs }}
-      - name: Package
-        shell: bash
-        run: |
-          mkdir dist
-          for b in ${{ matrix.bins }}; do cp "target/${{ matrix.target }}/release/$b" dist/; done
-          cp README.md LICENSE dist/
-          name="switchyard-${{ matrix.target }}"
-          if [ "$RUNNER_OS" = Windows ]; then
-            (cd dist && 7z a "../$name.zip" .)
-          else
-            tar -czf "$name.tar.gz" -C dist .
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: switchyard-${{ matrix.target }}
-          path: switchyard-${{ matrix.target }}.*
-
+  # Checks the tag against Cargo.toml, builds and packages every target and
+  # publishes the release with SHA256SUMS: bar-anchor's release, which every
+  # drawer app shares. The archives keep their names (install.sh and the
+  # package manifests download switchyard-<target>.tar.gz or .zip).
   release:
-    needs: build
+    uses: NathanielInman/bar-anchor/.github/workflows/release.yml@v0.4.0
+    permissions:
+      contents: write
+    with:
+      name: switchyard
+      bins: yard yard-board
+      build-args: -p yard -p yard-board
+      macos-targets: aarch64-apple-darwin x86_64-apple-darwin
+      macos-bins: yard yard-tray
+      macos-build-args: -p yard -p yard-tray
+      windows-targets: x86_64-pc-windows-msvc
+      windows-bins: yard yard-tray
+      windows-build-args: -p yard -p yard-tray
+
+  manifests:
+    needs: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
         with:
           ref: main
+      # The archives and the release's SHA256SUMS.
       - uses: actions/download-artifact@v4
         with:
+          pattern: switchyard-*
           path: artifacts
           merge-multiple: true
-      - name: Checksums
-        run: |
-          cd artifacts
-          sha256sum switchyard-* > SHA256SUMS
-          cat SHA256SUMS
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
-            --title "Switchyard ${GITHUB_REF_NAME#v}" \
-            --generate-notes \
-            --verify-tag
       - name: Update the Homebrew formula, Scoop manifest and AUR PKGBUILD
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
           sum() { grep " $1\$" artifacts/SHA256SUMS | cut -d' ' -f1; }
-          src_sha=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz" | sha256sum | cut -d' ' -f1)
-          python3 packaging/render.py "$version" \
+          src_sha=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz" | sha256sum | cut -d' ' -f1)
+          python3 packaging/render.py "$VERSION" \
             "$(sum switchyard-aarch64-apple-darwin.tar.gz)" \
             "$(sum switchyard-x86_64-apple-darwin.tar.gz)" \
             "$(sum switchyard-x86_64-unknown-linux-gnu.tar.gz)" \
@@ -102,5 +64,5 @@ jobs:
           git config user.name "$GITHUB_ACTOR"
           git config user.email "$GITHUB_ACTOR_ID+$GITHUB_ACTOR@users.noreply.github.com"
           git add Formula bucket packaging/aur
-          git commit -m "chore(release): update package manifests for $GITHUB_REF_NAME" || exit 0
+          git commit -m "chore(release): update package manifests for $TAG" || exit 0
           git push origin main

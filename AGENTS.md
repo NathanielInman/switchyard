@@ -17,8 +17,10 @@ for whatever you change.
 
 `cargo build --workspace --locked` and `cargo test --workspace --locked`.
 `crates/yard/tests/e2e.rs` drives a real daemon in a throwaway directory. The
-board needs gtk4-layer-shell; `.github/scripts/gtk4-layer-shell.sh` is how CI
-gets it.
+board needs gtk4-layer-shell; CI builds it with bar-anchor's
+`gtk4-layer-shell` action, and releases go through bar-anchor's shared release
+workflow (`.github/workflows/release.yml` calls it, then updates the package
+manifests).
 
 CI builds and tests on Linux, macOS and Windows. A change to the daemon, CLI
 or runner works on all three, or degrades behind `cfg` with the reason in a
