@@ -1,10 +1,10 @@
 //! The board: window, layout, state and input.
 
-use crate::anim::{animations_enabled, Motion, Spring};
 use crate::logview::LogView;
-use crate::stage::Stage;
 use crate::tile::Tile;
+use bar_anchor::motion::{self, animations_enabled, Motion, Spring};
 use bar_anchor::outside::Outside;
+use bar_anchor::stage::Stage;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
@@ -744,7 +744,7 @@ impl Board {
                 self.window.set_monitor(Some(&m));
             }
         }
-        self.stage.set_anchor(anchor);
+        self.stage.set_anchor(anchor.map(bar_anchor_of));
         self.close_menu();
         self.search.set_text("");
         *self.selected.borrow_mut() = None;
@@ -1193,7 +1193,7 @@ impl Board {
             }
             t.set_selected(selected.as_ref() == Some(&v.id));
             if (changed || animate) && self.visible.get() {
-                t.spring.play_in(if animate { 70 + i as u32 * 26 } else { i as u32 * 18 });
+                t.spring.play_in(if animate { motion::stagger(i) } else { i as u32 * 18 });
             }
         }
         *self.hints.borrow_mut() = hints;
@@ -2375,6 +2375,28 @@ fn capitalize(s: &str) -> String {
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
         None => String::new(),
+    }
+}
+
+/// The daemon's anchor, as bar-anchor places a panel by it.
+fn bar_anchor_of(a: Anchor) -> bar_anchor::Anchor {
+    let edge = match a.edge {
+        Edge::Top => bar_anchor::Edge::Top,
+        Edge::Bottom => bar_anchor::Edge::Bottom,
+        Edge::Left => bar_anchor::Edge::Left,
+        Edge::Right => bar_anchor::Edge::Right,
+    };
+    bar_anchor::Anchor {
+        monitor: a.monitor,
+        edge,
+        x: a.x,
+        y: a.y,
+        width: a.width,
+        height: a.height,
+        reserved: a.reserved,
+        center: a.center,
+        physical: a.physical,
+        inset: 0.0,
     }
 }
 

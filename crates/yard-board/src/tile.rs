@@ -1,7 +1,7 @@
 //! A task tile: lamp, name, subtitle, status line, progress, sparkline and
 //! repo badges. Built once per task and updated in place from snapshots.
 
-use crate::anim::{Motion, Spring};
+use bar_anchor::motion::{Motion, Spring};
 use gtk::prelude::*;
 use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
@@ -110,7 +110,7 @@ impl Tile {
         root.append(&badges);
         root.append(&places);
 
-        let spring = Spring::new(&root, Motion::TILE);
+        let spring = Spring::new(&root, Motion::ROW);
         let tile = Rc::new(Tile {
             id: view.id.clone(),
             spring,

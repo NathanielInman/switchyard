@@ -10,8 +10,6 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-mod anim;
-#[cfg(target_os = "linux")]
 mod board;
 #[cfg(target_os = "linux")]
 mod historyview;
@@ -23,8 +21,6 @@ mod lineview;
 mod linux;
 #[cfg(target_os = "linux")]
 mod logview;
-#[cfg(target_os = "linux")]
-mod stage;
 #[cfg(target_os = "linux")]
 mod tile;
 #[cfg(target_os = "linux")]

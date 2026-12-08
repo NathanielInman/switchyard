@@ -449,9 +449,10 @@ wherever the compositor puts it.
 ### Board
 
 **Linux.** GTK4 with `gtk4-layer-shell` on the overlay layer, keyboard exclusive while
-open. The panel is a custom widget whose snapshot applies a spring-driven
-offset, opacity and clip that opens out of the click origin. Tiles run the
-same spring with a stagger, offset and fading only. Nothing is scaled: GTK
+open. The panel's motion and placement are bar-anchor's (`motion`, `stage`),
+shared with the other drawers: a spring-driven offset, opacity and clip that
+opens out of the click origin. Tiles run the same spring
+with a stagger (`motion::stagger`), offset and fading only. Nothing is scaled: GTK
 lays out and rasterizes text afresh at every scale it is drawn at, and Pango
 keeps each scaled font for the life of the process, so a scaled open got
 slower and bigger with every use. Lamps pulse while building. State colors change through CSS
