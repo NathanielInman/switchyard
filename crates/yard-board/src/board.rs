@@ -1491,7 +1491,7 @@ impl Board {
             return;
         }
         if let Some(t) = self.tiles.borrow().get(id) {
-            t.spring.set_motion(Motion { from_scale: 0.94, from_dy: 0.0, stiffness: 600.0, damping: 18.0 });
+            t.spring.set_motion(Motion::NUDGE);
             t.spring.play_in(0);
         }
     }

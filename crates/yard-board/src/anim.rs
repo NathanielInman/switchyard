@@ -1,16 +1,23 @@
-//! `Spring`: a single-child container that draws its child scaled, offset and
-//! faded around an origin, driven by a damped spring on the frame clock.
+//! `Spring`: a single-child container that draws its child offset, faded and
+//! unfolding from an origin, driven by a damped spring on the frame clock.
+//!
+//! It never scales its child. GTK lays out and rasterizes text afresh at
+//! every new scale, and Pango keeps each scaled font for the life of the
+//! process: a scaled open cost the board half a second of CPU, more with every
+//! open, and its memory grew by about 15 MB each time.
 
 use gtk::glib;
-use gtk::graphene::Point;
+use gtk::graphene::{Point, Rect};
+use gtk::gsk::RoundedRect;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
-    /// Scale at progress 0.
-    pub from_scale: f64,
+    /// How much of the child shows at progress 0, as a share of its size,
+    /// unfolding from the origin. 1.0 shows all of it throughout.
+    pub from_reveal: f64,
     /// Vertical offset at progress 0, in pixels.
     pub from_dy: f64,
     pub stiffness: f64,
@@ -18,9 +25,16 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub const PANEL: Motion = Motion { from_scale: 0.45, from_dy: 26.0, stiffness: 340.0, damping: 24.0 };
-    pub const TILE: Motion = Motion { from_scale: 0.9, from_dy: 12.0, stiffness: 420.0, damping: 26.0 };
+    pub const PANEL: Motion = Motion { from_reveal: 0.45, from_dy: 26.0, stiffness: 340.0, damping: 24.0 };
+    pub const TILE: Motion = Motion { from_reveal: 1.0, from_dy: 12.0, stiffness: 420.0, damping: 26.0 };
+    /// A tile's nudge when its task starts.
+    pub const NUDGE: Motion = Motion { from_reveal: 1.0, from_dy: 4.0, stiffness: 600.0, damping: 18.0 };
 }
+
+/// Room the panel's shadow takes outside it (`box-shadow` in style.css).
+const SHADOW: f32 = 72.0;
+/// The panel's corner radius in style.css.
+const RADIUS: f32 = 16.0;
 
 mod imp {
     use super::*;
@@ -87,21 +101,41 @@ mod imp {
                 return;
             }
             let m = self.motion.get();
-            let scale = (m.from_scale + (1.0 - m.from_scale) * p).max(0.01);
             let opacity = (p * 1.7).clamp(0.0, 1.0);
             if opacity <= 0.001 {
                 return;
             }
             let dy = (1.0 - p) * m.from_dy;
-            let (ox, oy) = self.origin.get();
             snapshot.save();
-            snapshot.translate(&Point::new(ox as f32, (oy + dy) as f32));
-            snapshot.scale(scale as f32, scale as f32);
-            snapshot.translate(&Point::new(-ox as f32, -oy as f32));
+            snapshot.translate(&Point::new(0.0, dy as f32));
+            let clip = (m.from_reveal < 1.0).then(|| self.reveal(m.from_reveal, p));
+            if let Some(c) = &clip {
+                snapshot.push_rounded_clip(c);
+            }
             snapshot.push_opacity(opacity);
             self.parent_snapshot(snapshot);
             snapshot.pop();
+            if clip.is_some() {
+                snapshot.pop();
+            }
             snapshot.restore();
+        }
+    }
+
+    impl Spring {
+        /// The part of the child that shows at progress `p`: the rectangle it
+        /// would cover scaled around the origin, so it opens out of the click
+        /// point. The shadow comes in as it finishes.
+        fn reveal(&self, from: f64, p: f64) -> RoundedRect {
+            let obj = self.obj();
+            let (w, h) = (obj.width() as f32, obj.height() as f32);
+            let (ox, oy) = self.origin.get();
+            let (ox, oy) = (ox as f32, oy as f32);
+            let s = (from + (1.0 - from) * p).clamp(0.0, 1.0) as f32;
+            let k = ((s as f64 - from) / (1.0 - from)).clamp(0.0, 1.0) as f32;
+            let pad = SHADOW * k * k;
+            let rect = Rect::new(ox - ox * s - pad, oy - oy * s - pad, w * s + 2.0 * pad, h * s + 2.0 * pad);
+            RoundedRect::from_rect(rect, RADIUS + pad)
         }
     }
 }

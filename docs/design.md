@@ -428,7 +428,7 @@ icon. It queries Hyprland's IPC socket directly (no `hyprctl` processes):
 
 The board then covers the monitor's usable area with a transparent layer
 surface and places the panel next to that edge, horizontally centered on the
-click and clamped to the screen. The open animation scales from the click
+click and clamped to the screen. The open animation unfolds from the click
 point.
 
 A click anywhere outside the panel, on any monitor, closes the board and still
@@ -450,8 +450,11 @@ wherever the compositor puts it.
 
 **Linux.** GTK4 with `gtk4-layer-shell` on the overlay layer, keyboard exclusive while
 open. The panel is a custom widget whose snapshot applies a spring-driven
-scale, offset and opacity around the click origin. Tiles run the same spring
-with a stagger. Lamps pulse while building. State colors change through CSS
+offset, opacity and clip that opens out of the click origin. Tiles run the
+same spring with a stagger, offset and fading only. Nothing is scaled: GTK
+lays out and rasterizes text afresh at every scale it is drawn at, and Pango
+keeps each scaled font for the life of the process, so a scaled open got
+slower and bigger with every use. Lamps pulse while building. State colors change through CSS
 transitions. All motion follows the GTK `gtk-enable-animations` setting.
 
 Why GTK4 rather than iced: `gtk4-layer-shell` is the reference layer-shell
