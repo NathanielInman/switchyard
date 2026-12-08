@@ -360,7 +360,8 @@ The board wears the look every drawer in the suite shares (bar-anchor's
 drawers, whatever your bar's colors. It is plain GTK CSS, with every color an
 `@ba_` token. Overrides for every drawer go in
 `~/.config/bar-anchor/style.css`, and for the board alone in
-`~/.config/switchyard/style.css`, for example:
+`~/.config/switchyard/style.css`. The board reloads both as soon as you
+save one, so no restart is needed. For example:
 
 ```css
 @define-color ba_accent #88c0d0;

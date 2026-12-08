@@ -39,9 +39,6 @@
 .car.long .waited { color: @ba_stop; }
 /* A car's progress: a thin meter. */
 levelbar.meter.car-bar trough, levelbar.meter.car-bar block { min-height: 3px; }
-/* bar-anchor 0.4.0's empty-state padding (.empty) also lands on a meter's
-   unfilled block and makes it 42 px tall; later releases scope it to labels. */
-levelbar.meter block.empty { padding: 0; }
 .coupler { background: @ba_border; min-height: 2px; min-width: 10px; }
 .line-stats, .line-legend { font-size: 11.5px; }
 

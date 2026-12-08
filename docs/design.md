@@ -801,7 +801,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 |---|---|
 | `~/.config/switchyard/config.toml` | Global config. |
 | `~/.config/switchyard/tasks.d/*.toml` | Manifests that live outside any repo. |
-| `~/.config/switchyard/style.css` | Board style overrides, after `~/.config/bar-anchor/style.css` (every drawer's). |
+| `~/.config/switchyard/style.css` | Board style overrides, after `~/.config/bar-anchor/style.css` (every drawer's). Both reload live when saved. |
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
 | `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged, each schedule's next run and what it missed, bookings. Written whole, at once for results and choices and within seconds for the rest. |
 | `~/.local/state/switchyard/state.json.bad` | One that could not be read, kept when the daemon started empty instead (then `.bad.2` and so on). A problem on the board until it is gone. |
